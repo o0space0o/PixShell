@@ -104,6 +104,11 @@ pub const RESOURCES: &[Resource] = &[
         owner: "Interface",
     },
     Resource {
+        id: "navigation/section-menu",
+        kind: "Control",
+        owner: "Interface",
+    },
+    Resource {
         id: "navigation/control-visibility",
         kind: "Control",
         owner: "Interface",
@@ -112,6 +117,16 @@ pub const RESOURCES: &[Resource] = &[
         id: "navigation/shortcuts",
         kind: "Configuration",
         owner: "Shortcuts",
+    },
+    Resource {
+        id: "documentation/mouse-controls",
+        kind: "Documentation",
+        owner: "Interface",
+    },
+    Resource {
+        id: "display/interface-scale",
+        kind: "Configuration",
+        owner: "Interface settings",
     },
     Resource {
         id: "application/accessibility",

@@ -1,5 +1,33 @@
 # PixShell stability audit
 
+## Microsoft Store menu and particle detail in 0.13.2
+
+About uses Microsoft Store in both editions. The browser links to the free Windows listing. The embedded web edition directs users to the Windows title bar's Return to PixShell control, where About can open the same listing.
+
+The web particle layer draws at the viewport's physical density, independently of the sky render budget. The 3× test checks the label bitmap before and after resizing. On compact touch layouts, Guide and information panels use the space available above the safe area. The flight pad returns in Flight and when those panels close. At 280 × 240 and 150% interface scale, the first Display choice row and both Controls options fit without scrolling.
+
+Web 0.13.2 narrows text and icon particles by 20% at 2× and 3× pixel density. The reduction is smaller at 1× to preserve contrast. Fixed-seed Edge comparisons at desktop and 280 × 240 checked glyph dimensions, touch targets, dot centers, and sky resolution. The median animation callback interval was 16.7 ms in the tested Display and Controls transitions.
+
+The final web archive passed all 28 browser flows. The production homepage, Privacy, and Community entries served the matching content-addressed runtime. The homepage's Microsoft Store action links to the verified free Windows listing.
+
+Native offscreen pixel checks used production font and software rendering at 96, 144, and 192 DPI. At the 480 × 360 Windows minimum, Controls used an 11 px font size and 136 particle samples, while Display used 12 px and 161 samples. At the simulated 200% Windows minimum of 960 × 720, the font sizes were 22 and 24 px respectively. The 0.13.1 Windows build passed 130 tests on ARM64 and in x64 emulation, and the 1.13.1.0 bundle passed validation for both architectures.
+
+Native 0.13.2 narrowed resolved icon particles by about 26% and large text particles by up to 23%. At 480 × 360, the icon cores and text pixel coverage stayed comparable. Particle positions and hit areas stay fixed. In the 16-view Direct3D comparison, the guide and controls differed from software by at most one 8-bit RGB level per channel. The largest difference across the set was two levels. All 130 native tests passed on ARM64 and in x64 emulation. The 1.13.2.0 bundle passed package validation for both architectures.
+
+## Navigation in 0.13.0
+
+Guide, Flight, Controls, Display, and About are the primary sections. Controls has separate Keyboard and Mouse pages. Display groups the interface scale with the frame information and, on the web, the render budget. About groups project and policy pages. Each child page returns to its section, and each section uses the interface scale within its available viewport.
+
+On the Windows Dev Kit listed below, 130 native tests passed on ARM64 and under x64 emulation. The Direct3D comparison again stayed within two 8-bit RGB levels per channel over 16 production views. The 1.13.0.0 bundle was unpacked and verified for both architectures. A separate ARM64 test at the 480 × 360 Windows window minimum checked the primary order, saved 150% scaling, the Display readout, and focus returning to the correct input option.
+
+All 28 browser flows passed across Edge, Chromium, Firefox, and Windows WebKit. The suite exercised keyboard navigation during particle transitions, five touch targets at 280 × 240, frame sizing at 4K and 5120 × 1440, saved settings, denied storage writes, explicit canvas recovery, and a simulated engine download failure. An Edge upgrade from Web 0.12.1 kept 125% interface scale, the Balanced frame budget, and a remapped forward key.
+
+The packaged ARM64 app drew the deployed Web 0.13.0 in a 740 × 445 viewport below the native 63 px title bar. Keyboard navigation reached Guide, Keyboard, Mouse, and Display. Resizing, returning to native About, and reopening the embedded view worked.
+
+## Display settings in Web 0.12.1
+
+Web 0.12.1 grouped Interface scale and Render size under About. The existing browser settings carried over. The production web bundle passed all seven flows in Edge, Chromium, Firefox, and Windows WebKit. The live homepage opened both settings through About.
+
 ## What changed in 0.12.0
 
 | Area | Finding | Correction |
@@ -8,7 +36,7 @@
 | Windows frame | Startup size used unscaled limits. Maximize could use the wrong monitor work area. A resize could leave the old hit targets active. | Startup sizing uses the window DPI. The proposed maximized bounds determine the work area. Caption hit tests use the current size and expose the maximize button to Windows Snap. |
 | Rounded window | The custom frame did not request Windows 11 corner rounding. | The Desktop Window Manager rounds the restored window. The same outer frame contains the native flight and Live PixShell. |
 | Live PixShell | The embedded browser could keep an outdated size after a failed update and miss a parent move at the same size. Startup could wait indefinitely. The title bar lost its sky when the website opened. Keyboard focus and orbital time did not resume smoothly. | Committed bounds track successful changes and the controller receives parent movement. Timeout and renderer exit surface a clear error. The paused native sky remains behind the title bar. Tab navigation moves between the caption and embedded page, and the native orbital clock pauses with flight. |
-| Browser scaling | Fractional device scale could lose a pixel and a density-only display change could go unnoticed. | The app measures physical pixels, validates browser-reported measurements against the viewport, and checks for density changes while drawing. Keys → Render size reports the measured display, the last frame actually drawn, and the active presentation mode. |
+| Browser scaling | Fractional device scale could lose a pixel and a density-only display change could go unnoticed. | The app measures physical pixels, validates browser-reported measurements against the viewport, and checks for density changes while drawing. Render size reports the measured display, the last frame actually drawn, and the active presentation mode. |
 | Browser resizing | Hidden canvases could allocate tiny buffers and rapid changes could queue obsolete resizes. | The window requests at most one frame at a time. The next request takes the most recent visible size. A rejected resize retains the last frame and exposes the error and retry control. |
 | Browser presentation | The worker canvas and optional Canvas text APIs vary by browser. | Both presentation modes use the same WebAssembly renderer. PixShell checks canvas support before starting and reports which mode it uses. A worker canvas failure offers Standard canvas as an explicit action. Particle labels handle optional text metrics and rounded-path support, and forced-colors mode presents legible text. |
 | Short and touch viewports | The circular dial and touch controls could leave too little room for the open panel. | Short viewports use a compact row, preserve space for active controls, and keep the open panel scrollable. |
@@ -37,8 +65,8 @@ Build the publication files with `Tools/Build web release.ps1`. Run the followin
 node 'Tools/Check web browsers.mjs' '<web release directory>'
 ```
 
-The browser check covers startup, fractional-density resize, narrow touch layout, internal navigation, saved interface scale, Standard canvas, 4K and 5120 × 1440 frame sizes, and direct Privacy and Community pages. Pass browser names after the release directory to select engines. The check serves the built release with its production security headers and deliberately breaks the engine download in a separate test.
+The browser check covers startup, fractional-density resize, narrow touch layout, navigation, saved interface scale, saved render budgets, Standard canvas, 4K and 5120 × 1440 frame sizes, and direct Privacy and Community pages. It checks for uncaught page errors, invalid stored render budgets, and denied storage writes. Pass browser names after the release directory to select engines. The check serves the built release with its production security headers and deliberately breaks the engine download in a separate test.
 
 At 480 × 297, the 0.11.3 embedded view covered 41 px of the Keys button with the guide panel. The compact navigation leaves space between the guide and the Keys button. Interface scale changes keep the viewport rendering at 480 × 297. The 280 × 240 browser check at 150% covers both touch control gutters. Windows layout tests exercise every scale choice on viewports from 320 × 240 through 3840 × 2160 at Windows scaling up to 200%.
 
-When reporting a problem, include the PixShell version, browser or Windows build, and the viewport and frame values. Add the page or flight control you were using and the steps that reproduce the problem. Resolution and presentation diagnostics stay in the app.
+When reporting a problem, include the PixShell version from About, your browser or Windows build, and the frame values from Display. Include the interface scale, the page or flight control you were using, and the steps that reproduce the problem. Resolution and presentation diagnostics stay in the app.

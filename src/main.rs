@@ -96,7 +96,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             writeln!(output, "\nThe default mode is gpu.\n\nControls")?;
             writeln!(
                 output,
-                "  W/S forward/back, A/D left/right, E/Q up/down\n  Arrow keys or hold right mouse button to look\n  Z/C roll, Shift accelerate, Ctrl intergalactic travel\n  Ctrl+Shift long-range travel\n  J start or stop the journey, -/= change journey speed\n  F1 guide, F2 navigation, Tab focus, Enter activate\n  Steer or move to take over, Home reset, Esc exit\n  Edit shortcuts in Keys"
+                "  W/S forward/back, A/D left/right, E/Q up/down\n  Arrow keys or hold right mouse button to look\n  Z/C roll, Shift accelerate, Ctrl intergalactic travel\n  Ctrl+Shift long-range travel\n  J start or stop the journey, -/= change journey speed\n  F1 guide, F2 navigation, Tab focus, Enter activate\n  Steer or move to take over, Home reset, Esc exit\n  Controls opens Keyboard and Mouse\n  Display adjusts interface scale and shows frame details"
             )?;
             return Ok(());
         }

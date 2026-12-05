@@ -85,6 +85,31 @@ async function openAbout(page) {
   await page.getByRole("heading", {name: "About PixShell", exact: true}).waitFor();
 }
 
+async function openDisplay(page) {
+  await page.locator("#open-display").click();
+  await page.getByRole("heading", {name: "Display", exact: true}).waitFor();
+}
+
+async function checkPrimaryNavigation(page) {
+  const links = await page.locator("#orbit-pages .section-button").evaluateAll((buttons) =>
+    buttons.map((button) => {
+      const {left, top, right, bottom} = button.getBoundingClientRect();
+      const text = button.querySelector("[data-particle-text]");
+      const label = text.getBoundingClientRect();
+      return {text: text.textContent, left, top, right, bottom, label: {left: label.left, right: label.right}, width: innerWidth};
+    }),
+  );
+  assert.deepEqual(links.map(({text}) => text), ["Guide", "Flight", "Controls", "Display", "About"]);
+  for (const [index, item] of links.entries()) {
+    assert.ok(item.left >= -1 && item.right <= item.width + 1, JSON.stringify(item));
+    assert.ok(item.label.left >= item.left - 1 && item.label.right <= item.right + 1, `Clipped ${item.text} label`);
+    for (const other of links.slice(index + 1)) {
+      assert.ok(item.right <= other.left + 1 || other.right <= item.left + 1 ||
+        item.bottom <= other.top + 1 || other.bottom <= item.top + 1, `${item.text} overlaps ${other.text}`);
+    }
+  }
+}
+
 async function checkSize(page, width, height, id = "render-size", tolerance = 0) {
   try {
     await page.waitForFunction(([id, expectedWidth, expectedHeight, tolerance]) => {
@@ -113,12 +138,29 @@ async function checkPanelBounds(page, selector = "#library-panel") {
   assert.ok(dimensions.right <= dimensions.width + 1 && dimensions.bottom <= dimensions.height + 1, `Panel extends beyond viewport: ${JSON.stringify(dimensions)}`);
 }
 
+async function checkUnscrolledPanelRow(group) {
+  const layout = await group.evaluate((group) => {
+    const panel = group.closest(".library-panel");
+    const bounds = panel.getBoundingClientRect();
+    const buttons = [...group.querySelectorAll("button")].map((button) => {
+      const {top, bottom, left, right} = button.getBoundingClientRect();
+      return {text: button.textContent, top, bottom, left, right};
+    });
+    const firstRow = buttons.filter((button) => Math.abs(button.top - buttons[0].top) < 1);
+    return {panel: {top: bounds.top, bottom: bounds.bottom, left: bounds.left, right: bounds.right}, scroll: panel.scrollTop, firstRow};
+  });
+  assert.equal(layout.scroll, 0, "Opening the panel should show its first row without scrolling");
+  assert.ok(layout.firstRow.length > 0, "The panel must have a first action row");
+  for (const button of layout.firstRow) {
+    assert.ok(button.top >= layout.panel.top && button.bottom <= layout.panel.bottom &&
+      button.left >= layout.panel.left && button.right <= layout.panel.right, `Clipped first-row action: ${JSON.stringify({button, panel: layout.panel})}`);
+  }
+}
+
 async function desktopFlow(browser, origin) {
-  const context = await browser.newContext({viewport: {width: 961, height: 541}, deviceScaleFactor: 1.25, reducedMotion: "reduce"});
+  const context = await browser.newContext({viewport: {width: 961, height: 541}, deviceScaleFactor: 1.25, reducedMotion: "no-preference"});
   try {
     const page = await context.newPage();
-    const errors = [];
-    page.on("pageerror", error => errors.push(error.message));
     await page.goto(origin);
     await ready(page);
     await checkSize(page, 1201, 676, "display-size", 1);
@@ -147,14 +189,40 @@ async function desktopFlow(browser, origin) {
     await page.getByRole("heading", {name: "PixShell community", exact: true}).waitFor();
     assert.equal(await page.getByRole("link", {name: "Source code"}).getAttribute("href"), "https://github.com/o0space0o/PixShell");
     await page.getByRole("button", {name: "Back to About", exact: true}).click();
-    await page.getByRole("button", {name: "Support on Microsoft Store", exact: true}).click();
+    await page.getByRole("button", {name: "Microsoft Store", exact: true}).click();
     assert.equal(await page.getByRole("link", {name: "Open Microsoft Store"}).getAttribute("href"), "https://apps.microsoft.com/detail/9MZ6WTZ6CT1P");
     await checkPanelBounds(page);
     await page.locator("#toggle-controls").click();
     await page.locator("#flight-navigation").waitFor({state: "hidden"});
     await page.locator("#toggle-controls").click();
     await page.getByRole("link", {name: "Open Microsoft Store"}).waitFor();
-    assert.deepEqual(errors, []);
+    const waitForMotion = () => page.waitForFunction(() => !document.querySelector("[data-particle-motion]"));
+    await waitForMotion();
+    await Promise.all([
+      page.locator('#library-panel[data-particle-motion="out"]').waitFor({state: "attached"}),
+      page.locator("#open-display").press("Enter"),
+    ]);
+    await page.getByRole("heading", {name: "Display", exact: true}).waitFor();
+    await waitForMotion();
+    assert.equal(await page.locator("#open-display").getAttribute("aria-expanded"), "true");
+    const activate = async (control, title) => {
+      await control.press("Enter");
+      await page.getByRole("heading", {name: title, exact: true}).waitFor();
+      await waitForMotion();
+      assert.equal(await page.locator("#library-title").evaluate(title => title === document.activeElement), true);
+    };
+    const options = page.getByRole("navigation", {name: "Control options"});
+    const backToControls = page.getByRole("button", {name: "Back to Controls", exact: true});
+    await activate(page.locator("#open-controls"), "Controls");
+    await activate(options.getByRole("button", {name: "Keyboard", exact: true}), "Keyboard shortcuts");
+    await activate(backToControls, "Controls");
+    await activate(options.getByRole("button", {name: "Mouse", exact: true}), "Mouse and touch");
+    await activate(backToControls, "Controls");
+    await activate(page.locator("#open-about"), "About PixShell");
+    await activate(page.getByRole("group", {name: "Policies"}).getByRole("button", {name: "Privacy", exact: true}), "PixShell privacy notice");
+    assert.equal(await page.locator("#privacy-page a[href^='mailto:']").isVisible(), true);
+    assert.equal(await page.getByRole("link", {name: "Cloudflare’s privacy policy"}).isVisible(), true);
+    await activate(page.getByRole("button", {name: "Back to About", exact: true}), "About PixShell");
   } finally {
     await context.close();
   }
@@ -169,8 +237,8 @@ async function qualityModes(browser, origin) {
     await checkSize(page, 3840, 2160, "display-size");
     await checkSize(page, 3840, 2160);
     assert.equal(await page.locator("#render-presentation").textContent(), "Standard canvas");
-    await page.locator("#open-keys").click();
-    await page.getByRole("button", {name: "Render size", exact: true}).click();
+    await openDisplay(page);
+    assert.equal(await page.locator("#display-size").getAttribute("aria-label"), "Physical viewport");
     await page.getByRole("button", {name: "Full HD budget", exact: true}).click();
     await checkSize(page, 1920, 1080);
     await page.getByRole("button", {name: "Maximum pixels", exact: true}).click();
@@ -178,6 +246,8 @@ async function qualityModes(browser, origin) {
     await page.setViewportSize({width: 5120, height: 1440});
     await checkSize(page, 5120, 1440, "display-size");
     await checkSize(page, 5120, 1440);
+    await checkPrimaryNavigation(page);
+    assert.equal(await page.locator("#library-back").isVisible(), false);
   } finally {
     await context.close();
   }
@@ -202,8 +272,12 @@ async function savedRenderBudget(browser, origin) {
       await page.goto(origin);
       await ready(page);
       await checkSize(page, 1280, 720);
-      await page.locator("#open-keys").click();
-      await page.locator("#open-quality").click();
+      await page.locator("#open-controls").click();
+      await page.getByRole("heading", {name: "Controls", exact: true}).waitFor();
+      assert.equal(await page.locator("#display-page").isVisible(), false);
+      await openAbout(page);
+      assert.equal(await page.locator("#display-page").isVisible(), false);
+      await openDisplay(page);
       await page.getByRole("button", {name: "Balanced", exact: true}).click();
       await checkSize(page, 960, 540);
       assert.match(await page.locator("#quality-storage-status").textContent(), storageAvailable ? /saved/ : /this session/);
@@ -211,8 +285,7 @@ async function savedRenderBudget(browser, origin) {
       await ready(page);
       if (storageAvailable) {
         await checkSize(page, 960, 540);
-        await page.locator("#open-keys").click();
-        await page.locator("#open-quality").click();
+        await openDisplay(page);
         assert.equal(await page.locator('[data-quality="balanced"]').getAttribute("aria-pressed"), "true");
         await page.evaluate(() => localStorage.setItem("pixshell.render-budget", "constructor"));
         await page.reload();
@@ -258,55 +331,98 @@ async function shortViewportFlow(browser, origin) {
     await page.setViewportSize({width: 600, height: 310});
     await checkPanelBounds(page);
     await openAbout(page);
-    await page.getByRole("button", {name: "Support on Microsoft Store", exact: true}).click();
-    assert.equal(await page.locator("#store-checkout").isVisible(), false);
-    assert.match(await page.locator("#store-support-status").textContent(), /Return to the Windows app/);
+    await page.getByRole("button", {name: "Microsoft Store", exact: true}).click();
+    assert.equal(await page.locator("#store-link").isVisible(), false);
+    assert.match(await page.locator("#store-availability").textContent(), /Return to PixShell, then About → Microsoft Store/);
     await checkPanelBounds(page);
 
     await page.setViewportSize({width: 480, height: 297});
     await page.locator("#open-tour").click();
     await page.locator("#tour").waitFor();
     await checkPanelBounds(page, "#tour");
+    const pad = page.locator("#flight-pad");
+    assert.equal(await pad.isVisible(), false);
     const gap = await page.locator("#tour").evaluate(guide =>
-      guide.getBoundingClientRect().top - document.getElementById("open-keys").getBoundingClientRect().bottom
+      guide.getBoundingClientRect().top - document.getElementById("flight-navigation").getBoundingClientRect().bottom
     );
-    assert.ok(gap >= 0, `Guide covers the Keys button by ${-gap}px in the embedded viewport`);
+    assert.ok(gap >= 0, `Guide covers the primary navigation by ${-gap}px in the embedded viewport`);
+    await checkPrimaryNavigation(page);
 
     await page.setViewportSize({width: 280, height: 240});
-    await page.locator("#open-keys").click();
-    await page.locator("#open-interface-scale").click();
+    await openDisplay(page);
     await page.locator('[data-ui-scale="150"]').click();
+    await openDisplay(page);
     await checkPanelBounds(page);
+    await checkPrimaryNavigation(page);
+    assert.equal(await pad.isVisible(), false);
+    await checkUnscrolledPanelRow(page.getByRole("group", {name: "Interface scale", exact: true}));
+    await openAbout(page);
+    const about = page.getByRole("navigation", {name: "About pages"});
+    await about.getByRole("group", {name: "Project"}).getByRole("button", {name: "Community and GitHub"}).click();
+    await page.getByRole("heading", {name: "PixShell community", exact: true}).waitFor();
+    await page.getByRole("button", {name: "Back to About", exact: true}).click();
+    await about.getByRole("group", {name: "Policies"}).getByRole("button", {name: "Privacy"}).click();
+    await page.getByRole("heading", {name: "PixShell privacy notice", exact: true}).waitFor();
+    assert.equal(await page.locator("#privacy-page a[href^='mailto:']").isVisible(), false);
+    assert.equal(await page.getByRole("link", {name: "Cloudflare’s privacy policy"}).isVisible(), false);
+    assert.deepEqual(await page.locator("#privacy-page .privacy-address").allTextContents(), [
+      "o0webspace0o@gmail.com", "https://www.cloudflare.com/privacypolicy/",
+    ]);
+    await page.getByRole("button", {name: "Back to About", exact: true}).click();
+    await about.getByRole("group", {name: "Project"}).getByRole("button", {name: "Documentation"}).click();
+    await page.getByRole("heading", {name: "Documentation", exact: true}).waitFor();
+    await page.getByRole("button", {name: "Back to About", exact: true}).click();
+    await page.locator("#open-controls").press("Enter");
+    const controlOptions = page.getByRole("navigation", {name: "Control options"});
+    await checkUnscrolledPanelRow(controlOptions);
+    assert.equal(await pad.isVisible(), false);
+    await controlOptions.getByRole("button", {name: "Mouse"}).press("Enter");
+    await page.getByRole("heading", {name: "Mouse and touch", exact: true}).waitFor();
+    await checkPanelBounds(page);
+    await page.getByRole("button", {name: "Back to Controls", exact: true}).press("Enter");
+    await controlOptions.getByRole("button", {name: "Keyboard"}).press("Enter");
+    await page.getByRole("heading", {name: "Keyboard shortcuts", exact: true}).waitFor();
+    const forward = page.getByRole("button", {name: /Change shortcut for Fly forward/});
+    await forward.click();
+    await page.keyboard.press("T");
+    await page.waitForFunction(() => document.getElementById("shortcut-notice").textContent.includes("assigned to T"));
+    await page.locator("#reset-shortcuts").click();
+    await page.waitForFunction(() => document.getElementById("shortcut-notice").textContent.includes("Default shortcuts restored"));
+    await page.getByRole("button", {name: "Back to Controls", exact: true}).click();
+    await controlOptions.waitFor();
+    await page.setViewportSize({width: 568, height: 240});
+    await checkPrimaryNavigation(page);
     await page.locator("#open-flight").click();
     await checkPanelBounds(page, "#flight-panel");
-    const pad = page.locator("#flight-pad");
-    if (await pad.isVisible()) {
-      const gutters = await pad.evaluate(pad => {
-        const {left, right} = pad.getBoundingClientRect();
-        return [left, innerWidth - right];
-      });
-      assert.ok(gutters[1] >= gutters[0] - 1, `Touch controls overrun the trailing gutter: ${gutters}`);
-    }
+    await pad.waitFor({state: "visible"});
+    const gutters = await pad.evaluate(pad => {
+      const {left, right} = pad.getBoundingClientRect();
+      return [left, innerWidth - right];
+    });
+    assert.ok(gutters[1] >= gutters[0] - 1, `Touch controls overrun the trailing gutter: ${gutters}`);
+    await page.locator("#close-flight").click();
+    await pad.waitFor({state: "visible"});
   } finally {
     await context.close();
   }
 }
 
 async function interfaceScale(browser, origin) {
-  const context = await browser.newContext({viewport: {width: 860, height: 560}, deviceScaleFactor: 1.25, reducedMotion: "reduce"});
+  const context = await browser.newContext({viewport: {width: 860, height: 560}, deviceScaleFactor: 3, reducedMotion: "reduce"});
   try {
     const page = await context.newPage();
-    const openScale = async () => {
-      await page.locator("#open-keys").click();
-      await page.locator("#open-interface-scale").click();
-      await page.locator("#interface-scale-page").waitFor();
-    };
     const headingHeight = () => page.locator("#library-title").evaluate(title => title.getBoundingClientRect().height);
+    const checkParticlePixels = () => page.waitForFunction(() => {
+      const canvas = document.getElementById("particle-text");
+      const {width, height} = canvas.getBoundingClientRect();
+      return window.devicePixelRatio === 3 && canvas.width === Math.round(width * 3) && canvas.height === Math.round(height * 3);
+    });
 
     await page.goto(origin);
     await ready(page);
+    await checkParticlePixels();
     const initialFrame = await page.locator("#render-size").textContent();
-    await openScale();
+    await openDisplay(page);
     const defaultHeight = await headingHeight();
     await page.locator('[data-ui-scale="150"]').click();
     assert.equal(await page.locator('[data-ui-scale="150"]').getAttribute("aria-pressed"), "true");
@@ -315,14 +431,16 @@ async function interfaceScale(browser, origin) {
     await checkPanelBounds(page);
 
     await page.setViewportSize({width: 390, height: 360});
+    await checkParticlePixels();
     await checkPanelBounds(page);
     await page.reload();
     await ready(page);
-    await openScale();
+    await openDisplay(page);
     assert.equal(await page.locator('[data-ui-scale="150"]').getAttribute("aria-pressed"), "true");
     await page.locator("#reset-interface-scale").click();
     assert.equal(await page.locator('[data-ui-scale="100"]').getAttribute("aria-pressed"), "true");
     await checkPanelBounds(page);
+    assert.equal(await page.locator("#library-back").isVisible(), false);
   } finally {
     await context.close();
   }
@@ -362,6 +480,10 @@ try {
     try {
       browser = await engines[name].launch({headless: true, ...(name === "edge" ? {channel: "msedge"} : {})});
       console.log(`${name} ${browser.version()}`);
+      const pageErrors = [];
+      browser.on("context", context => {
+        context.on("weberror", error => pageErrors.push(error.error().message));
+      });
       for (const [description, check] of [
         ["physical size and navigation", desktopFlow],
         ["short embedded viewport", shortViewportFlow],
@@ -371,8 +493,10 @@ try {
         ["interface scale and persistence", interfaceScale],
         ["direct entries", directPages],
       ]) {
+        pageErrors.length = 0;
         try {
           await check(browser, origin, unavailableOrigin);
+          assert.deepEqual(pageErrors, [], "The browser reported uncaught page errors");
           console.log(`  Passed ${description}`);
         } catch (error) {
           failures += 1;

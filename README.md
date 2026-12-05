@@ -1,6 +1,6 @@
 # PixShell
 
-PixShell 0.12.0 is a Windows and web app for exploring a procedurally generated universe. Fly freely or follow the guided journey as distant stars change and galaxies orbit and rotate. Particle menus sit over the moving sky. [Fly in your browser](https://o0space0o.app/) · [Join the PixShell community](https://o0space0o.app/community)
+PixShell is a Windows and web app for exploring a procedurally generated universe. Fly freely or follow the guided journey as distant stars change and galaxies orbit and rotate. Particle menus sit over the moving sky. [Fly in your browser](https://o0space0o.app/) · [Join the PixShell community](https://o0space0o.app/community)
 
 PixShell preloads its 137.4-billion-light-year-wide starting survey. Flight can continue past it in any direction as the same generator extends the survey through adjoining regions. Each launch creates one time-seeded universe. Returning to a region in that session recovers its layout.
 
@@ -22,11 +22,11 @@ cargo build --release --locked
 
 The window opens over the active display's work area. Drag the particle title bar to move it. Use its controls to minimize, maximize, restore, or close. **Hide controls**, next to Minimize, leaves the sky and title bar visible. **Show controls** restores your panel and guide step. Drag an edge or corner to resize. Native Windows hit testing preserves title-bar drag, double-click maximize, and keyboard window controls.
 
-The guide starts during the automatic journey and loops while open. It walks through the camera, manual and automatic travel, keys, rendering, window controls, and the live edition. **Pause** and **Resume** control autoplay. **Next** and **Back** wrap in either direction. **Replay** begins again and **Skip** opens Flight. The left circular navigation groups Flight, Guide, Keys, and About. Menu pages, guide steps, and paginated controls send their existing particles into the dial and draw the next view from that point. Hiding and restoring the controls animates the whole menu and keeps the open view. When Windows client-area animations are disabled, the menu updates immediately.
+The guide starts during the automatic journey and loops while open. It walks through the camera, manual and automatic travel, input, rendering, window controls, and the live edition. **Pause** and **Resume** control autoplay. **Next** and **Back** wrap in either direction. **Replay** begins again and **Skip** opens Flight. The left circular navigation opens **Guide**, **Flight**, **Controls**, **Display**, and **About**. Controls and About show their own related pages in the active panel, using the same interface scale as the primary menu. Menu pages, guide steps, and paginated controls send their existing particles into the dial and draw the next view from that point. Hiding and restoring the controls animates the whole menu and keeps the open view. When Windows client-area animations are disabled, the menu updates immediately.
 
-**Tab** and **Shift+Tab** move keyboard focus. **Enter** activates a focused control. The menu exposes control names, positions, action roles, focus, and current guide or page text to Windows accessibility clients. Rebinding and restoring shortcuts happen in **Keys**. On a successful change PixShell stores the bindings in `%LOCALAPPDATA%/PixShell/Shortcuts.txt`.
+**Tab** and **Shift+Tab** move keyboard focus. **Enter** activates a focused control. The menu exposes control names, positions, action roles, focus, and current guide or page text to Windows accessibility clients. Open **Controls → Keyboard** to change or restore shortcuts. **Controls → Mouse** explains the local pointer and camera controls. On a successful shortcut change PixShell stores the bindings in `%LOCALAPPDATA%/PixShell/Shortcuts.txt`.
 
-In **About**, select **Interface scale** to cycle between 85%, 100%, 125%, and 150%. Windows saves the selection locally. The controls fit the available space in small windows, and About shows the physical frame and Windows scale.
+In **Display**, select **Interface scale** to cycle between 85%, 100%, 125%, and 150%. Windows saves the selection locally. Display also shows the physical frame and Windows scale. PixShell fits the controls to the available space in small windows.
 
 ## Flight controls
 
@@ -55,7 +55,7 @@ The journey starts in the direction you are looking. Yaw, pitch, and bank vary s
 
 In **About**, **Live PixShell** fills the area below the particle title bar. The title bar retains the paused native sky and the **Return to PixShell** control. Opening the live edition is explicit. WebView2 uses a separate local profile. A desktop build without a configured PixShell deployment shows its publication status and keeps the Return button available.
 
-Documentation, Privacy, Terms, and License are available as particle pages in **About**. The privacy page also links to the web notice. In Live PixShell, **Support on Microsoft Store** shows the Windows edition’s availability. [PixShell privacy notice](https://o0space0o.app/pixshell-privacy)
+Documentation, Privacy, Terms, and License are available as particle pages in **About**. The privacy page also links to the web notice. **About → Microsoft Store** opens the free Windows listing. From the embedded website, choose **Return to PixShell** to use the Windows app’s Store link. [PixShell privacy notice](https://o0space0o.app/pixshell-privacy) · [Microsoft Store](https://apps.microsoft.com/detail/9MZ6WTZ6CT1P)
 
 Choose **Community** in About or visit the community page to find the project, share ideas, ask questions, and report bugs. Contributions are welcome under the same license as the project. [Community](https://o0space0o.app/community) · [Discussions](https://github.com/o0space0o/PixShell/discussions) · [Issues](https://github.com/o0space0o/PixShell/issues) · [Contributing](CONTRIBUTING.md)
 
@@ -63,9 +63,9 @@ Thienpont Kevin owns the original code and publishes it under the MIT License. T
 
 ## Browser edition
 
-The browser edition uses the same Guide, Flight, Keys, and About navigation, particle text, and unobstructed flight view. The particle transitions follow the browser’s reduced-motion preference. The web edition runs the shared flight, star field, galaxy volume, and software raster code in a WebAssembly worker. It generates signed regions as needed. The desktop edition preloads its full starting survey. **Keys → Render size** shows the physical display, rendered frame, and canvas presentation. Maximum pixels is the default, with a limit of 8,294,400 pixels per frame and 5,120 per axis. Choose the Full HD or Balanced budget to reduce software rendering time. [Official PixShell homepage](https://o0space0o.app/) · [Web engine build and checks](Web/Engine/README.md)
+The browser edition uses the same five navigation sections, particle text, and unobstructed flight view. Its particle transitions follow the browser’s reduced-motion preference. The web edition runs the shared flight, star field, galaxy volume, and software raster code in a WebAssembly worker. It generates signed regions as needed. The desktop edition preloads its full starting survey. **Display** shows the physical display, rendered frame, and canvas presentation. Maximum pixels is the default, with a limit of 8,294,400 pixels per frame and 5,120 per axis. Choose the Full HD or Balanced budget to reduce software rendering time. [Official PixShell homepage](https://o0space0o.app/) · [Web engine build and checks](Web/Engine/README.md)
 
-**Keys → Interface scale** offers 85%, 100%, 125%, and 150% independently of render resolution. The browser saves this preference and the selected render budget locally. Live PixShell in the Windows app uses its separate browser profile for the content below the native caption.
+**Display → Interface scale** offers 85%, 100%, 125%, and 150% independently of render resolution. The browser saves both display preferences locally. Open **Controls → Keyboard** to manage shortcuts or **Controls → Mouse** for mouse and touch instructions. Live PixShell in the Windows app uses its separate browser profile for the content below the native caption.
 
 Web flight requires WebAssembly and module workers. Browsers without worker canvas support start in Standard canvas mode. It uses the same engine with frame presentation on the main thread. If worker canvas initialization fails, **Use standard canvas** is available as a separate action. Privacy and Community pages can be read with JavaScript disabled. [OffscreenCanvas browser support](https://developer.mozilla.org/en-US/docs/Web/API/HTMLCanvasElement/transferControlToOffscreen)
 
@@ -145,7 +145,7 @@ cargo test --release --locked hardware_renderers_agree_on_the_production_catalog
 
 The hardware test needs an interactive Windows session with a Direct3D 11 adapter. It compares GPU readback to the software raster and exercises native presentation calls from Full HD to 4K and 5120 × 1440. The flyby cases sample the approach to a generated lenticular galaxy, the center crossing, and the view back toward the galaxy after passing it. The journey cases start through Win32 keyboard dispatch, then compare frames at 48 seconds and five minutes and verify that a movement key restores manual flight. A final view moves 100 billion light-years while keeping the same orientation as at launch.
 
-See the [stability audit](<Stability audit.md>) for the 0.12.0 changes, browser release checks, and reproduction details.
+See the stability audit for release changes, tested devices and browsers, and reproduction details. [Stability audit](<Stability audit.md>)
 
 ## Hardware record
 

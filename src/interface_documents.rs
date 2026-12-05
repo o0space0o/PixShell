@@ -23,14 +23,15 @@ const DOCUMENTATION: &[&str] = &[
     "With the default keys, use W and S to move forward or back, A and D to move sideways, and E and Q to rise or descend.",
     "Use the arrow keys to look around or hold the right mouse button and move the mouse. Z and C roll the view. Steering or moving takes over from the automated journey.",
     "Hold Shift to boost. Hold Ctrl for long-range cruise. Combine them for the fastest manual travel. Use J to toggle the journey, or minus and equals to change its speed. Home resets flight.",
-    "Use the left circular menu to open Flight, Guide, Keys, or About. Use Hide controls beside Minimize to watch the sky alone. Select Show controls to pick up where you left off. F1 replays the guide and F2 toggles the controls with default bindings.",
-    "In Keys, choose an action and press its new key. Use Esc to cancel capture, except when assigning the Exit key. Reset restores the defaults. Changes are saved on this device.",
+    "The left circular menu opens Guide, Flight, Controls, Display, and About. Use Hide controls beside Minimize to watch the sky alone. Select Show controls to pick up where you left off. F1 replays the guide and F2 toggles the controls with default bindings.",
+    "Controls opens Keyboard or Mouse. In Keyboard, choose an action and press its new key. Use Esc to cancel capture, except when assigning the Exit key. Reset restores the defaults. Changes are saved on this device. Mouse shows how to steer over the sky.",
     "Tab and Shift+Tab move focus. Enter activates the focused control. Windows accessibility clients can read control names and the guide or page description.",
     "Drag the title bar to move the window. Drag a window edge or corner to resize it. The top-right controls minimize, maximize, restore, or close the window.",
+    "Display shows the physical frame size, Windows scaling, and the active renderer. Select Interface scale to cycle 85%, 100%, 125%, and 150%. The scale is saved on this device. If the window is too small, PixShell fits the interface to the available space. This setting changes the controls and text while the renderer continues drawing at the client area's physical resolution.",
     "The sky changes as you travel through newly generated regions. Light from a close galaxy bends outward around the view. Galaxy shapes resolve as they grow in view. Flight keeps a fixed field of view.",
     "Desktop launch options include --mode gpu for Direct3D 11 and --mode cpu for software rendering. Use --manual to start at the controls or --help to see all launch options.",
     "About reports the official web release status. Choose Live PixShell to open the verified edition when available. Return to PixShell resumes your desktop journey.",
-    "Choose Community in About to ask questions, discuss ideas, and report bugs. Project on GitHub opens the source repository. About also includes Store support, Privacy, Terms, and License.",
+    "The Project group in About links to the live edition, Community, source code, and Microsoft Store. The Policies group opens Privacy, Terms, and License.",
 ];
 
 const PRIVACY: &[&str] = &[
@@ -44,7 +45,7 @@ const TERMS: &[&str] = &[
     "The official PixShell Web edition is free to run in a compatible browser. It requires WebAssembly and enough memory for the selected render size. Availability can vary with the browser, device, and connection.",
     "PixShell generates a universe for exploration. Its objects, colours, distances, and motions are part of the simulation and may vary between sessions.",
     "The License page explains how you can use and share the original PixShell code. Third-party components have their own terms.",
-    "Support on Store opens the PixShell listing. Microsoft provides the current download information for the Windows edition.",
+    "Microsoft Store opens the listing for the free Windows edition of PixShell.",
 ];
 
 const LICENSE: &[&str] = &[

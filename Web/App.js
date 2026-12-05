@@ -69,7 +69,7 @@ const marks = {
   ],
   guide: ["..#####..", ".#.....#.", "#.....#.#", "#....##.#", "#...#...#", "#..##...#", "#.#.....#", ".#.....#.", "..#####.."],
   flight: ["........#", "......###", "....##.#.", "..##..#..", ".#...#...", "..#.#....", "..##.....", ".#.......", "........."],
-  keys: [".........", ".#######.", ".#.....#.", ".#.#.#.#.", ".#.....#.", ".#.###.#.", ".#######.", ".........", "........."],
+  display: [".........", "#########", "#.......#", "#.......#", "#.......#", "#########", "....#....", "..#####..", "........."],
   privacy: [
     ".........", "...###...", "..#...#..", "..#...#..", "..#####..",
     "..#.#.#..", "..#...#..", "..#####..", ".........",
@@ -141,7 +141,7 @@ function saveInterfaceScale(value) {
     status.textContent = "Interface scale " + value + "% for this session. Browser storage is unavailable.";
   }
   const focused = document.activeElement;
-  if (focused && focused.closest("#interface-scale-page")) focused.scrollIntoView({block: "nearest"});
+  if (focused && focused.closest("#display-page")) focused.scrollIntoView({block: "nearest"});
 }
 
 function paintMark(node, name) {
@@ -152,9 +152,10 @@ function paintMark(node, name) {
   };
   if (name === "orbit-arcs" || name === "galaxy") {
     if (name === "orbit-arcs") {
-      for (let quarter = 0; quarter < 4; quarter += 1) {
-        for (let i = 0; i <= 25; i += 1) {
-          const angle = quarter * Math.PI / 2 + .42 + i / 25 * (Math.PI / 2 - .84);
+      const segment = Math.PI * 2 / 5;
+      for (let arc = 0; arc < 5; arc += 1) {
+        for (let i = 0; i <= 16; i += 1) {
+          const angle = -.5 * Math.PI + arc * segment + .39 + i / 16 * (segment - .78);
           point(100 + Math.cos(angle) * 70, 102 + Math.sin(angle) * 70);
         }
       }
@@ -197,16 +198,16 @@ addEventListener("storage", (event) => {
 
 const tips = [
   ["Flight through deep space", "The journey curves through newly generated regions. The guide loops while it is open. Pause it or step through the tour at your own pace."],
-  ["Your navigation", "The circular menu opens Guide, Flight, Keys and About. Use Flight to start or stop the journey. Choose a faster or slower speed, or use Return home to reset position and orientation."],
+  ["Your navigation", "The circular menu opens Guide, Flight, Controls, Display, and About. Use Flight to start or stop the journey. Choose a faster or slower speed, or use Return home to reset position and orientation."],
   ["Fly in any direction", "Select the viewport to fly. The default W and S fly forward or backward. A and D move left and right. E and Q raise or lower the camera. Manual steering takes over the journey."],
   ["Look and roll", "Drag the viewport or use the default arrow keys to look. Z and C roll by default. On a touch screen, drag to look and hold the flight arrows to move."],
   ["Choose your speed", "In Flight, choose Slower or Faster to switch between Survey, Cruise and Deep travel. By default, hold Shift for a boost, R for cruise, or both for long-range travel in manual flight."],
   ["Pass through the field", "Distant stars fade smoothly as you pass their near limit. Galaxy formations fade before crossing the camera. Use Return home in Flight to reset your position in manual flight."],
-  ["Adjust your view", "Keys opens Render size for the universe and Interface scale for controls and text. The Render size page measures the physical display and drawn frame. Larger frames can draw more slowly."],
+  ["Adjust your view", "Open Display for Interface scale and Render size. Interface scale changes the controls and text. Render size sets the universe resolution. Display also shows the physical viewport and drawn frame."],
   ["Fly with a clear view", "Use the control icon in the title bar or the center of the circular menu to hide the interface while the journey continues. Restore it to resume the guide where you left it."],
   ["Use the guide your way", "Tab reaches the controls. Enter or Space activates a button. Back, Next and Replay let you steer this guide. It loops until you pause or skip it."],
-  ["Find information and policies", "Open Keys to change shortcuts, or About for documentation and the Privacy, Terms, and License pages. About also links to the developer’s GitHub account."],
-  ["Customize the keyboard", "In Keys, select a command and press the key you want to use. Escape cancels the change. Reset shortcuts restores the defaults. Your browser saves changes on this device."],
+  ["Find information and policies", "In About, Project links to Documentation, Community, GitHub, and the Microsoft Store. Policies contains Privacy, Terms, and License."],
+  ["Choose your controls", "Open Controls, then Keyboard, to change a shortcut. Select a command and press its new key. Escape cancels the change. Mouse explains how to steer with a mouse or touch."],
   ["Explore in your browser", "WebAssembly generates the survey around your view as you travel. The Windows edition preloads its complete finite starting catalog and offers Direct3D acceleration."],
 ];
 const guideStepMilliseconds = 10_000;
@@ -229,9 +230,10 @@ const guideParts = [byId("tour-progress"), byId("tour-title"), byId("tour-text")
 const navButtons = [...document.querySelectorAll(".section-button")];
 const stepMarks = tips.map(() => timeline.appendChild(document.createElement("span")));
 const pageTitles = {
-  about: "About PixShell", community: "PixShell community", controls: "Keyboard shortcuts", documentation: "Documentation",
-  quality: "Rendering quality", "interface-scale": "Interface scale", privacy: "PixShell privacy notice", terms: "Terms", license: "License",
-  support: "Support on Microsoft Store",
+  about: "About PixShell", community: "PixShell community", controls: "Controls", keyboard: "Keyboard shortcuts",
+  mouse: "Mouse and touch", documentation: "Documentation", display: "Display", privacy: "PixShell privacy notice",
+  terms: "Terms", license: "License",
+  store: "Microsoft Store",
 };
 let currentPanel = directPage ? libraryPanel : undefined;
 let currentButton = directPage ? byId("open-about") : undefined;
@@ -399,25 +401,25 @@ function showPage(name, button, focus = button) {
   showPanel(libraryPanel, button, () => {
     byId("library-title").textContent = pageTitles[name];
     for (const page of Object.keys(pageTitles)) byId(page + "-page").hidden = page !== name;
-    byId("library-back").hidden = name === "about" || button !== byId("open-about");
+    const back = byId("library-back");
+    back.hidden = name === button.dataset.menu;
+    if (!back.hidden) back.textContent = "Back to " + button.querySelector("[data-particle-text]").textContent;
     libraryPanel.scrollTop = 0;
     libraryScroll.scrollTop = 0;
     if (!controlsHidden) byId("library-title").focus({preventScroll: true});
   }, focus);
 }
 
-const keysButton = byId("open-keys");
-const aboutButton = byId("open-about");
 byId("open-flight").addEventListener("click", showFlight);
 byId("close-flight").addEventListener("click", closePanel);
 byId("close-library").addEventListener("click", closePanel);
-keysButton.addEventListener("click", () => showPage("controls", keysButton));
-aboutButton.addEventListener("click", () => showPage("about", aboutButton));
-byId("library-back").addEventListener("click", () => showPage("about", aboutButton));
-byId("open-quality").addEventListener("click", () => showPage("quality", keysButton));
-byId("open-interface-scale").addEventListener("click", () => showPage("interface-scale", keysButton));
+for (const button of navButtons.filter((button) => button.dataset.menu)) {
+  button.addEventListener("click", () => showPage(button.dataset.menu, button));
+}
+byId("library-back").addEventListener("click", () => showPage(currentButton.dataset.menu, currentButton));
 for (const button of libraryPanel.querySelectorAll("[data-page]")) {
-  button.addEventListener("click", () => showPage(button.dataset.page, aboutButton));
+  const parent = byId(button.closest("[data-menu-parent]").dataset.menuParent);
+  button.addEventListener("click", () => showPage(button.dataset.page, parent));
 }
 
 if (embedded) {
@@ -439,17 +441,17 @@ if (embedded) {
   });
 }
 
-const storeListing = byId("support-page").dataset.storeListing;
+const storeListing = byId("store-page").dataset.storeListing;
 if (/^https:\/\/apps\.microsoft\.com\/detail\/[a-z\d]{12}$/i.test(storeListing)) {
-  byId("store-support-status").textContent = embedded
-    ? "PixShell for Windows is available for free. Return to the Windows app and choose About, then Support on Store to open the listing."
+  byId("store-availability").textContent = embedded
+    ? "PixShell for Windows is available for free. Choose Return to PixShell, then About → Microsoft Store to open the listing."
     : "PixShell for Windows is available for free on Microsoft Store.";
   if (!embedded) {
-    const checkout = byId("store-checkout");
-    checkout.href = storeListing;
-    checkout.target = "_blank";
-    checkout.rel = "noopener";
-    checkout.hidden = false;
+    const storeLink = byId("store-link");
+    storeLink.href = storeListing;
+    storeLink.target = "_blank";
+    storeLink.rel = "noopener";
+    storeLink.hidden = false;
   }
 }
 
@@ -503,7 +505,7 @@ const shortcuts = createShortcuts({
   notice: byId("shortcut-notice"),
   reset: byId("reset-shortcuts"),
   clearInputs,
-  isActive: () => !controlsHidden && currentPanel === libraryPanel && !byId("controls-page").hidden,
+  isActive: () => !controlsHidden && currentPanel === libraryPanel && !byId("keyboard-page").hidden,
 });
 
 function sameSize(a, b) {
@@ -523,7 +525,7 @@ function reportSizes() {
   let detail = "Updating the frame size.";
   if (sameSize(targetSize, rejectedSize)) detail = "This frame size is unavailable. Choose a smaller quality mode.";
   else if (sameSize(targetSize, presentedSize)) detail = sameSize(targetSize, displaySize)
-    ? "Rendering at physical display size."
+    ? "Rendering at physical viewport size."
     : "This quality mode scales the frame to fit the display.";
   updateSizeReadout("render-size-status", detail);
 }

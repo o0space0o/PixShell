@@ -9,7 +9,7 @@ Copy the package identity name, publisher, and publisher display name exactly fr
     -IdentityName '<Partner Center package identity name>' `
     -Publisher '<Partner Center publisher>' `
     -PublisherDisplayName '<Partner Center publisher display name>' `
-    -PackageVersion '1.11.1.0' `
+    -PackageVersion '<new four-part Store package version>' `
     -PreviousPackageVersion '<highest accepted version for an existing listing>'
 ```
 

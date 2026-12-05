@@ -94,6 +94,7 @@ pub fn run(mode: ExecutionMode, start_journey: bool) -> Result<()> {
     let mut release = ReleaseCheck::start();
     let mut status = UiStatus {
         release: release.status(),
+        renderer: Some(mode),
         ..UiStatus::default()
     };
     match InterfaceScale::load() {
@@ -509,7 +510,10 @@ impl Window {
                     action,
                     UiAction::Flight
                         | UiAction::Guide
+                        | UiAction::Controls
                         | UiAction::Keyboard
+                        | UiAction::Mouse
+                        | UiAction::Display
                         | UiAction::About
                         | UiAction::ReplayGuide
                 ) {

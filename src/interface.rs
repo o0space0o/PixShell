@@ -3,6 +3,7 @@ use std::f32::consts::{PI, TAU};
 use windows::core::Result;
 
 use crate::official::ReleaseStatus;
+use crate::registry::ExecutionMode;
 use crate::render::ProjectedStar;
 
 #[path = "interface_documents.rs"]
@@ -33,6 +34,16 @@ const CAPTION_BUTTON: f32 = 48.0;
 const LIVE_RETURN_X: f32 = 148.0;
 const MIN_LAYOUT_WIDTH: f32 = 480.0;
 const MIN_LAYOUT_HEIGHT: f32 = 540.0;
+const MENU_RADIUS: f32 = 76.0;
+const MENU_PAGES: [(UiAction, &str); 5] = [
+    (UiAction::Guide, "Guide"),
+    (UiAction::Flight, "Flight"),
+    (UiAction::Controls, "Controls"),
+    (UiAction::Display, "Display"),
+    (UiAction::About, "About"),
+];
+const MENU_STEP: f32 = TAU / MENU_PAGES.len() as f32;
+const MOUSE_HELP: &str = "Hold the right mouse button over the sky and move the mouse to look around. Release it to stop steering. Steering takes over from the automated journey.";
 
 fn dpi_scale(dpi: u32, preference: InterfaceScale) -> f32 {
     (dpi.max(1) as f32 / 96.0) * (f32::from(preference.percent()) / 100.0)
@@ -129,16 +140,14 @@ pub(crate) enum UiLink {
 }
 
 impl UiLink {
-    const ALL: [Self; 8] = [
+    const PROJECT: [Self; 5] = [
         Self::Documentation,
         Self::Website,
         Self::Community,
         Self::Github,
-        Self::Privacy,
-        Self::Terms,
-        Self::License,
         Self::Store,
     ];
+    const POLICIES: [Self; 3] = [Self::Privacy, Self::Terms, Self::License];
 
     fn label(self) -> &'static str {
         match self {
@@ -146,7 +155,7 @@ impl UiLink {
             Self::Website => "Live PixShell",
             Self::Community => "Community",
             Self::Github => "Project on GitHub",
-            Self::Store => "Support on Store",
+            Self::Store => "Microsoft Store",
             Self::Privacy => "Privacy",
             Self::Terms => "Terms",
             Self::License => "License",
@@ -163,7 +172,10 @@ pub(crate) enum UiAction {
     ToggleMenu,
     Flight,
     Guide,
+    Controls,
     Keyboard,
+    Mouse,
+    Display,
     About,
     ToggleJourney,
     Slower,
@@ -181,6 +193,7 @@ pub(crate) enum UiAction {
     ResetBindings,
     Open(UiLink),
     Back,
+    BackToControls,
     PreviousDocument,
     NextDocument,
     ReturnNative,
@@ -229,6 +242,7 @@ pub(crate) struct UiStatus {
     pub(crate) live_failed: bool,
     pub(crate) live_controls_ready: bool,
     pub(crate) interface_scale: InterfaceScale,
+    pub(crate) renderer: Option<ExecutionMode>,
     pub(crate) release: ReleaseStatus,
 }
 
@@ -316,7 +330,43 @@ pub(crate) struct UiLayout {
     visible_rows: usize,
     document_lines: Vec<String>,
     guide_text: Option<GuideText>,
-    display_status: Option<String>,
+    display: Option<DisplayInfo>,
+}
+
+struct DisplayInfo {
+    frame: String,
+    windows_scale: String,
+    renderer: &'static str,
+    limited_by_window: bool,
+}
+
+struct AboutGroup {
+    heading: &'static str,
+    links: &'static [UiLink],
+    left: f32,
+    top: f32,
+    width: f32,
+}
+
+fn about_groups(inner: f32) -> [AboutGroup; 2] {
+    let wide = inner >= 306.0;
+    let width = if wide { (inner - 7.0) * 0.5 } else { inner };
+    [
+        AboutGroup {
+            heading: "Project",
+            links: &UiLink::PROJECT,
+            left: 0.0,
+            top: 101.0,
+            width,
+        },
+        AboutGroup {
+            heading: "Policies",
+            links: &UiLink::POLICIES,
+            left: if wide { width + 7.0 } else { 0.0 },
+            top: if wide { 101.0 } else { 296.0 },
+            width,
+        },
+    ]
 }
 
 impl UiLayout {
@@ -380,7 +430,10 @@ impl UiLayout {
 enum Page {
     Flight,
     Guide,
+    Controls,
     Keyboard,
+    Mouse,
+    Display,
     About,
     Document(UiLink),
 }
@@ -390,7 +443,8 @@ impl Page {
         match self {
             Self::Flight => UiAction::Flight,
             Self::Guide => UiAction::Guide,
-            Self::Keyboard => UiAction::Keyboard,
+            Self::Controls | Self::Keyboard | Self::Mouse => UiAction::Controls,
+            Self::Display => UiAction::Display,
             Self::About | Self::Document(_) => UiAction::About,
         }
     }
@@ -462,13 +516,13 @@ const GUIDE: &[GuideStep] = &[
     },
     GuideStep {
         title: "Make the controls yours",
-        body: "Open Keys to change a shortcut. Select a command, then press the key you want to use. Press Tab to move through the particle controls.",
-        highlight: Some(UiAction::Keyboard),
+        body: "Open Controls, then Keyboard, to change shortcuts. Select a command and press its new key. The Mouse page explains how to steer.",
+        highlight: Some(UiAction::Controls),
     },
     GuideStep {
         title: "Arrange your view",
-        body: "Drag the title bar to move the window, or drag an edge to resize it. The title bar controls minimize, maximize, or close the view.",
-        highlight: Some(UiAction::ToggleMaximize),
+        body: "Open Display to see the physical frame and change the interface scale. Drag the title bar to move the window, or drag an edge to resize it.",
+        highlight: Some(UiAction::Display),
     },
     GuideStep {
         title: "Watch without controls",
@@ -482,8 +536,8 @@ const GUIDE: &[GuideStep] = &[
     },
     GuideStep {
         title: "Choose a renderer",
-        body: "PixShell for Windows starts in Direct3D mode. Launch with --mode cpu to select software rendering. About explains both and links to the web edition.",
-        highlight: Some(UiAction::About),
+        body: "Display shows the active renderer. PixShell starts in Direct3D 11 mode by default. Launch with --mode cpu to select software rendering.",
+        highlight: Some(UiAction::Display),
     },
     GuideStep {
         title: "Continue the journey",
@@ -714,7 +768,10 @@ impl Interface {
             }
             UiAction::Flight => self.navigate(Page::Flight),
             UiAction::Guide => self.navigate(Page::Guide),
+            UiAction::Controls | UiAction::BackToControls => self.navigate(Page::Controls),
             UiAction::Keyboard => self.navigate(Page::Keyboard),
+            UiAction::Mouse => self.navigate(Page::Mouse),
+            UiAction::Display => self.navigate(Page::Display),
             UiAction::About | UiAction::Back => self.navigate(Page::About),
             UiAction::ToggleJourney => return Some(UiCommand::ToggleJourney),
             UiAction::Slower => return Some(UiCommand::Slower),
@@ -838,6 +895,19 @@ impl Interface {
 
     fn present(&mut self, target: View, after: AfterCollapse) {
         if self.view.page != target.page {
+            self.focused = match (self.view.page, target.page, self.focused) {
+                (Page::Controls, Page::Keyboard, Some(UiAction::Keyboard))
+                | (Page::Controls, Page::Mouse, Some(UiAction::Mouse)) => {
+                    Some(UiAction::BackToControls)
+                }
+                (Page::Keyboard, Page::Controls, Some(UiAction::BackToControls)) => {
+                    Some(UiAction::Keyboard)
+                }
+                (Page::Mouse, Page::Controls, Some(UiAction::BackToControls)) => {
+                    Some(UiAction::Mouse)
+                }
+                (_, _, focused) => focused,
+            };
             self.document = match target.page {
                 Page::Document(link) => Some(document(link)),
                 _ => None,
@@ -868,17 +938,17 @@ impl Interface {
         let caption_height = caption.height * caption.scale;
         let [w, h] = [width as f32 / scale, height as f32 / scale];
         let live_top = caption_height.ceil() + 1.0;
-        let display_status =
-            (!status.live && self.expanded && self.view.page == Page::About).then(|| {
-                let percent = (f64::from(dpi) * 100.0 / 96.0).round() as u32;
-                format!("{width} × {height} px · {percent}% DPI")
-            });
-        let mut description = self.description(status);
-        if let Some(display) = &display_status {
-            description.push_str(" Render area ");
-            description.push_str(display);
-            description.push('.');
-        }
+        let display = (!status.live && self.view.page == Page::Display).then(|| DisplayInfo {
+            frame: format!("{width} × {height} px"),
+            windows_scale: format!("{}%", (f64::from(dpi) * 100.0 / 96.0).round() as u32),
+            renderer: match status.renderer {
+                Some(ExecutionMode::Gpu) => "Direct3D 11",
+                Some(ExecutionMode::Cpu) => "Software (CPU)",
+                None => "Unavailable",
+            },
+            limited_by_window: scale < dpi_scale(dpi, preference),
+        });
+        let description = self.description(status, display.as_ref());
         let mut layout = UiLayout {
             controls: Vec::new(),
             moving_controls: Vec::new(),
@@ -903,11 +973,11 @@ impl Interface {
             dpi,
             caption: UiRect::new(0.0, 0.0, width as f32, caption_height),
             panel: None,
-            dial: [108.0, 183.0],
+            dial: [112.0, 183.0],
             visible_rows: 0,
             document_lines: Vec::new(),
             guide_text: None,
-            display_status,
+            display,
         };
 
         if status.live {
@@ -937,19 +1007,16 @@ impl Interface {
                 UiRect::new(layout.dial[0] - 25.0, layout.dial[1] - 25.0, 50.0, 50.0),
                 ControlDesign::Radial,
             );
-            for (shift, action, label) in [
-                ([0.0, -70.0], UiAction::Guide, "Guide"),
-                ([70.0, 0.0], UiAction::Flight, "Flight"),
-                ([0.0, 70.0], UiAction::Keyboard, "Keys"),
-                ([-70.0, 0.0], UiAction::About, "About"),
-            ] {
+            for (index, (action, label)) in MENU_PAGES.into_iter().enumerate() {
+                let angle = -PI * 0.5 + index as f32 * MENU_STEP;
+                let (sine, cosine) = angle.sin_cos();
                 layout.change(
                     action,
                     label,
                     UiRect::new(
-                        layout.dial[0] + shift[0] - 29.0,
-                        layout.dial[1] + shift[1] - 26.0,
-                        58.0,
+                        layout.dial[0] + MENU_RADIUS * cosine - 36.0,
+                        layout.dial[1] + MENU_RADIUS * sine - 26.0,
+                        72.0,
                         52.0,
                     ),
                     ControlDesign::Radial,
@@ -997,7 +1064,7 @@ impl Interface {
         layout
     }
 
-    fn description(&self, status: &UiStatus) -> String {
+    fn description(&self, status: &UiStatus, display: Option<&DisplayInfo>) -> String {
         if status.live && !status.release.verified() {
             return format!(
                 "{}. Select Return to PixShell to rejoin the journey.",
@@ -1031,18 +1098,38 @@ impl Interface {
                 },
                 status.speed_label
             ),
+            Page::Controls => {
+                "Controls. Open Keyboard to change shortcuts, or Mouse for steering instructions."
+                    .into()
+            }
             Page::Keyboard => "Keyboard shortcuts. Select a command to change its key.".to_string(),
+            Page::Mouse => format!("Mouse. {MOUSE_HELP}"),
+            Page::Display => {
+                let display = display.expect("the native Display page has frame metrics");
+                let limit = if display.limited_by_window {
+                    " This window limits the selected interface scale."
+                } else {
+                    ""
+                };
+                format!(
+                    "Display. Physical frame {}. Windows scale {}. Renderer {}. Interface scale {}%.{}",
+                    display.frame,
+                    display.windows_scale,
+                    display.renderer,
+                    status.interface_scale.percent(),
+                    limit
+                )
+            }
             Page::About => format!(
-                "About PixShell. Website, community, project, support, and policies. {}. Interface scale {}%.",
+                "About PixShell. Project links include documentation, the website, community, source, and support. Policies include privacy, terms, and license. {}.",
                 status.release.label(),
-                status.interface_scale.percent()
             ),
             Page::Document(_) => self.document.as_ref().map_or_else(
                 || "Information".to_string(),
                 |document| format!("{}. {}", document.title, document.lines.join(" ")),
             ),
         };
-        if matches!(self.view.page, Page::About | Page::Keyboard)
+        if matches!(self.view.page, Page::About | Page::Display | Page::Keyboard)
             && let Some(notice) = &status.notice
         {
             description.push(' ');
@@ -1069,7 +1156,10 @@ impl Interface {
                 height
             }
             Page::Flight => 282.0,
-            Page::About if inner >= 306.0 => 376.0,
+            Page::Controls => 172.0,
+            Page::Mouse => 264.0,
+            Page::Display => 340.0,
+            Page::About if inner >= 306.0 => 350.0,
             Page::About => 459.0,
             Page::Keyboard | Page::Document(_) => (h - y - 22.0).clamp(260.0, 472.0),
         };
@@ -1078,6 +1168,17 @@ impl Interface {
             layout.change(action, label, UiRect::new(x, y, width, 34.0), design);
         };
         let gap = 7.0;
+        if matches!(self.view.page, Page::Keyboard | Page::Mouse) {
+            button(
+                layout,
+                left + inner - 84.0,
+                y + 11.0,
+                84.0,
+                UiAction::BackToControls,
+                "‹ Controls",
+                ControlDesign::Button,
+            );
+        }
         match self.view.page {
             Page::Guide => {
                 let btn = (inner - 3.0 * gap) / 4.0;
@@ -1153,6 +1254,23 @@ impl Interface {
                     );
                 }
             }
+            Page::Controls => {
+                for (index, (action, label)) in
+                    [(UiAction::Keyboard, "Keyboard"), (UiAction::Mouse, "Mouse")]
+                        .into_iter()
+                        .enumerate()
+                {
+                    button(
+                        layout,
+                        left,
+                        y + 67.0 + index as f32 * 44.0,
+                        inner.min(196.0),
+                        action,
+                        label,
+                        ControlDesign::Button,
+                    );
+                }
+            }
             Page::Keyboard => {
                 let previous_rows = self.binding_rows;
                 self.binding_rows = ((height - 192.0) / 40.0).floor().clamp(1.0, 7.0) as usize;
@@ -1221,36 +1339,29 @@ impl Interface {
                     }
                 }
             }
-            Page::About => {
-                let wide = inner >= 306.0;
-                let width = if wide { (inner - gap) * 0.5 } else { inner };
-                for (index, link) in UiLink::ALL.into_iter().enumerate() {
-                    let [column, row] = if wide {
-                        [index % 2, index / 2]
-                    } else {
-                        [0, index]
-                    };
-                    button(
-                        layout,
-                        left + column as f32 * (width + gap),
-                        y + 104.0 + row as f32 * if wide { 43.0 } else { 34.0 },
-                        width,
-                        UiAction::Open(link),
-                        link.label(),
-                        ControlDesign::Link,
-                    );
-                }
+            Page::Mouse => {}
+            Page::Display => {
                 layout.change(
                     UiAction::CycleInterfaceScale,
                     format!("Interface scale {}%", status.interface_scale.percent()),
-                    UiRect::new(
-                        left,
-                        y + if wide { 277.0 } else { 386.0 },
-                        inner.min(196.0),
-                        34.0,
-                    ),
+                    UiRect::new(left, y + 226.0, inner.min(196.0), 34.0),
                     ControlDesign::Button,
                 );
+            }
+            Page::About => {
+                for group in about_groups(inner) {
+                    for (row, &link) in group.links.iter().enumerate() {
+                        button(
+                            layout,
+                            left + group.left,
+                            y + group.top + 19.0 + row as f32 * 34.0,
+                            group.width,
+                            UiAction::Open(link),
+                            link.label(),
+                            ControlDesign::Link,
+                        );
+                    }
+                }
             }
             Page::Document(_) => {
                 let has_web_policies = self
@@ -1342,9 +1453,9 @@ impl Interface {
         let open_start = paint.particles.len();
         let controls = layout.controls.iter().chain(&layout.moving_controls);
         if open > 0.0 {
-            for quarter in 0..4 {
-                let angle = quarter as f32 * PI * 0.5 + 0.42;
-                paint.arc(dial, 70.0, angle, PI * 0.5 - 0.84, 0.78, BORDER);
+            for index in 0..MENU_PAGES.len() {
+                let angle = -PI * 0.5 + index as f32 * MENU_STEP + 0.41;
+                paint.arc(dial, MENU_RADIUS, angle, MENU_STEP - 0.82, 0.78, BORDER);
             }
             for control in controls
                 .clone()
@@ -1371,10 +1482,16 @@ impl Interface {
                     continue;
                 }
                 paint.nav_icon([center[0], center[1] - 8.0], control.action, ink);
+                let label_height = paint.label_height(
+                    &control.label,
+                    18.0,
+                    control.rect.width() / layout.scale - 4.0,
+                    true,
+                )?;
                 paint.text(
                     [center[0], center[1] + 4.0],
                     &control.label,
-                    18.0,
+                    label_height,
                     ink,
                     true,
                     true,
@@ -1587,15 +1704,18 @@ impl Interface {
                     )?;
                 }
             }
+            Page::Controls => {
+                paint.text([left, top + 22.0], "Controls", 28.0, TEXT, true, false)?;
+            }
             Page::Keyboard => {
                 paint.text(
                     [left, top + 22.0],
-                    if width < 250.0 {
-                        "Shortcuts"
+                    if width < 330.0 {
+                        "Keyboard"
                     } else {
                         "Keyboard shortcuts"
                     },
-                    28.0,
+                    26.0,
                     TEXT,
                     true,
                     false,
@@ -1638,6 +1758,53 @@ impl Interface {
                     )?;
                 }
             }
+            Page::Mouse => {
+                paint.text([left, top + 22.0], "Mouse", 28.0, TEXT, true, false)?;
+                for (line, row) in wrap(MOUSE_HELP, width, 17.0).into_iter().enumerate() {
+                    paint.text(
+                        [left, top + 63.0 + line as f32 * 22.0],
+                        &row,
+                        17.0,
+                        TEXT,
+                        false,
+                        false,
+                    )?;
+                }
+            }
+            Page::Display => {
+                paint.text([left, top + 22.0], "Display", 28.0, TEXT, true, false)?;
+                let display = layout
+                    .display
+                    .as_ref()
+                    .expect("the Display panel has metrics");
+                for (index, (heading, value)) in [
+                    ("Physical frame", display.frame.as_str()),
+                    ("Windows scale", display.windows_scale.as_str()),
+                    ("Renderer", display.renderer),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let y = top + 62.0 + index as f32 * 50.0;
+                    paint.text([left, y], heading, 14.0, SECONDARY, false, false)?;
+                    paint.text([left, y + 18.0], value, 19.0, TEXT, true, false)?;
+                }
+                if let Some(notice) = status.notice.as_deref().or(display
+                    .limited_by_window
+                    .then_some("This window limits the selected interface scale."))
+                {
+                    for (line, row) in wrap(notice, width, 14.0).into_iter().take(2).enumerate() {
+                        paint.text(
+                            [left, top + 276.0 + line as f32 * 17.0],
+                            &row,
+                            14.0,
+                            ACCENT,
+                            false,
+                            false,
+                        )?;
+                    }
+                }
+            }
             Page::About => {
                 paint.text(
                     [left, top + 22.0],
@@ -1661,6 +1828,16 @@ impl Interface {
                         false,
                     )?;
                 }
+                for group in about_groups(width) {
+                    paint.text(
+                        [left + group.left, top + group.top],
+                        group.heading,
+                        14.0,
+                        SECONDARY,
+                        true,
+                        false,
+                    )?;
+                }
                 if let Some(notice) = status.notice.as_deref() {
                     for (line, row) in wrap(notice, width, 14.0).into_iter().take(2).enumerate() {
                         paint.text(
@@ -1672,15 +1849,6 @@ impl Interface {
                             false,
                         )?;
                     }
-                } else if let Some(display) = &layout.display_status {
-                    paint.text(
-                        [left, panel.bottom - 30.0],
-                        display,
-                        14.0,
-                        SECONDARY,
-                        false,
-                        false,
-                    )?;
                 }
             }
             Page::Document(_) => {
@@ -1885,10 +2053,16 @@ impl Paint<'_> {
     }
 
     fn point(&mut self, center: [f32; 2], radius: f32, color: [f32; 3]) {
+        let size = radius * self.scale;
+        let reference = size * 0.65;
+        // Keep subpixel marks readable in a compact window and tighten the
+        // individual particles as the same geometry gains physical pixels.
+        let sigma = (size * 0.48).max(reference.min(0.39));
+        let gain = (reference / sigma).min(1.20);
         self.particles.push(ProjectedStar::gaussian(
             center.map(|value| value * self.scale),
-            [radius * 0.65 * self.scale; 2],
-            shade(color, self.alpha),
+            [sigma; 2],
+            shade(color, self.alpha * gain),
         ));
     }
 
@@ -1944,8 +2118,16 @@ impl Paint<'_> {
         let (samples, width) = self.font.samples(text, em, strong)?;
         let x = (position[0] * self.scale - if centered { width * 0.5 } else { 0.0 }).round();
         let y = (position[1] * self.scale).round();
-        let ink = shade(color, self.alpha);
-        let radius = if em < 17 { 0.42 } else { 0.46 };
+        // Preserve the small text lattice while narrowing the larger glyph
+        // particles. A modest peak gain keeps the finer dots readable.
+        let (radius, gain) = if em < 17 {
+            (0.42, 1.0)
+        } else {
+            let detail = (f32::from(em - 17) / 22.0).min(1.0);
+            let radius = 0.40 - 0.045 * detail;
+            (radius, 0.46 / radius)
+        };
+        let ink = shade(color, self.alpha * gain);
         self.particles
             .extend(samples.iter().map(|&(dx, dy, coverage)| {
                 ProjectedStar::gaussian([x + dx, y + dy], [radius; 2], shade(ink, coverage))
@@ -2045,12 +2227,17 @@ impl Paint<'_> {
                     self.line(edge[0], edge[1], color, 0.9);
                 }
             }
-            UiAction::Keyboard => {
+            UiAction::Controls => {
                 self.square([x - 8.0, y - 5.0], [x + 8.0, y + 5.0], color);
                 for i in -1..=1 {
                     self.point([x + i as f32 * 4.0, y - 1.7], 1.0, color);
                 }
                 self.line([x - 3.0, y + 2.0], [x + 3.0, y + 2.0], color, 0.9);
+            }
+            UiAction::Display => {
+                self.square([x - 8.0, y - 6.0], [x + 8.0, y + 4.0], color);
+                self.line([x, y + 4.0], [x, y + 8.0], color, 0.9);
+                self.line([x - 4.0, y + 8.0], [x + 4.0, y + 8.0], color, 0.9);
             }
             UiAction::About => {
                 self.arc(center, 7.2, 0.0, TAU, 0.93, color);
@@ -2293,7 +2480,17 @@ mod tests {
             .iter()
             .filter(|control| matches!(control.action, UiAction::Open(_)))
             .collect();
-        assert_eq!(links.len(), UiLink::ALL.len());
+        assert_eq!(
+            links
+                .iter()
+                .map(|control| control.action)
+                .collect::<Vec<_>>(),
+            UiLink::PROJECT
+                .into_iter()
+                .chain(UiLink::POLICIES)
+                .map(UiAction::Open)
+                .collect::<Vec<_>>()
+        );
         assert!(links.iter().all(|control| {
             control.rect.bottom < 540.0
                 && ui.action_is_available(&layout, control.action)
@@ -2305,6 +2502,60 @@ mod tests {
             .unwrap();
         assert_eq!(community.label, "Community");
         assert!(layout.description.contains("community"));
+        assert!(layout.description.contains("Policies"));
+        assert!(links[4].rect.bottom < links[5].rect.top);
+        assert!(
+            !layout
+                .controls
+                .iter()
+                .any(|control| { control.action == UiAction::CycleInterfaceScale })
+        );
+
+        let wide = ui.layout(1200, 780, 96, &status);
+        let links: Vec<_> = wide
+            .controls
+            .iter()
+            .filter(|control| matches!(control.action, UiAction::Open(_)))
+            .collect();
+        assert!(links[0].rect.right < links[5].rect.left);
+        assert_eq!(links[0].rect.top, links[5].rect.top);
+    }
+
+    #[test]
+    fn controls_children_keep_their_parent_highlight_and_return_focus() {
+        let mut ui = Interface::new();
+        let status = UiStatus {
+            interface_scale: InterfaceScale::Largest,
+            bindings: vec![("Fly forward".into(), "W".into())],
+            ..UiStatus::default()
+        };
+        ui.activate(UiAction::Controls);
+        finish_transition(&mut ui);
+        for (action, page) in [
+            (UiAction::Keyboard, Page::Keyboard),
+            (UiAction::Mouse, Page::Mouse),
+        ] {
+            let layout = ui.layout(480, 360, 96, &status);
+            assert_eq!(layout.view.page, Page::Controls);
+            ui.focus_control(&layout, Some(action));
+            assert_eq!(ui.focused_action(&layout), Some(action));
+            ui.activate(action);
+            assert!(!ui.action_is_available(&layout, action));
+            finish_transition(&mut ui);
+            let child = ui.layout(480, 360, 96, &status);
+            assert_eq!(child.view.page, page);
+            assert_eq!(child.view.page.action(), UiAction::Controls);
+            assert_eq!(ui.focused_action(&child), Some(UiAction::BackToControls));
+            if action == UiAction::Mouse {
+                assert!(child.description.contains(MOUSE_HELP));
+            } else {
+                assert!(ui.action_is_available(&child, UiAction::Rebind(0)));
+            }
+            ui.activate(UiAction::BackToControls);
+            finish_transition(&mut ui);
+            let returned = ui.layout(480, 360, 96, &status);
+            assert_eq!(ui.focused_action(&returned), Some(action));
+        }
     }
 
     #[test]
@@ -2320,6 +2571,7 @@ mod tests {
         let viewports = [
             (320, 240, 96),
             (480, 360, 96),
+            (480, 540, 96),
             (640, 360, 144),
             (960, 600, 192),
             (480, 900, 192),
@@ -2340,7 +2592,10 @@ mod tests {
             for action in [
                 UiAction::Guide,
                 UiAction::Flight,
+                UiAction::Controls,
                 UiAction::Keyboard,
+                UiAction::Mouse,
+                UiAction::Display,
                 UiAction::About,
                 UiAction::Open(UiLink::Documentation),
             ] {
@@ -2361,6 +2616,23 @@ mod tests {
                     }),
                     "{action:?} controls at {width}×{height}, {dpi} DPI, {scale:?}"
                 );
+                let dial: Vec<_> = layout
+                    .controls
+                    .iter()
+                    .filter(|control| control.design == ControlDesign::Radial)
+                    .collect();
+                assert_eq!(dial.len(), MENU_PAGES.len() + 1);
+                for (i, control) in dial.iter().enumerate() {
+                    let rect = control.rect;
+                    assert_eq!(layout.action_at(rect.center()), Some(control.action));
+                    assert!(rect.right < panel.left && rect.top > layout.caption.bottom);
+                    assert!(dial[..i].iter().all(|other| {
+                        rect.right <= other.rect.left
+                            || other.rect.right <= rect.left
+                            || rect.bottom <= other.rect.top
+                            || other.rect.bottom <= rect.top
+                    }));
+                }
             }
             status.live = true;
             status.live_controls_ready = true;
@@ -2389,7 +2661,7 @@ mod tests {
     }
 
     #[test]
-    fn guide_reflows_all_twelve_steps_and_displays_the_physical_resolution() {
+    fn guide_reflows_all_twelve_steps() {
         let mut ui = Interface::new();
         ui.set_motion_enabled(false);
         let status = UiStatus::default();
@@ -2402,13 +2674,6 @@ mod tests {
             assert!(text.body_top() + text.body.len() as f32 * 22.0 < progress);
             ui.activate(UiAction::NextGuide);
         }
-        ui.activate(UiAction::About);
-        let layout = ui.layout(480, 360, 144, &status);
-        assert_eq!(
-            layout.display_status.as_deref(),
-            Some("480 × 360 px · 150% DPI")
-        );
-        assert!(layout.description.contains("Render area 480 × 360 px"));
     }
 
     #[test]
@@ -2609,8 +2874,11 @@ mod tests {
     fn interface_scale_changes_the_menu_and_live_caption_with_the_same_client_size() {
         let mut interface = Interface::new();
         interface.set_motion_enabled(false);
-        interface.activate(UiAction::About);
-        let mut status = UiStatus::default();
+        interface.activate(UiAction::Display);
+        let mut status = UiStatus {
+            renderer: Some(ExecutionMode::Cpu),
+            ..UiStatus::default()
+        };
         let standard = interface.layout(1920, 1032, 96, &status);
         status.interface_scale = InterfaceScale::Largest;
         let larger = interface.layout(1920, 1032, 96, &status);
@@ -2627,6 +2895,15 @@ mod tests {
             interface.activate(control.action),
             Some(UiCommand::CycleInterfaceScale)
         );
+        let compact = interface.layout(480, 360, 144, &status);
+        let display = compact.display.as_ref().unwrap();
+        assert_eq!(display.frame, "480 × 360 px");
+        assert_eq!(display.windows_scale, "150%");
+        assert_eq!(display.renderer, "Software (CPU)");
+        assert!(display.limited_by_window);
+        assert!(compact.description.contains("Physical frame 480 × 360 px"));
+        assert!(compact.description.contains("Windows scale 150%"));
+        assert!(compact.description.contains("Interface scale 150%"));
         status.live = true;
         status.release = ReleaseStatus::Current;
         let live = interface.layout(1920, 1032, 96, &status);

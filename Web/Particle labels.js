@@ -7,6 +7,7 @@ export function attachParticleLabels(canvas) {
   const forcedColors = matchMedia("(forced-colors: active)");
   const range = document.createRange();
   let ratio = 1;
+  let densityProgress = 0;
   let interfaceScale = 1;
   let labels = [];
   let dirty = true;
@@ -56,10 +57,13 @@ export function attachParticleLabels(canvas) {
     const clip = scrollClip(node);
     const color = style.color;
     const fontSize = parseFloat(style.fontSize);
-    const smallFont = fontSize < 17 * interfaceScale;
-    const pitch = (smallFont ? 1.65 : 2) * interfaceScale;
+    const compactNavigation = root.dataset.interfaceLayout?.includes("compact") && node.closest("#orbit-pages");
+    const glyphScale = compactNavigation ? Math.min(interfaceScale, fontSize / 15) : interfaceScale;
+    const smallFont = fontSize < 17 * glyphScale;
+    const pitch = (smallFont ? 1.65 : 2) * glyphScale;
     const rowPitch = pitch * .875;
-    const dotSize = (smallFont ? 1.28 : 1.58) * interfaceScale * ratio;
+    const dotFactor = .94 - .14 * densityProgress;
+    const dotSize = (smallFont ? 1.28 : 1.58) * glyphScale * ratio * dotFactor;
     // Keep readable contrast even while a button is disabled.
     const emphasis = node.matches(":disabled") ? .62 : 1;
     const points = [[], [], [], []];
@@ -107,15 +111,16 @@ export function attachParticleLabels(canvas) {
           const dx = Math.max(-.45, Math.min(.45, sampleX / weight - cx)) * .65;
           const dy = Math.max(-.45, Math.min(.45, sampleY / weight - cy)) * .65;
           const level = Math.min(3, Math.floor(weight / (pitch * maskScale) ** 2 * 6.2));
-          points[level].push((x + cx + dx) * ratio - dotSize / 2, (y + cy + dy) * ratio - dotSize / 2);
+          points[level].push((x + cx + dx) * ratio, (y + cy + dy) * ratio);
         }
       }
     }
-    return {node, points, color, emphasis, dotSize};
+    return {node, points, color, emphasis, dotSize, glyphScale};
   }
 
   function sample() {
-    ratio = Math.min(2, window.devicePixelRatio || 1);
+    ratio = window.devicePixelRatio || 1;
+    densityProgress = Math.max(0, Math.min(1, ratio - 1));
     const rect = canvas.getBoundingClientRect();
     const width = Math.round(rect.width * ratio);
     const height = Math.round(rect.height * ratio);
@@ -147,29 +152,28 @@ export function attachParticleLabels(canvas) {
           y = center.y + (dx * sin + dy * cos) * reach;
         }
         const diameter = dotSize * (.32 + .68 * fade) + 2 * spread;
-        const px = x - spread;
-        const py = y - spread;
-        if (diameter <= 1) context.rect(px, py, diameter, diameter);
+        const radius = diameter / 2;
+        if (diameter <= 1) context.rect(x - radius, y - radius, diameter, diameter);
         else {
-          const radius = diameter / 2;
-          context.moveTo(px + diameter, py + radius);
-          context.arc(px + radius, py + radius, radius, 0, Math.PI * 2);
+          context.moveTo(x + radius, y);
+          context.arc(x, y, radius, 0, Math.PI * 2);
         }
       }
     }
     // Occlude the sky only around individual glyph particles, preserving its visibility
     // through the interface while each label keeps contrast over bright formations.
     if (label.shadow !== false) {
-      context.globalAlpha = .9 * fade;
+      context.globalAlpha = (.91 - .07 * densityProgress) * fade;
       context.fillStyle = "#07070a";
       context.beginPath();
-      for (const batch of points) dotPath(batch, ratio * interfaceScale * .77);
+      for (const batch of points) dotPath(batch, ratio * label.glyphScale * (.42 - .16 * densityProgress));
       context.fill();
     }
 
     context.fillStyle = color;
+    const faintDot = .52 - .09 * densityProgress;
     for (let level = 0; level < points.length; level += 1) {
-      context.globalAlpha = emphasis * fade * (.37 + level * .21);
+      context.globalAlpha = emphasis * fade * (faintDot + (1 - faintDot) * level / 3);
       context.beginPath();
       dotPath(points[level], 0);
       context.fill();
@@ -183,7 +187,7 @@ export function attachParticleLabels(canvas) {
       label: {node, points: [[], [], [], batch], color, dotSize: size * ratio, emphasis, shadow: false},
       point(x, y) {
         if (clip && (x < clip.left || y < clip.top || x >= clip.right || y >= clip.bottom)) return;
-        batch.push((x - size / 2) * ratio, (y - size / 2) * ratio);
+        batch.push(x * ratio, y * ratio);
       },
     };
   }
@@ -265,6 +269,10 @@ export function attachParticleLabels(canvas) {
     root.classList.toggle("particle-labels", Boolean(useParticles));
     if (transition && !canAnimate()) settle();
     if (!useParticles) return;
+    if (ratio !== (window.devicePixelRatio || 1)) {
+      if (transition) settle();
+      dirty = true;
+    }
     if (transition && now - transition.started >= phaseMilliseconds) advance();
     if (dirty) sample();
     context.clearRect(0, 0, canvas.width, canvas.height);
