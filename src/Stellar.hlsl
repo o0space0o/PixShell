@@ -260,6 +260,12 @@ float4 GalaxyVolume(float2 p, uint surface, float inclination, float minorPixels
     float dustAmount = 3.8 + ((surface >> 17) & 31u) * (2.1 / 32.0);
     float luminosityStep = step * (0.67 * inverseVertical);
     float fineWeight = CubicWeight((minorPixels - 7.0) / 17.0);
+    float2 spiralAxis = float2(1.0, 0.0);
+    if (morphology == 2u)
+    {
+        float orientation = float((surface * 0x9e3779b9u) >> 24) * (6.28318530718 / 256.0);
+        spiralAxis = float2(cos(orientation), sin(orientation));
+    }
     float3 transmission = 1.0;
     float3 light = 0.0;
 
@@ -305,19 +311,28 @@ float4 GalaxyVolume(float2 p, uint surface, float inclination, float minorPixels
         else if (morphology == 2u)
         {
             float angle = r2 > 1e-8 ? atan2(diskY, x) : 0.0;
+            float2 direction = float2(x, diskY) / max(r, 0.0001);
+            float along = dot(direction, spiralAxis);
+            float across = direction.y * spiralAxis.x - direction.x * spiralAxis.y;
+            float harmonic = 2.0 * along * across;
+            float bend = (0.82 * across + 0.37 * harmonic) * r / (1.0 + 0.40 * r);
             float winding = count * pitch * r / (1.0 + 0.32 * r);
             float wave = count * angle - phase - hand * (winding + 0.43 * diskZ)
-                + 0.30 * fineWeight * (density - 0.5);
-            float ridge = CubicWeight((cos(wave) - 0.26) / 0.74);
+                + bend + 0.30 * fineWeight * (density - 0.5);
+            float ridgeFloor = 0.26 + 0.20 * along - 0.10 * harmonic;
+            float ridge = CubicWeight((cos(wave) - ridgeFloor) / (1.0 - ridgeFloor));
             float armBranch = CubicWeight((cos(wave - hand * (0.57 + 0.10 * r)) - 0.76) / 0.24);
-            float arms = (ridge * ridge + 0.43 * armBranch * fineWeight * patch) * CubicWeight(r * 1.7)
-                * (0.76 + 0.24 * hand * clamp(x, -1.0, 1.0));
-            float lane = 0.5 + 0.5 * cos(wave + hand * 0.59);
-            float laneSquared = lane * lane;
+            float armEnd = CubicWeight((2.48 + 0.74 * along + 0.30 * harmonic - r) / 0.55);
+            float radialArm = CubicWeight(r * 1.7) * armEnd;
+            float arms = (ridge * ridge + 0.43 * armBranch * fineWeight * patch) * radialArm
+                * (0.76 + 0.24 * hand * clamp(x, -1.0, 1.0))
+                * (0.86 + 0.34 * along + 0.13 * harmonic);
+            float armGas = CubicWeight(ridge + armBranch * fineWeight) * radialArm;
+            float lane = CubicWeight((cos(wave + hand * 0.59) - 0.74) / 0.26);
             old = 0.78 * bulge + disk * (0.12 + 0.51 * arms);
-            young = disk * (0.055 + 1.02 * arms);
-            knots = disk * (0.07 + 1.38 * arms) * patch;
-            lanes = 0.26 + 1.08 * laneSquared * laneSquared * lane * CubicWeight(r * 2.1);
+            young = disk * (0.055 * armGas + 1.02 * arms);
+            knots = disk * (0.07 * armGas + 1.38 * arms) * patch;
+            lanes = 1.34 * lane * CubicWeight(r * 2.1) * armEnd;
         }
         else if (morphology == 3u)
         {

@@ -9,7 +9,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
+    COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT, COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS,
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
     COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, CreateCoreWebView2EnvironmentWithOptions,
     ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2ExecuteScriptCompletedHandler,
 };
@@ -17,9 +20,9 @@ use webview2_com::{
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     MoveFocusRequestedEventHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
-    PermissionRequestedEventHandler, take_pwstr,
+    PermissionRequestedEventHandler, ProcessFailedEventHandler, take_pwstr,
 };
-use windows::Win32::Foundation::{E_FAIL, E_POINTER, HWND, RECT};
+use windows::Win32::Foundation::{E_FAIL, E_POINTER, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES,
     WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_REFRESH, WINHTTP_FLAG_SECURE,
@@ -33,13 +36,15 @@ use windows::Win32::Networking::WinHttp::{
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
 use windows::core::{BOOL, Error, PCWSTR, PWSTR, Result, w};
 
 const LIVE_ORIGIN: &str = "https://o0space0o.app";
 const LIVE_URL: Option<&str> = option_env!("PIXSHELL_LIVE_URL");
 const MANIFEST_LIMIT: usize = 4096;
 const RELEASE_CHECK_INTERVAL: Duration = Duration::from_secs(20);
+const LIVE_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const LIVE_FOCUS_EXIT: u32 = WM_APP + 3;
 pub(crate) const STORE_URL: &str = "https://apps.microsoft.com/detail/9MZ6WTZ6CT1P";
 pub(crate) const WEB_POLICY_URL: &str = "https://o0space0o.app/pixshell-privacy";
 const COMMUNITY_URL: &str = "https://o0space0o.app/community";
@@ -193,13 +198,30 @@ struct LiveState {
     bounds: RECT,
     controller: Option<ICoreWebView2Controller>,
     status: LiveStatus,
+    open_deadline: Option<Instant>,
 }
 
-struct Apartment;
+impl LiveState {
+    fn fail(&mut self, generation: u64, message: String) {
+        if self.generation == generation {
+            self.generation = self.generation.wrapping_add(1);
+            self.status = LiveStatus::Failed(message);
+            self.open_deadline = None;
+        }
+    }
+
+    fn check_open_deadline(&mut self, now: Instant) {
+        if self.open_deadline.is_some_and(|deadline| now >= deadline) {
+            self.fail(self.generation, "Live PixShell did not open within 30 seconds. Return to PixShell to retry, or open the website in your browser.".into());
+        }
+    }
+}
+
+pub(crate) struct Apartment;
 
 impl Apartment {
-    fn new() -> Result<Self> {
-        // The window and WebView2 callbacks use this thread's message pump.
+    pub(crate) fn new() -> Result<Self> {
+        // The native accessibility provider and WebView2 share the window's message pump.
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
         Ok(Self)
     }
@@ -216,7 +238,6 @@ impl Drop for Apartment {
 pub(crate) struct LiveView {
     parent: HWND,
     state: Rc<RefCell<LiveState>>,
-    apartment: Option<Apartment>,
 }
 
 impl LiveView {
@@ -224,7 +245,6 @@ impl LiveView {
         Self {
             parent,
             state: Rc::default(),
-            apartment: None,
         }
     }
 
@@ -239,6 +259,7 @@ impl LiveView {
             let mut state = self.state.borrow_mut();
             state.generation = state.generation.wrapping_add(1);
             state.status = LiveStatus::Loading;
+            state.open_deadline = Some(Instant::now() + LIVE_OPEN_TIMEOUT);
             state.generation
         };
         if let Err(error) = self.start(generation, url) {
@@ -254,6 +275,7 @@ impl LiveView {
             let mut state = self.state.borrow_mut();
             state.generation = state.generation.wrapping_add(1);
             state.status = LiveStatus::Idle;
+            state.open_deadline = None;
         }
         close_controller(&self.state);
         if restore_focus {
@@ -268,24 +290,56 @@ impl LiveView {
             right: right.max(left),
             bottom: bottom.max(top),
         };
-        let (controller, ready, changed) = {
-            let mut state = self.state.borrow_mut();
-            let changed = state.bounds != bounds;
-            state.bounds = bounds;
+        let (controller, ready, generation) = {
+            let state = self.state.borrow();
+            if state.bounds == bounds {
+                return Ok(());
+            }
             (
                 state.controller.clone(),
                 state.status == LiveStatus::Ready,
-                changed,
+                state.generation,
             )
         };
-        if let (Some(controller), true) = (controller, changed) {
-            update_bounds(&controller, bounds, ready)?;
+        if let Some(controller) = controller
+            && let Err(error) = update_bounds(&controller, bounds, ready)
+        {
+            failed(&self.state, generation, error.message().to_string());
+            return Err(error);
+        }
+        let mut state = self.state.borrow_mut();
+        if state.generation == generation {
+            state.bounds = bounds;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parent_moved(&self) -> Result<()> {
+        let (controller, generation) = {
+            let state = self.state.borrow();
+            (state.controller.clone(), state.generation)
+        };
+        if let Some(controller) = controller
+            && let Err(error) = unsafe { controller.NotifyParentWindowPositionChanged() }
+        {
+            failed(&self.state, generation, error.message().to_string());
+            return Err(error);
         }
         Ok(())
     }
 
     pub(crate) fn status(&self) -> LiveStatus {
-        self.state.borrow().status.clone()
+        let status = {
+            let mut state = self.state.borrow_mut();
+            state.check_open_deadline(Instant::now());
+            state.status.clone()
+        };
+        // Close outside WebView2 callbacks. A closed generation cannot change
+        // the next view's state even if asynchronous setup finishes late.
+        if matches!(&status, LiveStatus::Failed(_)) {
+            close_controller(&self.state);
+        }
+        status
     }
 
     pub(crate) fn toggle_controls(&self) -> Result<()> {
@@ -313,10 +367,25 @@ impl LiveView {
         }
     }
 
-    fn start(&mut self, generation: u64, url: &'static str) -> Result<()> {
-        if self.apartment.is_none() {
-            self.apartment = Some(Apartment::new()?);
-        }
+    pub(crate) fn focus_content(&self, reverse: bool) -> bool {
+        let controller = {
+            let state = self.state.borrow();
+            if state.status != LiveStatus::Ready {
+                return false;
+            }
+            state.controller.clone()
+        };
+        controller.is_some_and(|controller| {
+            let reason = if reverse {
+                COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS
+            } else {
+                COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT
+            };
+            unsafe { controller.MoveFocus(reason).is_ok() }
+        })
+    }
+
+    fn start(&self, generation: u64, url: &'static str) -> Result<()> {
         let local_data = std::env::var_os("LOCALAPPDATA")
             .filter(|value| !value.is_empty())
             .ok_or_else(|| Error::new(E_FAIL, "Local application storage is unavailable."))?;
@@ -368,17 +437,7 @@ fn close_controller(state: &Rc<RefCell<LiveState>>) {
 }
 
 fn failed(state: &Rc<RefCell<LiveState>>, generation: u64, message: String) {
-    let controller = {
-        let mut state = state.borrow_mut();
-        if state.generation != generation {
-            return;
-        }
-        state.status = LiveStatus::Failed(message);
-        state.controller.clone()
-    };
-    if let Some(controller) = controller {
-        let _ = unsafe { controller.SetIsVisible(false) };
-    }
+    state.borrow_mut().fail(generation, message);
 }
 
 fn update_bounds(controller: &ICoreWebView2Controller, bounds: RECT, ready: bool) -> Result<()> {
@@ -450,14 +509,25 @@ fn install_controller(
         }
         Ok(())
     }));
+    let weak = Rc::downgrade(state);
     let leave_focus = MoveFocusRequestedEventHandler::create(Box::new(move |_, args| {
-        if let Some(args) = args {
-            unsafe {
-                args.SetHandled(true)?;
-                SetFocus(Some(parent))?;
-            }
+        let (Some(_), Some(args)) = (current(&weak, generation), args) else {
+            return Ok(());
+        };
+        let mut reason = Default::default();
+        unsafe {
+            args.Reason(&mut reason)?;
+            args.SetHandled(true)?;
+            let _ = SetFocus(Some(parent));
+            PostMessageW(
+                Some(parent),
+                LIVE_FOCUS_EXIT,
+                WPARAM(usize::from(
+                    reason == COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS,
+                )),
+                LPARAM(0),
+            )
         }
-        Ok(())
     }));
     let weak = Rc::downgrade(state);
     let completed = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
@@ -471,6 +541,7 @@ fn install_controller(
                 let mut state = state.borrow_mut();
                 let first_load = state.status == LiveStatus::Loading;
                 state.status = LiveStatus::Ready;
+                state.open_deadline = None;
                 (state.controller.clone(), state.bounds, first_load)
             };
             if let Some(controller) = controller {
@@ -495,7 +566,26 @@ fn install_controller(
         }
         Ok(())
     }));
-    let mut tokens = [0; 6];
+    let weak = Rc::downgrade(state);
+    let processes = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        let (Some(state), Some(args)) = (current(&weak, generation), args) else {
+            return Ok(());
+        };
+        let mut kind = Default::default();
+        unsafe { args.ProcessFailedKind(&mut kind)? };
+        let message = match kind {
+            COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => {
+                "The Live PixShell browser process stopped. Return to PixShell to reopen it."
+            }
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => {
+                "The Live PixShell renderer stopped. Return to PixShell to reopen it."
+            }
+            _ => return Ok(()),
+        };
+        failed(&state, generation, message.into());
+        Ok(())
+    }));
+    let mut tokens = [0; 7];
     let url: Vec<u16> = format!("{}/?embedded=1", url.trim_end_matches('/'))
         .encode_utf16()
         .chain([0])
@@ -514,6 +604,7 @@ fn install_controller(
         web.add_PermissionRequested(&permissions, &mut tokens[3])?;
         web.add_NavigationCompleted(&completed, &mut tokens[4])?;
         controller.add_MoveFocusRequested(&leave_focus, &mut tokens[5])?;
+        web.add_ProcessFailed(&processes, &mut tokens[6])?;
         web.Navigate(PCWSTR(url.as_ptr()))
     }
 }
@@ -783,8 +874,8 @@ mod tests {
         let mut live = LiveView::new(HWND::default());
         assert!(live.show([0, 0, 640, 480]).is_err());
         assert!(live.toggle_controls().is_err());
+        assert!(!live.focus_content(false));
         assert_eq!(live.status(), LiveStatus::Idle);
-        assert!(live.apartment.is_none());
         assert!(live.state.borrow().controller.is_none());
         assert!(open_external(Destination::Website).is_err());
     }
@@ -801,6 +892,33 @@ mod tests {
             Some(now),
             now + Duration::from_secs(20)
         ));
+    }
+
+    #[test]
+    fn a_live_open_timeout_retires_late_controller_callbacks() {
+        let start = Instant::now();
+        let deadline = start + LIVE_OPEN_TIMEOUT;
+        let state = Rc::new(RefCell::new(LiveState {
+            generation: 7,
+            status: LiveStatus::Loading,
+            open_deadline: Some(deadline),
+            ..LiveState::default()
+        }));
+        let weak = Rc::downgrade(&state);
+        state.borrow_mut().check_open_deadline(start);
+        assert_eq!(state.borrow().status, LiveStatus::Loading);
+        assert!(current(&weak, 7).is_some());
+
+        state.borrow_mut().check_open_deadline(deadline);
+        assert!(current(&weak, 7).is_none());
+        assert!(
+            matches!(&state.borrow().status, LiveStatus::Failed(message) if message.contains("30 seconds"))
+        );
+        assert!(state.borrow().open_deadline.is_none());
+        failed(&state, 7, "Stale callback".into());
+        assert!(
+            matches!(&state.borrow().status, LiveStatus::Failed(message) if message.contains("30 seconds"))
+        );
     }
 
     #[test]

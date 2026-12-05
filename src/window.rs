@@ -1,22 +1,27 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::io::Write;
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM,
 };
+use windows::Win32::Graphics::Direct3D11::D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
+    MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TME_NONCLIENT,
+    TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
@@ -27,7 +32,10 @@ use windows::core::{BOOL, Error, PCWSTR, Result, w};
 
 use crate::accessibility;
 use crate::camera::Camera;
-use crate::interface::{Interface, UiAction, UiCommand, UiLayout, UiRect, UiStatus};
+use crate::interface::{
+    CaptionHit, Interface, InterfaceScale, UiAction, UiCommand, UiLayout, UiRect, UiStatus,
+    caption_hit_after_resize,
+};
 use crate::journey::Journey;
 use crate::motion::Motion;
 use crate::official::{self, Destination, LiveStatus, LiveView, ReleaseCheck};
@@ -43,6 +51,9 @@ const MOUSE_RADIANS_PER_COUNT: f64 = 0.002;
 const INTERGALACTIC_SPEED_SCALE: f64 = 100_000.0;
 const LONG_RANGE_SPEED_SCALE: f64 = 10_000_000.0;
 const WM_MOUSELEAVE: u32 = 0x02a3;
+const WM_NCMOUSELEAVE: u32 = 0x02a2;
+const REFERENCE_DPI: u32 = 96;
+const MIN_WINDOW_DIP: [i32; 2] = [480, 360];
 
 fn client_area_animations_enabled() -> bool {
     let mut enabled = BOOL(1);
@@ -60,13 +71,15 @@ fn client_area_animations_enabled() -> bool {
 
 pub fn run(mode: ExecutionMode, start_journey: bool) -> Result<()> {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
+    let _apartment = official::Apartment::new()?;
     let window = Window::create()?;
     let mut renderer = Renderer::new(mode, window.handle)?;
     let loading_started = Instant::now();
     let seed = universe_seed();
     let catalog = Sky::seeded(seed);
     let (regions, galaxies, catalog_bytes) = catalog.catalog_stats();
-    println!(
+    let _ = writeln!(
+        std::io::stdout().lock(),
         "Loaded the starting galaxy catalog in {:.2} s ({galaxies} galaxies, {regions} regions, {:.2} GiB).",
         loading_started.elapsed().as_secs_f64(),
         catalog_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
@@ -83,6 +96,10 @@ pub fn run(mode: ExecutionMode, start_journey: bool) -> Result<()> {
         release: release.status(),
         ..UiStatus::default()
     };
+    match InterfaceScale::load() {
+        Ok(scale) => status.interface_scale = scale,
+        Err(_) => status.notice = Some("Using the default interface scale.".into()),
+    }
     match Bindings::load() {
         Ok(bindings) => {
             window.state.bindings.replace(bindings);
@@ -94,7 +111,9 @@ pub fn run(mode: ExecutionMode, start_journey: bool) -> Result<()> {
     status.bindings = shortcut_rows(&window.state.bindings.borrow());
     let mut live = LiveView::new(window.handle);
     let mut stars = Vec::new();
-    let mut started = None;
+    let mut live_stars = Vec::new();
+    let mut live_sky_size = None;
+    let mut native_seconds = 0.0;
     let mut last_frame = Instant::now();
     let mut has_frame = false;
 
@@ -132,6 +151,9 @@ pub fn run(mode: ExecutionMode, start_journey: bool) -> Result<()> {
         status.release = release.status();
         window.update_interface(&mut interface, &mut status, &mut live, &mut release);
         if !status.live {
+            if has_frame {
+                native_seconds += seconds;
+            }
             window.state.step_flight(&mut camera, &mut journey, seconds);
             interface.tick(seconds);
             if let Some(command) = interface.take_command() {
@@ -146,13 +168,6 @@ pub fn run(mode: ExecutionMode, start_journey: bool) -> Result<()> {
         }
         let (width, height) = window.dimensions()?;
         if width != 0 && height != 0 {
-            let started = *started.get_or_insert(now);
-            let motion = Motion::new(now.duration_since(started).as_secs_f64());
-            if status.live {
-                stars.clear();
-            } else {
-                catalog.project_at(&camera, width, height, &mut stars, motion);
-            }
             status.journey_active = journey.is_active();
             status.speed_label = journey.speed_label();
             status.maximized = unsafe { IsZoomed(window.handle) }.as_bool();
@@ -170,12 +185,32 @@ pub fn run(mode: ExecutionMode, start_journey: bool) -> Result<()> {
                     LiveStatus::Idle => Some("Opening Live PixShell".into()),
                 };
             }
-            let dpi = unsafe { GetDpiForWindow(window.handle) }.max(96);
+            let dpi = window_dpi(window.handle);
             let layout = interface.layout(width, height, dpi, &status);
             if let Some(bounds) = layout.live_bounds {
                 window.align_live(&mut live, &mut status, bounds);
             } else {
                 window.state.live_bounds.set(None);
+            }
+            let native_motion = Motion::new(native_seconds);
+            if status.live {
+                if live_sky_size != Some([width, height]) {
+                    catalog.project_at(&camera, width, height, &mut live_stars, native_motion);
+                    live_sky_size = Some([width, height]);
+                }
+                // WebView2 owns the area below the native caption once it is ready.
+                // While it opens, keep the paused sky behind the loading or error notice.
+                let caption_bottom = (status.live_controls_ready && !status.live_failed)
+                    .then_some(layout.live_bounds)
+                    .flatten()
+                    .map(|bounds| bounds.top.round());
+                stars.clear();
+                stars.extend(live_stars.iter().copied().filter(|star| {
+                    caption_bottom.is_none_or(|bottom| intersects_caption(star, bottom))
+                }));
+            } else {
+                live_sky_size = None;
+                catalog.project_at(&camera, width, height, &mut stars, native_motion);
             }
             interface.draw(&layout, &status, &mut stars)?;
             let focus = interface.focused_action(&layout);
@@ -191,21 +226,32 @@ pub fn run(mode: ExecutionMode, start_journey: bool) -> Result<()> {
                     bounds: ui_bounds(item.rect),
                 })
                 .collect();
+            let description = layout.description.clone();
+            renderer.draw(width, height, &stars)?;
+            window.state.layout.replace(Some(layout));
+            window.state.layout_current.set(true);
             window.state.access.update(
                 window.handle,
                 [0, 0, width as i32, height as i32],
                 controls,
-                layout.description.clone(),
+                description,
                 focus,
             );
-            window.state.layout.replace(Some(layout));
-            renderer.draw(width, height, &stars)?;
         }
         window.state.redraw.set(false);
         last_frame = now;
         has_frame = true;
     }
     Ok(())
+}
+
+fn intersects_caption(star: &ProjectedStar, bottom: f32) -> bool {
+    let extent = if star.surface == 0 {
+        star.point_extent(star.radii[1])
+    } else {
+        star.extent()[1]
+    };
+    star.center[1] - extent < bottom
 }
 
 fn wait_for_input(milliseconds: u32) -> Result<()> {
@@ -229,7 +275,11 @@ impl Renderer {
             ExecutionMode::Cpu => Ok(Self::Cpu(Box::new(cpu::Renderer::new(hwnd)?))),
             ExecutionMode::Gpu => {
                 let renderer = gpu::Renderer::new(hwnd)?;
-                println!("Direct3D 11 hardware adapter: {}", renderer.adapter_name());
+                let _ = writeln!(
+                    std::io::stdout().lock(),
+                    "Direct3D 11 hardware adapter: {}",
+                    renderer.adapter_name()
+                );
                 Ok(Self::Gpu(renderer))
             }
         }
@@ -260,22 +310,16 @@ impl Window {
         unsafe { GetCursorPos(&mut cursor)? };
         let work =
             monitor_work_area(unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) })?;
-        let available_width = work.right - work.left;
-        let available_height = work.bottom - work.top;
-        let width = (available_width * 4 / 5)
-            .min(1440)
-            .max(available_width.min(720));
-        let height = (available_height * 4 / 5)
-            .min(900)
-            .max(available_height.min(540));
+        let bounds = initial_window_bounds(work, REFERENCE_DPI);
+        let [width, height] = rect_size(bounds);
         let handle = unsafe {
             CreateWindowExW(
                 WS_EX_APPWINDOW,
                 CLASS_NAME,
                 w!("PixShell"),
                 WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
-                work.left + (available_width - width) / 2,
-                work.top + (available_height - height) / 2,
+                bounds.left,
+                bounds.top,
                 width,
                 height,
                 None,
@@ -290,15 +334,32 @@ impl Window {
             raw_mouse: None,
             _class: class,
         };
+        // DWM rounds the top-level window, including the Live PixShell child view.
+        let preference = DWMWCP_ROUND;
+        if let Err(error) = unsafe {
+            DwmSetWindowAttribute(
+                window.handle,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const preference).cast(),
+                size_of_val(&preference) as u32,
+            )
+        } {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "PixShell: Windows could not set rounded corners. {error}"
+            );
+        }
+        let bounds = initial_window_bounds(work, window_dpi(window.handle));
+        let [width, height] = rect_size(bounds);
         unsafe {
             SetWindowPos(
                 window.handle,
                 None,
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                bounds.left,
+                bounds.top,
+                width,
+                height,
+                SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE,
             )?;
         }
         window.raw_mouse = Some(RawMouse::register(handle)?);
@@ -322,10 +383,8 @@ impl Window {
     fn dimensions(&self) -> Result<(u32, u32)> {
         let mut rect = RECT::default();
         unsafe { GetClientRect(self.handle, &mut rect)? };
-        Ok((
-            (rect.right - rect.left) as u32,
-            (rect.bottom - rect.top) as u32,
-        ))
+        let [width, height] = rect_size(rect).map(|size| size as u32);
+        Ok((width, height))
     }
 
     fn update_interface(
@@ -338,6 +397,16 @@ impl Window {
         interface.set_pointer(self.state.pointer.get());
         let inputs = std::mem::take(&mut *self.state.ui_inputs.borrow_mut());
         for input in inputs {
+            if !self.state.layout_current.get() {
+                match input {
+                    UiInput::Tab(_) | UiInput::Enter | UiInput::LiveFocusExit(_) => {
+                        self.state.ui_inputs.borrow_mut().push(input);
+                        continue;
+                    }
+                    UiInput::Activate(_) | UiInput::Focus(_) => continue,
+                    _ => {}
+                }
+            }
             let action = match input {
                 UiInput::Rebind(key) => {
                     if let Some(index) = self.state.rebind.get()
@@ -362,6 +431,29 @@ impl Window {
                 }
                 UiInput::Tab(reverse) => {
                     if let Some(layout) = self.state.layout.borrow().as_ref() {
+                        let boundary = if reverse {
+                            layout.controls.first()
+                        } else {
+                            layout.controls.last()
+                        };
+                        if status.live_controls_ready
+                            && boundary.is_some_and(|control| {
+                                Some(control.action) == interface.focused_action(layout)
+                            })
+                            && live.focus_content(reverse)
+                        {
+                            interface.focus_control(layout, None);
+                        } else {
+                            interface.focus_next(layout, reverse);
+                        }
+                    }
+                    continue;
+                }
+                UiInput::LiveFocusExit(reverse) => {
+                    if status.live_controls_ready
+                        && let Some(layout) = self.state.layout.borrow().as_ref()
+                    {
+                        interface.focus_control(layout, None);
                         interface.focus_next(layout, reverse);
                     }
                     continue;
@@ -493,6 +585,15 @@ impl Window {
                     Err(error) => status.notice = Some(error.to_string()),
                 }
             }
+            UiCommand::CycleInterfaceScale => {
+                status.interface_scale = status.interface_scale.next();
+                status.notice = status
+                    .interface_scale
+                    .save()
+                    .err()
+                    .map(|error| format!("Interface scale changed for this session. {error}"));
+                self.state.geometry_changed();
+            }
             UiCommand::OpenLive => {
                 release.retry();
                 status.release = release.status();
@@ -535,14 +636,23 @@ impl Window {
             rect.right.round() as i32,
             rect.bottom.round() as i32,
         ];
-        let result = if self.state.live_bounds.replace(Some(bounds)).is_none() {
+        let aligned = if self.state.live_bounds.get().is_none() {
             live.show(bounds)
         } else {
             live.resize(bounds)
         };
+        let result = aligned.and_then(|()| {
+            if self.state.live_parent_moved.replace(false) {
+                live.parent_moved()?;
+            }
+            Ok(())
+        });
         if let Err(error) = result {
+            self.state.live_bounds.set(None);
             status.live_failed = true;
             status.notice = Some(error.message().to_string());
+        } else {
+            self.state.live_bounds.set(Some(bounds));
         }
     }
 
@@ -626,6 +736,62 @@ fn monitor_work_area(monitor: HMONITOR) -> Result<RECT> {
     Ok(info.rcWork)
 }
 
+fn rect_size(bounds: RECT) -> [i32; 2] {
+    [
+        bounds.right.saturating_sub(bounds.left).max(0),
+        bounds.bottom.saturating_sub(bounds.top).max(0),
+    ]
+}
+
+fn window_dpi(hwnd: HWND) -> u32 {
+    match unsafe { GetDpiForWindow(hwnd) } {
+        0 => REFERENCE_DPI,
+        dpi => dpi,
+    }
+}
+
+fn dpi_pixels(dip: i32, dpi: u32) -> i32 {
+    let reference = i64::from(REFERENCE_DPI);
+    ((i64::from(dip) * i64::from(dpi) + reference / 2) / reference) as i32
+}
+
+fn initial_window_bounds(work: RECT, dpi: u32) -> RECT {
+    let [available_width, available_height] = rect_size(work);
+    let width = (available_width * 4 / 5)
+        .min(dpi_pixels(1440, dpi))
+        .max(available_width.min(dpi_pixels(720, dpi)));
+    let height = (available_height * 4 / 5)
+        .min(dpi_pixels(900, dpi))
+        .max(available_height.min(dpi_pixels(540, dpi)));
+    let left = work.left + (available_width - width) / 2;
+    let top = work.top + (available_height - height) / 2;
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+fn set_window_limits(limits: &mut MINMAXINFO, work: Option<RECT>, dpi: u32) {
+    let texture_limit = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION as i32;
+    let [mut min_width, mut min_height] =
+        MIN_WINDOW_DIP.map(|dip| dpi_pixels(dip, dpi).min(texture_limit));
+    if let Some(work) = work {
+        let [width, height] = rect_size(work);
+        min_width = min_width.min(width);
+        min_height = min_height.min(height);
+    }
+    limits.ptMinTrackSize = POINT {
+        x: min_width,
+        y: min_height,
+    };
+    // Let Windows translate max position/size between monitors. The actual
+    // maximized client rectangle follows the target monitor in WM_NCCALCSIZE.
+    limits.ptMaxTrackSize.x = limits.ptMaxTrackSize.x.clamp(min_width, texture_limit);
+    limits.ptMaxTrackSize.y = limits.ptMaxTrackSize.y.clamp(min_height, texture_limit);
+}
+
 struct RawMouse;
 
 impl RawMouse {
@@ -682,6 +848,8 @@ struct WindowState {
     closing: Cell<bool>,
     redraw: Cell<bool>,
     animation_preference_changed: Cell<bool>,
+    layout_current: Cell<bool>,
+    live_parent_moved: Cell<bool>,
     minimized: Cell<bool>,
     keys: Cell<u32>,
     pressed: Cell<u32>,
@@ -691,7 +859,7 @@ struct WindowState {
     dragging: Cell<bool>,
     look: Cell<[f64; 2]>,
     pointer: Cell<Option<[f32; 2]>>,
-    mouse_tracking: Cell<bool>,
+    mouse_tracking: Cell<Option<PointerSpace>>,
     click: Cell<Option<UiAction>>,
     ui_inputs: RefCell<Vec<UiInput>>,
     layout: RefCell<Option<UiLayout>>,
@@ -701,11 +869,18 @@ struct WindowState {
     access: accessibility::Tree,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PointerSpace {
+    Client,
+    Caption,
+}
+
 enum UiInput {
     Activate(UiAction),
     Shortcut(UiAction),
     Focus(UiAction),
     Tab(bool),
+    LiveFocusExit(bool),
     Enter,
     Rebind(u16),
 }
@@ -716,18 +891,66 @@ enum JourneyGear {
 }
 
 impl WindowState {
-    fn title_drag(&self, point: POINT, bounds: RECT, dpi: i32) -> bool {
-        self.layout.borrow().as_ref().map_or_else(
-            || point.y >= 0 && point.y < 48 * dpi / 96 && point.x < bounds.right - 164 * dpi / 96,
-            |layout| layout.is_title_drag([point.x as f32, point.y as f32]),
-        )
+    fn caption_hit(&self, point: POINT, bounds: RECT, dpi: u32) -> CaptionHit {
+        let [width, height] = rect_size(bounds).map(|size| size as u32);
+        let point = [point.x as f32, point.y as f32];
+        let layout = self.layout.borrow();
+        if let Some(layout) = layout.as_ref()
+            && self.layout_current.get()
+            && layout.matches_geometry([width, height], dpi)
+        {
+            return layout.caption_hit(point);
+        }
+        let live = layout.as_ref().is_some_and(|layout| layout.live);
+        let preference = layout
+            .as_ref()
+            .map_or_else(InterfaceScale::default, |layout| layout.interface_scale);
+        caption_hit_after_resize(width, height, dpi, preference, live, point)
+    }
+
+    fn geometry_changed(&self) {
+        self.layout_current.set(false);
+        self.click.set(None);
+        self.redraw.set(true);
     }
 
     fn action_at(&self, position: [f32; 2]) -> Option<UiAction> {
+        if !self.layout_current.get() {
+            return None;
+        }
         self.layout
             .borrow()
             .as_ref()
             .and_then(|layout| layout.action_at(position))
+    }
+
+    fn update_pointer(&self, hwnd: HWND, point: POINT, space: PointerSpace) {
+        self.pointer.set(Some([point.x as f32, point.y as f32]));
+        if self.mouse_tracking.get() != Some(space) {
+            let mut tracking = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: if space == PointerSpace::Caption {
+                    TME_LEAVE | TME_NONCLIENT
+                } else {
+                    TME_LEAVE
+                },
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            if unsafe { TrackMouseEvent(&mut tracking) }.is_ok() {
+                self.mouse_tracking.set(Some(space));
+            }
+        }
+    }
+
+    fn pointer_left(&self, space: PointerSpace) {
+        if self.mouse_tracking.get() == Some(space) {
+            self.pointer.set(None);
+            self.mouse_tracking.set(None);
+            if self.click.get() != Some(UiAction::ToggleMaximize) {
+                self.click.set(None);
+            }
+        }
     }
 
     fn queue(&self, input: UiInput) {
@@ -875,8 +1098,13 @@ unsafe extern "system" fn window_proc(
             WM_GETOBJECT if lparam.0 as i32 == OBJID_CLIENT.0 => {
                 return state.access.object(hwnd, wparam);
             }
+            official::LIVE_FOCUS_EXIT => {
+                state.queue(UiInput::LiveFocusExit(wparam.0 != 0));
+                return LRESULT(0);
+            }
             accessibility::INVOKE | accessibility::FOCUS => {
-                if state.access.accepts(lparam.0 as u32, wparam.0)
+                if state.layout_current.get()
+                    && state.access.accepts(lparam.0 as u32, wparam.0)
                     && let Some(control) = state
                         .layout
                         .borrow()
@@ -896,51 +1124,54 @@ unsafe extern "system" fn window_proc(
             },
             WM_SIZE => {
                 state.minimized.set(wparam.0 == SIZE_MINIMIZED as usize);
-                state.redraw.set(true);
+                state.geometry_changed();
                 return LRESULT(0);
             }
-            WM_DISPLAYCHANGE => state.redraw.set(true),
+            WM_MOVE | WM_MOVING => {
+                state.live_parent_moved.set(true);
+                state.redraw.set(true);
+            }
+            WM_DISPLAYCHANGE => state.geometry_changed(),
             WM_SETTINGCHANGE => {
                 state.animation_preference_changed.set(true);
                 state.redraw.set(true);
             }
             WM_DPICHANGED => {
                 let rect = unsafe { *(lparam.0 as *const RECT) };
+                let [width, height] = rect_size(rect);
+                state.geometry_changed();
+                state.live_parent_moved.set(true);
                 unsafe {
                     let _ = SetWindowPos(
                         hwnd,
                         None,
                         rect.left,
                         rect.top,
-                        rect.right - rect.left,
-                        rect.bottom - rect.top,
+                        width,
+                        height,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
-                state.redraw.set(true);
                 return LRESULT(0);
             }
-            WM_NCCALCSIZE if wparam.0 != 0 => {
+            WM_NCCALCSIZE => {
+                let proposed = if wparam.0 != 0 {
+                    unsafe { &mut (*(lparam.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0] }
+                } else {
+                    unsafe { &mut *(lparam.0 as *mut RECT) }
+                };
                 if unsafe { IsZoomed(hwnd) }.as_bool() {
-                    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                    let monitor = unsafe { MonitorFromRect(proposed, MONITOR_DEFAULTTONEAREST) };
                     if let Ok(work) = monitor_work_area(monitor) {
-                        unsafe { (*(lparam.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0] = work };
+                        *proposed = work;
                     }
                 }
                 return LRESULT(0);
             }
             WM_GETMINMAXINFO => {
-                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
                 let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-                let minimum = unsafe { &mut (*(lparam.0 as *mut MINMAXINFO)).ptMinTrackSize };
-                let (width, height) = (720 * dpi / 96, 540 * dpi / 96);
-                let work = monitor_work_area(monitor);
-                minimum.x = work
-                    .as_ref()
-                    .map_or(width, |rect| width.min(rect.right - rect.left));
-                minimum.y = work
-                    .as_ref()
-                    .map_or(height, |rect| height.min(rect.bottom - rect.top));
+                let limits = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+                set_window_limits(limits, monitor_work_area(monitor).ok(), window_dpi(hwnd));
                 return LRESULT(0);
             }
             WM_NCHITTEST => {
@@ -948,16 +1179,18 @@ unsafe extern "system" fn window_proc(
                 if unsafe { ScreenToClient(hwnd, &mut point) }.as_bool() {
                     let mut bounds = RECT::default();
                     if unsafe { GetClientRect(hwnd, &mut bounds) }.is_ok() {
-                        let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+                        let dpi = window_dpi(hwnd);
                         if !unsafe { IsZoomed(hwnd) }.as_bool() {
-                            let edge = (7 * scale / 96).max(1);
+                            let edge = dpi_pixels(7, dpi).max(1);
                             let result = resize_hit(point, bounds, edge);
                             if result != HTCLIENT {
                                 return LRESULT(result as isize);
                             }
                         }
-                        if state.title_drag(point, bounds, scale) {
-                            return LRESULT(HTCAPTION as isize);
+                        match state.caption_hit(point, bounds, dpi) {
+                            CaptionHit::Drag => return LRESULT(HTCAPTION as isize),
+                            CaptionHit::Maximize => return LRESULT(HTMAXBUTTON as isize),
+                            CaptionHit::Client => {}
                         }
                     }
                 }
@@ -986,24 +1219,22 @@ unsafe extern "system" fn window_proc(
                 }
             }
             WM_MOUSEMOVE => {
-                let point = mouse_point(lparam);
-                state.pointer.set(Some([point.x as f32, point.y as f32]));
-                if !state.mouse_tracking.get() {
-                    let mut tracking = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    state
-                        .mouse_tracking
-                        .set(unsafe { TrackMouseEvent(&mut tracking) }.is_ok());
+                state.update_pointer(hwnd, mouse_point(lparam), PointerSpace::Client);
+            }
+            WM_NCMOUSEMOVE => {
+                let mut point = mouse_point(lparam);
+                if unsafe { ScreenToClient(hwnd, &mut point) }.as_bool() {
+                    state.update_pointer(hwnd, point, PointerSpace::Caption);
                 }
             }
-            WM_MOUSELEAVE => {
-                state.pointer.set(None);
-                state.mouse_tracking.set(false);
-                state.click.set(None);
+            WM_MOUSELEAVE => state.pointer_left(PointerSpace::Client),
+            WM_NCMOUSELEAVE => state.pointer_left(PointerSpace::Caption),
+            WM_NCLBUTTONDOWN if wparam.0 == HTMAXBUTTON as usize => {
+                unsafe { SetCapture(hwnd) };
+                if unsafe { GetCapture() } == hwnd {
+                    state.click.set(Some(UiAction::ToggleMaximize));
+                    return LRESULT(0);
+                }
             }
             WM_LBUTTONDOWN => {
                 let point = mouse_point(lparam);
@@ -1015,21 +1246,21 @@ unsafe extern "system" fn window_proc(
             WM_LBUTTONUP => {
                 let point = mouse_point(lparam);
                 let action = state.action_at([point.x as f32, point.y as f32]);
-                if let Some(action) =
-                    action.filter(|action| Some(*action) == state.click.replace(None))
-                {
+                let pressed = state.click.replace(None);
+                if pressed == Some(UiAction::ToggleMaximize) && unsafe { GetCapture() } == hwnd {
+                    let _ = unsafe { ReleaseCapture() };
+                }
+                if let Some(action) = action.filter(|&action| Some(action) == pressed) {
                     state.queue(UiInput::Activate(action));
                 }
-                state.click.set(None);
                 return LRESULT(0);
             }
             WM_RBUTTONDOWN => {
                 let point = mouse_point(lparam);
-                if state
-                    .layout
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|layout| layout.contains_panel([point.x as f32, point.y as f32]))
+                if !state.layout_current.get()
+                    || state.layout.borrow().as_ref().is_some_and(|layout| {
+                        layout.contains_panel([point.x as f32, point.y as f32])
+                    })
                 {
                     return LRESULT(0);
                 }
@@ -1047,7 +1278,10 @@ unsafe extern "system" fn window_proc(
                 }
                 return LRESULT(0);
             }
-            WM_CAPTURECHANGED => state.dragging.set(false),
+            WM_CAPTURECHANGED => {
+                state.dragging.set(false);
+                state.click.set(None);
+            }
             WM_KILLFOCUS => {
                 state.clear_flight_input();
                 state.journey_toggle.set(false);
@@ -1100,6 +1334,89 @@ fn flight_input(keys: u32) -> ([f64; 3], [f64; 3], f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_caption_keeps_starlight_that_crosses_the_embedded_boundary() {
+        let mut star = ProjectedStar::gaussian([100.0, 62.9], [0.25, 0.25], [1.0; 3]);
+        star.detail = 1.0;
+        assert!(intersects_caption(&star, 62.0));
+        star.center[1] = 64.0;
+        assert!(!intersects_caption(&star, 62.0));
+        star.radii = [6.0, 1.0];
+        star.axis = [0.0, 1.0];
+        star.surface = 1;
+        star.center[1] = 76.0;
+        assert!(intersects_caption(&star, 62.0));
+    }
+
+    #[test]
+    fn initial_window_scales_and_centers_on_a_secondary_work_area() {
+        let work = RECT {
+            left: -3840,
+            top: -40,
+            right: 0,
+            bottom: 2120,
+        };
+        let standard = initial_window_bounds(work, 96);
+        assert_eq!(rect_size(standard), [1440, 900]);
+        let high_dpi = initial_window_bounds(work, 192);
+        assert_eq!(rect_size(high_dpi), [2880, 1728]);
+        assert_eq!((high_dpi.left, high_dpi.top), (-3360, 176));
+    }
+
+    #[test]
+    fn native_track_limits_respect_available_work_and_leave_maximize_translation_to_windows() {
+        let mut limits = MINMAXINFO {
+            ptMaxSize: POINT { x: 1932, y: 1052 },
+            ptMaxPosition: POINT { x: -6, y: -6 },
+            ptMaxTrackSize: POINT { x: 32_000, y: 8000 },
+            ..Default::default()
+        };
+        let work = RECT {
+            left: -700,
+            top: -60,
+            right: -80,
+            bottom: 410,
+        };
+        set_window_limits(&mut limits, Some(work), 192);
+        assert_eq!(
+            (limits.ptMinTrackSize.x, limits.ptMinTrackSize.y),
+            (620, 470)
+        );
+        assert_eq!((limits.ptMaxSize.x, limits.ptMaxSize.y), (1932, 1052));
+        assert_eq!((limits.ptMaxPosition.x, limits.ptMaxPosition.y), (-6, -6));
+        assert_eq!(
+            limits.ptMaxTrackSize.x,
+            D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION as i32
+        );
+    }
+
+    #[test]
+    fn resize_rejects_stale_client_hits_and_keeps_the_native_snap_target() {
+        let state = WindowState::default();
+        let mut ui = Interface::new();
+        let status = UiStatus::default();
+        state
+            .layout
+            .replace(Some(ui.layout(1040, 690, 96, &status)));
+        state.layout_current.set(true);
+        assert_eq!(state.action_at([1020.0, 22.0]), Some(UiAction::Close));
+        state.geometry_changed();
+        assert_eq!(state.action_at([1020.0, 22.0]), None);
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 360,
+        };
+        let point = POINT { x: 590, y: 12 };
+        assert_eq!(state.caption_hit(point, bounds, 144), CaptionHit::Maximize);
+        state
+            .layout
+            .replace(Some(ui.layout(640, 360, 144, &status)));
+        state.layout_current.set(true);
+        assert_eq!(state.caption_hit(point, bounds, 144), CaptionHit::Maximize);
+    }
     use crate::camera::dot;
     use crate::deep_sky::DeepSky;
     use crate::render::SoftwareRaster;
@@ -1133,8 +1450,20 @@ mod tests {
     #[test]
     #[ignore = "requires an interactive Windows session with a Direct3D 11 hardware adapter"]
     fn hardware_renderers_agree_on_the_production_catalog() -> Result<()> {
+        use windows::Win32::Graphics::Dwm::{DWM_WINDOW_CORNER_PREFERENCE, DwmGetWindowAttribute};
+
         unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
         let window = Window::create()?;
+        let mut preference = DWM_WINDOW_CORNER_PREFERENCE::default();
+        unsafe {
+            DwmGetWindowAttribute(
+                window.handle,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw mut preference).cast(),
+                size_of_val(&preference) as u32,
+            )?;
+        }
+        assert_eq!(preference, DWMWCP_ROUND);
         let catalog = Sky::seeded(0);
         let (regions, galaxies, _) = catalog.catalog_stats();
         assert!(regions > 140_000 && galaxies > 10_000_000);

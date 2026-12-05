@@ -27,6 +27,7 @@ mod shortcuts;
 mod sky;
 mod window;
 
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use registry::{EXECUTION_MODES, ExecutionMode, RESOURCES, VERSION};
@@ -36,11 +37,11 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("PixShell: {message}");
+            let _ = writeln!(io::stderr().lock(), "PixShell: {message}");
             if let Some(directory) = std::env::var_os("LOCALAPPDATA") {
                 let directory = std::path::PathBuf::from(directory).join("PixShell");
                 if std::fs::create_dir_all(&directory).is_ok() {
-                    let _ = std::fs::write(directory.join("Last error.txt"), &message);
+                    let _ = std::fs::write(directory.join("Last error.txt"), message.to_string());
                 }
             }
             ExitCode::FAILURE
@@ -61,7 +62,7 @@ fn attach_parent_console() {
     }
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let (mode, start_journey) = match arguments.as_slice() {
         [] => (ExecutionMode::Gpu, true),
@@ -83,21 +84,28 @@ fn run() -> Result<(), String> {
             (mode, tail != ["--manual"])
         }
         [option] if option == "--help" => {
-            println!(
+            let mut output = io::stdout().lock();
+            writeln!(
+                output,
                 "PixShell {VERSION}\n\nUsage: pixshell [--mode gpu|cpu] [--journey|--manual] | --resources | --version | --export-scene [--surfaces]"
-            );
-            println!("\nExecution modes");
+            )?;
+            writeln!(output, "\nExecution modes")?;
             for mode in EXECUTION_MODES {
-                println!("  {:<4} {}", mode.id, mode.name);
+                writeln!(output, "  {:<4} {}", mode.id, mode.name)?;
             }
-            println!("\nThe default mode is gpu.\n\nControls");
-            println!(
+            writeln!(output, "\nThe default mode is gpu.\n\nControls")?;
+            writeln!(
+                output,
                 "  W/S forward/back, A/D left/right, E/Q up/down\n  Arrow keys or hold right mouse button to look\n  Z/C roll, Shift accelerate, Ctrl intergalactic travel\n  Ctrl+Shift long-range travel\n  J start or stop the journey, -/= change journey speed\n  F1 guide, F2 navigation, Tab focus, Enter activate\n  Steer or move to take over, Home reset, Esc exit\n  Edit shortcuts in Keys"
-            );
+            )?;
             return Ok(());
         }
         [option] if option == "--version" => {
-            println!("PixShell {VERSION} ({})", std::env::consts::ARCH);
+            writeln!(
+                io::stdout().lock(),
+                "PixShell {VERSION} ({})",
+                std::env::consts::ARCH
+            )?;
             return Ok(());
         }
         [option, ..] if option == "--export-scene" => {
@@ -107,22 +115,50 @@ fn run() -> Result<(), String> {
                 _ => return Err("Invalid scene export arguments. Use --help.".into()),
             };
             let output = std::io::BufWriter::new(std::io::stdout().lock());
-            return sky::Survey::new()
-                .export(output, surfaces)
-                .map_err(|error| error.to_string());
+            sky::Survey::new().export(output, surfaces)?;
+            return Ok(());
         }
         [option] if option == "--resources" => {
-            println!("PixShell {VERSION}");
+            let mut output = io::stdout().lock();
+            writeln!(output, "PixShell {VERSION}")?;
             for resource in RESOURCES {
-                println!("{}\t{}\t{}", resource.id, resource.kind, resource.owner);
+                writeln!(
+                    output,
+                    "{}\t{}\t{}",
+                    resource.id, resource.kind, resource.owner
+                )?;
             }
             for mode in EXECUTION_MODES {
-                println!("execution/{}\tExecution mode\t{}", mode.id, mode.owner);
+                writeln!(
+                    output,
+                    "execution/{}\tExecution mode\t{}",
+                    mode.id, mode.owner
+                )?;
             }
             return Ok(());
         }
         _ => return Err("Invalid arguments. Use --help.".into()),
     };
 
-    window::run(mode, start_journey).map_err(|error| format!("{mode:?} execution failed. {error}"))
+    window::run(mode, start_journey).map_err(|error| {
+        let message = format!("{mode:?} execution failed. {error}");
+        show_window_error(&message);
+        message.into()
+    })
+}
+
+fn show_window_error(message: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::{PCWSTR, w};
+
+    let text: Vec<_> = message.encode_utf16().chain([0]).collect();
+    // The UTF-16 message lives until the modal dialog returns.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            w!("PixShell"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }

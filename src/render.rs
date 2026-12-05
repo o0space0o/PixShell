@@ -66,7 +66,7 @@ impl ProjectedStar {
         [x * rx + y * ry, y * rx + x * ry]
     }
 
-    fn point_extent(&self, radius: f32) -> f32 {
+    pub(crate) fn point_extent(&self, radius: f32) -> f32 {
         STAR_SUPPORT * radius + self.detail * (0.5 + radius)
     }
 }

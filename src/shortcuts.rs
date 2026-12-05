@@ -1,11 +1,12 @@
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HEADER: &str = "PixShell shortcuts 1";
+const MAX_SETTINGS_BYTES: u64 = 2048;
 const MINUS: u16 = 0xbd;
 const PLUS: u16 = 0xbb;
 const NUMPAD_MINUS: u16 = 0x6d;
@@ -160,18 +161,31 @@ impl Bindings {
     }
 
     pub(crate) fn rebind(&mut self, action: Action, key: u16) -> Result<(), BindingError> {
-        let updated = self.with_binding(action, key)?;
-        if updated != *self {
-            let path = settings_path().map_err(BindingError::Write)?;
-            updated.save_at(&path).map_err(BindingError::Write)?;
-            *self = updated;
+        self.rebind_at(&settings_path().map_err(BindingError::Write)?, action, key)
+    }
+
+    fn rebind_at(&mut self, path: &Path, action: Action, key: u16) -> Result<(), BindingError> {
+        #[cfg(windows)]
+        let _lock = lock_settings(path).map_err(BindingError::Write)?;
+        let (current, repair) = match Self::load_at(path) {
+            Ok(current) => (current, false),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => (self.clone(), true),
+            Err(error) => return Err(BindingError::Write(error)),
+        };
+        let updated = current.with_binding(action, key)?;
+        if repair || updated != current {
+            updated.save_at(path).map_err(BindingError::Write)?;
         }
+        *self = updated;
         Ok(())
     }
 
     pub(crate) fn reset(&mut self) -> io::Result<()> {
+        let path = settings_path()?;
+        #[cfg(windows)]
+        let _lock = lock_settings(&path)?;
         let defaults = Self::default();
-        defaults.save_at(&settings_path()?)?;
+        defaults.save_at(&path)?;
         *self = defaults;
         Ok(())
     }
@@ -208,11 +222,21 @@ impl Bindings {
     }
 
     fn load_at(path: &Path) -> io::Result<Self> {
-        match fs::read_to_string(path) {
-            Ok(data) => Self::parse(&data),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error),
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error),
+        };
+        let mut data = String::new();
+        file.take(MAX_SETTINGS_BYTES + 1)
+            .read_to_string(&mut data)?;
+        if data.len() as u64 > MAX_SETTINGS_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The PixShell shortcut file is larger than expected",
+            ));
         }
+        Self::parse(data.strip_prefix('\u{feff}').unwrap_or(&data))
     }
 
     fn parse(data: &str) -> io::Result<Self> {
@@ -283,6 +307,34 @@ impl Bindings {
         }
         saved
     }
+}
+
+#[cfg(windows)]
+fn lock_settings(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::Duration;
+
+    const SHARING_VIOLATION: i32 = 32;
+    fs::create_dir_all(path.parent().expect("settings path has a directory"))?;
+    let lock = path.with_extension("lock");
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0);
+    for _ in 0..8 {
+        match options.open(&lock) {
+            Err(error) if error.raw_os_error() == Some(SHARING_VIOLATION) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => return result,
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "Another PixShell window is saving shortcuts. Try again.",
+    ))
 }
 
 fn settings_path() -> io::Result<PathBuf> {
@@ -391,5 +443,65 @@ mod tests {
         let settings = Bindings::parse("PixShell shortcuts 1\nforward=65\nleft=87\n").unwrap();
         assert_eq!(settings.action(0x41), Some(Action::Forward));
         assert_eq!(settings.action(0x57), Some(Action::Left));
+    }
+
+    #[test]
+    fn stale_instances_preserve_independent_changes_and_detect_new_conflicts() {
+        let path = std::env::temp_dir().join(format!(
+            "PixShell-shared-shortcuts-{}-{}.txt",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut first = Bindings::default();
+        let mut second = first.clone();
+        first.rebind_at(&path, Action::Forward, 0x31).unwrap();
+        assert!(matches!(
+            second.rebind_at(&path, Action::Right, 0x31),
+            Err(BindingError::Conflict(Action::Forward))
+        ));
+        second.rebind_at(&path, Action::Right, 0x32).unwrap();
+        let persisted = Bindings::load_at(&path).unwrap();
+        assert_eq!(persisted.action(0x31), Some(Action::Forward));
+        assert_eq!(persisted.action(0x32), Some(Action::Right));
+        assert_eq!(persisted, second);
+        #[cfg(windows)]
+        {
+            let lock = lock_settings(&path).unwrap();
+            assert!(matches!(
+                second.rebind_at(&path, Action::Right, 0x33),
+                Err(BindingError::Write(error)) if error.kind() == io::ErrorKind::WouldBlock
+            ));
+            assert_eq!(Bindings::load_at(&path).unwrap(), persisted);
+            drop(lock);
+        }
+        fs::remove_file(path.with_extension("lock")).ok();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn existing_bom_is_supported_and_oversized_settings_can_be_repaired() {
+        let path = std::env::temp_dir().join(format!(
+            "PixShell-shortcuts-encoding-{}-{}.txt",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, "\u{feff}PixShell shortcuts 1\r\n").unwrap();
+        let mut defaults = Bindings::load_at(&path).unwrap();
+        assert_eq!(defaults, Bindings::default());
+        fs::write(&path, vec![b'X'; MAX_SETTINGS_BYTES as usize + 1]).unwrap();
+        assert!(matches!(
+            Bindings::load_at(&path),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData
+        ));
+        defaults.rebind_at(&path, Action::Forward, 0x57).unwrap();
+        assert_eq!(Bindings::load_at(&path).unwrap(), defaults);
+        fs::remove_file(path.with_extension("lock")).ok();
+        fs::remove_file(path).unwrap();
     }
 }

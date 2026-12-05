@@ -34,9 +34,9 @@ const DOCUMENTATION: &[&str] = &[
 ];
 
 const PRIVACY: &[&str] = &[
-    "The desktop universe, camera movement, and graphics run on this device. Native flight requires no account. PixShell stores your shortcut preferences under your local Windows profile.",
+    "The desktop universe, camera movement, and graphics run on this device. Native flight requires no account. PixShell stores your shortcuts and Windows interface scale under your local Windows profile.",
     "Builds configured for the official live edition request its public version marker over HTTPS. The check sends ordinary connection information and the PixShell user agent. It leaves out shortcut settings and flight data.",
-    "Live PixShell uses a separate Microsoft Edge WebView2 profile on this device. The profile keeps the site data needed by the embedded browser. The official live host receives ordinary web connection information when it opens.",
+    "Live PixShell uses a separate Microsoft Edge WebView2 profile on this device. It keeps site data such as the web interface scale. The browser edition stores that choice in its own browser profile. The official live host receives ordinary web connection information when it opens.",
     "Community opens the PixShell community page in your browser. The GitHub and Store buttons open external services that handle activity under their own published terms. Read privacy notice online opens the PixShell policy.",
 ];
 

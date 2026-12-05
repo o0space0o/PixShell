@@ -1,6 +1,6 @@
 [package]
 name = "pixshell"
-version = "0.11.3"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A native astronomical particle environment"
@@ -17,6 +17,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",

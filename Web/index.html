@@ -116,33 +116,53 @@
         </article>
         <article id="controls-page" hidden>
           <p data-particle-text>Select a shortcut, then press its new key. Press Escape to cancel. Choose the viewport when you’re ready to fly.</p>
+          <div class="shortcut-actions">
+            <button type="button" id="open-quality" class="quiet" aria-controls="library-panel" data-particle-text>Render size</button>
+            <button type="button" id="open-interface-scale" class="quiet" aria-controls="library-panel" data-particle-text>Interface scale</button>
+          </div>
           <p id="shortcut-notice" class="shortcut-notice" role="status" data-particle-text></p>
           <dl class="shortcut-list" id="shortcut-list" aria-label="Flight shortcuts"></dl>
-          <div class="shortcut-actions">
-            <button type="button" id="reset-shortcuts" class="quiet" data-particle-text>Reset shortcuts</button>
-            <button type="button" id="open-quality" class="quiet" aria-controls="library-panel" data-particle-text>Render size</button>
-          </div>
+          <button type="button" id="reset-shortcuts" class="quiet" data-particle-text>Reset shortcuts</button>
         </article>
         <article id="documentation-page" hidden>
           <p data-particle-text>Guide walks through the flight experience. Flight controls the automatic journey and camera reset. Keys lists the current bindings and lets you change them on this device.</p>
           <p data-particle-text>The camera translates along three axes and rotates in yaw, pitch and roll. Select the viewport before using flight keys. On touch screens, drag to look and hold the flight arrows to move.</p>
           <p data-particle-text>Use the control icon in the title bar or the center of the circular menu to hide the interface while you fly. Use the same control to restore it.</p>
-          <p data-particle-text>Choose Render size in Keys to adjust the WebAssembly renderer and see the exact frame size. The Windows edition offers Direct3D and preloads the complete finite starting catalog.</p>
+          <p data-particle-text>Choose Render size in Keys to see the physical display size, the drawn frame size, and the active canvas presentation. PixShell Web needs WebAssembly and module workers. Standard canvas uses the same engine on browsers without worker canvas support.</p>
+          <p data-particle-text>Choose Interface scale in Keys to change the size of the Web controls, particle icons, and text. This setting is saved in this browser.</p>
+          <p data-particle-text>The Windows edition offers Direct3D and preloads the complete finite starting catalog.</p>
         </article>
         <article id="quality-page" hidden>
-          <p class="quality-readout"><span data-particle-text>Render size</span> <output id="render-size" data-particle-text></output></p>
+          <p class="quality-readout">
+            <span data-particle-text>Drawn frame</span> <output id="render-size" aria-label="Drawn frame size" data-particle-text>Awaiting first frame</output><br>
+            <span data-particle-text>Display</span> <output id="display-size" aria-label="Display size in physical pixels" data-particle-text></output><br>
+            <span data-particle-text>Presentation</span> <output id="render-presentation" aria-label="Canvas presentation" data-particle-text>Unavailable</output>
+          </p>
+          <p id="render-size-status" data-particle-text></p>
           <div class="quality-buttons" role="group" aria-label="Rendering quality">
             <button type="button" class="quiet" data-quality="balanced" aria-pressed="false" data-particle-text>Balanced</button>
-            <button type="button" class="quiet" data-quality="full" aria-pressed="true" data-particle-text>Full detail</button>
-            <button type="button" class="quiet" data-quality="maximum" aria-pressed="false" data-particle-text>Maximum pixels</button>
+            <button type="button" class="quiet" data-quality="full" aria-pressed="false" data-particle-text>Full HD budget</button>
+            <button type="button" class="quiet" data-quality="maximum" aria-pressed="true" data-particle-text>Maximum pixels</button>
           </div>
           <p id="quality-description" data-particle-text></p>
+          <p id="quality-storage-status" role="status" data-particle-text></p>
+        </article>
+        <article id="interface-scale-page" hidden>
+          <p data-particle-text>Adjust the size of the Web controls, icons, and text. Render size controls the universe resolution separately.</p>
+          <div class="setting-options" role="group" aria-label="Interface scale">
+            <button type="button" class="quiet" data-ui-scale="85" aria-pressed="false" data-particle-text>85%</button>
+            <button type="button" class="quiet" data-ui-scale="100" aria-pressed="true" data-particle-text>100%</button>
+            <button type="button" class="quiet" data-ui-scale="125" aria-pressed="false" data-particle-text>125%</button>
+            <button type="button" class="quiet" data-ui-scale="150" aria-pressed="false" data-particle-text>150%</button>
+          </div>
+          <button type="button" id="reset-interface-scale" class="quiet" data-particle-text>Reset scale</button>
+          <p id="interface-scale-status" role="status" data-particle-text></p>
         </article>
         <article id="privacy-page" hidden>
           <a class="quiet inline-link entry-home" id="privacy-home" data-entry-home="privacy" href="/" data-particle-text>Back to PixShell</a>
           <p><span data-particle-text>This notice applies to PixShell for Windows and the web at o0space0o.app. Thienpont Kevin in Belgium operates PixShell. For privacy questions or requests, email </span><a href="mailto:o0webspace0o@gmail.com" data-particle-text>o0webspace0o@gmail.com</a><span data-particle-text>.</span></p>
           <h3 data-particle-text>Flight and saved preferences</h3>
-          <p data-particle-text>PixShell creates and renders the universe on your device. It uses flight input, camera position, and procedural generation data locally. PixShell has no account sign-in, advertising SDK, or app analytics. The Windows app saves keyboard shortcuts under your local Windows profile. The website stores changed keyboard shortcuts in your browser. You can restore the defaults under Keys or clear saved website data through your browser.</p>
+          <p data-particle-text>PixShell creates and renders the universe on your device. It uses flight input, camera position, and procedural generation data locally. PixShell has no account sign-in, advertising SDK, or app analytics. The Windows app saves keyboard shortcuts and interface scale under your local Windows profile. The website stores changed keyboard shortcuts, interface scale, and your selected render budget in your browser. You can restore the browser defaults under Keys or clear saved website data through your browser.</p>
           <h3 data-particle-text>Connecting to PixShell online</h3>
           <p data-particle-text>Windows releases configured for Live PixShell request a public version marker to check the available web release. Choosing Live PixShell loads the site using Microsoft Edge WebView2 and a separate local browser profile. These connections send normal web request information, such as your IP address and user agent. Flight data and shortcut settings stay on your device.</p>
           <p><span data-particle-text>Cloudflare hosts and protects the website. It processes information associated with web requests, such as IP addresses and the requested URL, for delivery and security. Operational information is handled by the hosting service according to its settings and policies. See </span><a href="https://www.cloudflare.com/privacypolicy/" target="_blank" rel="noopener" data-particle-text>Cloudflare’s privacy policy</a><span data-particle-text>.</span></p>
@@ -170,6 +190,7 @@
         <span class="particle-icon startup-mark" data-icon="star" aria-hidden="true"></span>
         <p id="startup-title" role="status" data-particle-text>Generating the universe</p>
         <p id="startup-detail" hidden data-particle-text></p>
+        <button type="button" id="standard-canvas" class="accent" hidden data-particle-text>Use Standard canvas</button>
         <button type="button" id="retry" class="accent" hidden data-particle-text>Reload PixShell</button>
       </div>
     </div>

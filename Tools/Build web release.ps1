@@ -100,7 +100,17 @@ $runtimePath = "assets/$assetHash"
 $runtimeDirectory = Join-Path $OutputDirectory $runtimePath
 New-Item -ItemType Directory -Path $runtimeDirectory | Out-Null
 foreach ($asset in $siteAssets) {
-    Copy-Item -LiteralPath (Join-Path $webRoot $asset) -Destination $OutputDirectory
+    $assetFile = Join-Path $webRoot $asset
+    if ($asset -eq '_headers') {
+        $headers = Get-Content -LiteralPath $assetFile -Raw
+        $cachePattern = '/assets/:build_fingerprint/*'
+        if (-not $headers.Contains($cachePattern)) {
+            throw 'The PixShell asset cache rule must target the fingerprinted build directory.'
+        }
+        Set-Content -LiteralPath (Join-Path $OutputDirectory $asset) -Value $headers.Replace($cachePattern, "/$runtimePath/*").TrimEnd() -Encoding utf8
+    } else {
+        Copy-Item -LiteralPath $assetFile -Destination $OutputDirectory
+    }
 }
 Copy-Item -LiteralPath $runtimeFiles -Destination $runtimeDirectory
 foreach ($page in $pages.GetEnumerator()) {

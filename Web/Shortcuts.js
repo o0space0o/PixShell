@@ -62,24 +62,25 @@ function compile(overrides) {
 }
 
 function load() {
-  const defaults = new Map();
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw || raw.length > 2048) return defaults;
+    if (raw === null) return new Map();
+    if (!raw || raw.length > 2048) return undefined;
     const saved = JSON.parse(raw);
-    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return defaults;
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return undefined;
     const entries = Object.entries(saved);
-    if (entries.some(([id, code]) => !ACTION_IDS.has(id) || !keyName(code))) return defaults;
+    if (entries.some(([id, code]) => !ACTION_IDS.has(id) || !keyName(code))) return undefined;
     const overrides = new Map(entries);
-    return compile(overrides) ? overrides : defaults;
+    return compile(overrides) ? overrides : undefined;
   } catch {
-    return defaults;
+    return undefined;
   }
 }
 
 export function createShortcuts({container, notice, reset, clearInputs, isActive}) {
-  let overrides = load();
+  let overrides = load() ?? new Map();
   let assigned = compile(overrides);
+  let sessionOnly = false;
   let armed;
   const buttons = new Map();
 
@@ -93,7 +94,7 @@ export function createShortcuts({container, notice, reset, clearInputs, isActive
   function refresh(action) {
     const button = buttons.get(action);
     const current = caption(action);
-    const recording = action === armed;
+    const recording = action === armed?.action;
     button.textContent = recording ? "Press a key" : current;
     button.setAttribute("aria-label", "Change shortcut for " + action.label + ", current key " + current);
     button.setAttribute("aria-pressed", String(recording));
@@ -101,30 +102,64 @@ export function createShortcuts({container, notice, reset, clearInputs, isActive
 
   function cancel(message = "") {
     if (!armed) return;
-    const previous = armed;
+    const {action} = armed;
     armed = undefined;
-    refresh(previous);
+    refresh(action);
     notice.textContent = message;
   }
 
-  function save() {
+  function save(resetDefaults = false) {
+    const unavailable = " Your browser will keep this change for the current page only.";
+    if (sessionOnly && !resetDefaults) return unavailable;
     try {
       if (overrides.size) localStorage.setItem(STORAGE_KEY, JSON.stringify(Object.fromEntries(overrides)));
       else localStorage.removeItem(STORAGE_KEY);
+      sessionOnly = false;
       return "";
     } catch {
-      return " Your browser will keep this change for the current page only.";
+      sessionOnly = true;
+      return unavailable;
     }
   }
 
+  function adopt(saved) {
+    if (!saved || (saved.size === overrides.size
+      && [...saved].every(([id, code]) => overrides.get(id) === code))) return;
+    overrides = saved;
+    assigned = compile(overrides);
+    clearInputs();
+    for (const action of ACTIONS) refresh(action);
+  }
+
+  function changeSaved(change) {
+    const locks = globalThis.navigator?.locks;
+    let started = false;
+    function run() {
+      started = true;
+      if (!sessionOnly) adopt(load());
+      change();
+    }
+    if (!locks) {
+      run();
+      return;
+    }
+    // Serialize the read and write across tabs. Keep working in contexts
+    // where the browser denies access to Web Locks or persistent storage.
+    locks.request(STORAGE_KEY, run).catch(error => {
+      if (started) throw error;
+      run();
+    });
+  }
+
   function record(action) {
-    if (armed === action) {
+    if (armed?.action === action) {
       cancel("Shortcut change canceled.");
       return;
     }
     cancel();
     clearInputs();
-    armed = action;
+    buttons.get(action).focus({preventScroll: true});
+    armed = {action, pending: false};
     refresh(action);
     notice.textContent = "Press a key for " + action.label + ". Press Escape to cancel.";
   }
@@ -139,6 +174,9 @@ export function createShortcuts({container, notice, reset, clearInputs, isActive
     button.className = "quiet";
     button.setAttribute("data-particle-text", "");
     button.addEventListener("click", () => record(action));
+    button.addEventListener("blur", () => {
+      if (armed?.action === action) cancel("Shortcut change canceled.");
+    });
     definition.append(button);
     container.append(term, definition);
     buttons.set(action, button);
@@ -148,20 +186,21 @@ export function createShortcuts({container, notice, reset, clearInputs, isActive
   reset.addEventListener("click", () => {
     cancel();
     clearInputs();
-    overrides = new Map();
-    assigned = compile(overrides);
-    for (const action of ACTIONS) refresh(action);
-    notice.textContent = "Default shortcuts restored." + save();
+    changeSaved(() => {
+      adopt(new Map());
+      notice.textContent = "Default shortcuts restored." + save(true);
+    });
   });
 
   window.addEventListener("keydown", (event) => {
     if (!armed || !isActive()) return;
-    if (event.code === "Tab") {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.code === "Tab" || event.key === "Tab") {
       cancel("Shortcut change canceled.");
       return;
     }
-    if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
-    if (event.code === "Escape") {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.code === "Escape" || event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
       cancel("Shortcut change canceled.");
@@ -170,24 +209,34 @@ export function createShortcuts({container, notice, reset, clearInputs, isActive
     const name = keyName(event.code);
     if (!name) {
       if (!event.repeat) notice.textContent = "Choose a letter, number, arrow, or another supported flight key.";
-      if (event.code !== "Enter") return;
+      if (event.code !== "Enter" && event.code !== "NumpadEnter" && event.key !== "Enter") return;
     }
     event.preventDefault();
     event.stopImmediatePropagation();
-    if (!name || event.repeat) return;
-    const existing = assigned.get(event.code);
-    if (existing && existing !== armed) {
-      notice.textContent = name + " is assigned to " + existing.label + ". Choose another key.";
-      return;
-    }
-    const changed = armed;
-    if (changed.defaults.length === 1 && changed.defaults[0] === event.code) overrides.delete(changed.id);
-    else overrides.set(changed.id, event.code);
-    assigned = compile(overrides);
-    cancel(changed.label + " is now assigned to " + name + "." + save());
+    if (!name || event.repeat || armed.pending) return;
+    const capture = armed;
+    const {action} = capture;
+    const {code} = event;
+    capture.pending = true;
+    changeSaved(() => {
+      if (armed !== capture || !isActive()) return;
+      capture.pending = false;
+      const existing = assigned.get(code);
+      if (existing && existing !== action) {
+        notice.textContent = name + " is assigned to " + existing.label + ". Choose another key.";
+        return;
+      }
+      if (action.defaults.length === 1 && action.defaults[0] === code) overrides.delete(action.id);
+      else overrides.set(action.id, code);
+      assigned = compile(overrides);
+      cancel(action.label + " is now assigned to " + name + "." + save());
+    });
   }, {capture: true});
 
   window.addEventListener("blur", () => cancel("Shortcut change canceled."));
+  window.addEventListener("storage", (event) => {
+    if (!sessionOnly && (event.key === STORAGE_KEY || event.key === null)) adopt(load());
+  });
   return {
     movement(code) {
       const action = assigned.get(code);

@@ -6,11 +6,7 @@ let height = 0;
 let image;
 let pixelAddress = -1;
 let frameBuffer;
-let frameRequest;
-let lastFrame;
 let elapsed = 0;
-let firstPaint = true;
-let visible = true;
 let failed = false;
 let previousJourney;
 let previousGear;
@@ -20,15 +16,12 @@ let presentedHeight;
 const DRAW_ERROR = "The universe stopped rendering.";
 
 function resize(nextWidth, nextHeight) {
-  if (width === nextWidth && height === nextHeight) return;
-  if (engine.pixshell_resize(nextWidth, nextHeight) !== 1) {
-    throw new Error("The requested render size is unavailable.");
-  }
+  if (width === nextWidth && height === nextHeight) return true;
+  if (engine.pixshell_resize(nextWidth, nextHeight) !== 1) return false;
   width = nextWidth;
   height = nextHeight;
-  canvas.width = width;
-  canvas.height = height;
   image = undefined;
+  return true;
 }
 
 function reportControls() {
@@ -41,68 +34,61 @@ function reportControls() {
   }
 }
 
-function fail(error) {
-  failed = true;
-  stopDrawing();
-  postMessage({type: "error", message: error instanceof Error ? error.message : DRAW_ERROR});
-}
-
-function stopDrawing() {
-  if (frameRequest !== undefined) cancelAnimationFrame(frameRequest);
-  frameRequest = undefined;
-  lastFrame = undefined;
-}
-
-function scheduleDrawing() {
-  if (engine && visible && !failed && frameRequest === undefined) {
-    frameRequest = requestAnimationFrame(draw);
+function draw({seconds, width: nextWidth, height: nextHeight, buffer}) {
+  const changingSize = nextWidth !== presentedWidth || nextHeight !== presentedHeight;
+  function rejectSize() {
+    if (presentedWidth === undefined) throw new Error("The requested render size is unavailable.");
+    postMessage({type: "size-rejected", width: nextWidth, height: nextHeight});
   }
-}
-
-function draw(time) {
-  frameRequest = undefined;
-  const seconds = lastFrame === undefined ? 0 : Math.min(1, Math.max(0, (time - lastFrame) / 1000));
+  if (!resize(nextWidth, nextHeight)) {
+    rejectSize();
+    return;
+  }
   elapsed += seconds;
-  lastFrame = time;
-  try {
-    if (engine.pixshell_draw(seconds, elapsed) !== 1) throw new Error(DRAW_ERROR);
-    // Draw and resize can grow WebAssembly memory and detach older views.
-    const newAddress = engine.pixshell_pixels() >>> 0;
-    const newBuffer = engine.memory.buffer;
+  if (engine.pixshell_draw(seconds, elapsed) !== 1) {
+    if (!changingSize) throw new Error(DRAW_ERROR);
+    rejectSize();
+    return;
+  }
+  // Drawing can grow WebAssembly memory and detach older views.
+  const newAddress = engine.pixshell_pixels() >>> 0;
+  const newBuffer = engine.memory.buffer;
+  const length = width * height * 4;
+  const frame = {type: "frame", width, height};
+  if (context) {
     if (!image || pixelAddress !== newAddress || frameBuffer !== newBuffer) {
       pixelAddress = newAddress;
       frameBuffer = newBuffer;
-      const pixels = new Uint8ClampedArray(frameBuffer, pixelAddress, width * height * 4);
-      image = new ImageData(pixels, width, height);
+      image = new ImageData(new Uint8ClampedArray(frameBuffer, pixelAddress, length), width, height);
     }
+    // Keep the previous frame until the replacement pixels are ready.
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
     context.putImageData(image, 0, 0);
-    if (width !== presentedWidth || height !== presentedHeight) {
-      presentedWidth = width;
-      presentedHeight = height;
-      postMessage({type: "size", width, height});
-    }
-    if (firstPaint) {
-      firstPaint = false;
-      postMessage({type: "ready"});
-    }
-    reportControls();
-    scheduleDrawing();
-  } catch (error) {
-    fail(error);
+    postMessage(frame);
+  } else {
+    const output = buffer?.byteLength === length ? buffer : new ArrayBuffer(length);
+    new Uint8ClampedArray(output).set(new Uint8ClampedArray(newBuffer, newAddress, length));
+    postMessage({...frame, buffer: output}, [output]);
   }
+  presentedWidth = width;
+  presentedHeight = height;
+  reportControls();
 }
 
 async function initialize(message) {
-  if (typeof requestAnimationFrame !== "function") {
-    throw new Error("This browser does not support worker animation. Use a current browser.");
-  }
   canvas = message.canvas;
-  visible = message.visible;
-  context = canvas.getContext("2d", {alpha: false});
-  if (!context) throw new Error("The browser could not create the space viewport.");
+  if (canvas) {
+    context = canvas.getContext("2d", {alpha: false});
+    if (!context) {
+      failed = true;
+      postMessage({type: "error", message: "This browser could not create the worker canvas.", allowStandard: true});
+      return;
+    }
+  }
   const response = await fetch(new URL("./pixshell_web.wasm", import.meta.url));
   if (!response.ok) throw new Error("The PixShell engine file could not be loaded.");
-  const {instance} = await WebAssembly.instantiateStreaming(response, {});
+  const {instance} = await WebAssembly.instantiate(await response.arrayBuffer(), {});
   const loaded = instance.exports;
   const seed = crypto.getRandomValues(new Uint32Array(2));
   if (loaded.pixshell_init(seed[0], seed[1]) !== 1) {
@@ -112,9 +98,8 @@ async function initialize(message) {
     loaded.pixshell_command(0);
   }
   engine = loaded;
-  resize(message.width, message.height);
   reportControls();
-  scheduleDrawing();
+  postMessage({type: "initialized"});
 }
 
 addEventListener("message", async ({data}) => {
@@ -122,14 +107,10 @@ addEventListener("message", async ({data}) => {
   try {
     if (data.type === "initialize") {
       await initialize(data);
-    } else if (data.type === "visibility") {
-      visible = data.visible;
-      if (visible) scheduleDrawing();
-      else stopDrawing();
     } else if (engine) {
       switch (data.type) {
-        case "resize":
-          resize(data.width, data.height);
+        case "draw":
+          draw(data);
           break;
         case "look":
           engine.pixshell_look(data.yaw, data.pitch);
@@ -144,6 +125,7 @@ addEventListener("message", async ({data}) => {
       }
     }
   } catch (error) {
-    fail(error);
+    failed = true;
+    postMessage({type: "error", message: error instanceof Error ? error.message : DRAW_ERROR});
   }
 });

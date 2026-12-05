@@ -7,6 +7,7 @@ export function attachParticleLabels(canvas) {
   const forcedColors = matchMedia("(forced-colors: active)");
   const range = document.createRange();
   let ratio = 1;
+  let interfaceScale = 1;
   let labels = [];
   let dirty = true;
   let frame;
@@ -25,7 +26,7 @@ export function attachParticleLabels(canvas) {
       range.setEnd(text, index + 1);
       const location = range.getBoundingClientRect();
       if (!location.width || !location.height) continue;
-      const last = lines.at(-1);
+      const last = lines[lines.length - 1];
       if (last && last.top === location.top) {
         last.end = index + 1;
         last.right = Math.max(last.right, location.right);
@@ -36,19 +37,29 @@ export function attachParticleLabels(canvas) {
     return lines;
   }
 
+  function scrollClip(node) {
+    const panel = node.closest(".panel")?.getBoundingClientRect();
+    const content = node.closest(".library-scroll")?.getBoundingClientRect();
+    if (!panel || !content) return content ?? panel;
+    return {
+      left: Math.max(panel.left, content.left), right: Math.min(panel.right, content.right),
+      top: Math.max(panel.top, content.top), bottom: Math.min(panel.bottom, content.bottom),
+    };
+  }
+
   function capture(node) {
     const rect = node.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
     const text = node.firstChild;
     if (text?.nodeType !== Node.TEXT_NODE || !text.length) return;
     const style = getComputedStyle(node);
-    const scrollRegion = node.closest(".library-scroll") ?? node.closest(".panel");
-    const clip = scrollRegion?.getBoundingClientRect();
+    const clip = scrollClip(node);
     const color = style.color;
     const fontSize = parseFloat(style.fontSize);
-    const pitch = fontSize < 17 ? 1.65 : 2;
+    const smallFont = fontSize < 17 * interfaceScale;
+    const pitch = (smallFont ? 1.65 : 2) * interfaceScale;
     const rowPitch = pitch * .875;
-    const dotSize = (fontSize < 17 ? 1.28 : 1.58) * ratio;
+    const dotSize = (smallFont ? 1.28 : 1.58) * interfaceScale * ratio;
     // Keep readable contrast even while a button is disabled.
     const emphasis = node.matches(":disabled") ? .62 : 1;
     const points = [[], [], [], []];
@@ -61,11 +72,12 @@ export function attachParticleLabels(canvas) {
       mask.height = Math.ceil((line.height + 5) * maskScale);
       maskContext.setTransform(maskScale, 0, 0, maskScale, 0, 0);
       maskContext.font = style.fontStyle + " " + style.fontWeight + " " + fontSize + "px " + style.fontFamily;
-      maskContext.letterSpacing = style.letterSpacing === "normal" ? "0px" : style.letterSpacing;
+      if ("letterSpacing" in maskContext) maskContext.letterSpacing = style.letterSpacing === "normal" ? "0px" : style.letterSpacing;
       maskContext.fontKerning = style.fontKerning;
       const content = text.data.slice(line.start, line.end);
       const metrics = maskContext.measureText(content);
-      const baseline = line.top - y + metrics.fontBoundingBoxAscent;
+      const ascent = Number.isFinite(metrics.fontBoundingBoxAscent) ? metrics.fontBoundingBoxAscent : fontSize * .85;
+      const baseline = line.top - y + ascent;
       maskContext.fillText(content, line.left - x, baseline);
       const coverage = maskContext.getImageData(0, 0, mask.width, mask.height).data;
 
@@ -77,6 +89,7 @@ export function attachParticleLabels(canvas) {
         const top = Math.max(0, Math.floor((cy - half) * maskScale));
         const bottom = Math.min(mask.height, Math.ceil((cy + half) * maskScale));
         for (let cx = pitch * (row % 2 === 0 ? .4 : .85); cx < mask.width / maskScale; cx += pitch) {
+          if (clip && (x + cx < clip.left || x + cx >= clip.right)) continue;
           const left = Math.max(0, Math.floor((cx - half) * maskScale));
           const right = Math.min(mask.width, Math.ceil((cx + half) * maskScale));
           let weight = 0;
@@ -102,9 +115,12 @@ export function attachParticleLabels(canvas) {
   }
 
   function sample() {
-    ratio = Math.min(2, devicePixelRatio);
-    canvas.width = Math.ceil(innerWidth * ratio);
-    canvas.height = Math.ceil(innerHeight * ratio);
+    ratio = Math.min(2, window.devicePixelRatio || 1);
+    const rect = canvas.getBoundingClientRect();
+    const width = Math.round(rect.width * ratio);
+    const height = Math.round(rect.height * ratio);
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
     labels = Array.from(document.querySelectorAll("[data-particle-text]"), capture).filter(Boolean);
     dirty = false;
   }
@@ -134,7 +150,11 @@ export function attachParticleLabels(canvas) {
         const px = x - spread;
         const py = y - spread;
         if (diameter <= 1) context.rect(px, py, diameter, diameter);
-        else context.roundRect(px, py, diameter, diameter, diameter * .42);
+        else {
+          const radius = diameter / 2;
+          context.moveTo(px + diameter, py + radius);
+          context.arc(px + radius, py + radius, radius, 0, Math.PI * 2);
+        }
       }
     }
     // Occlude the sky only around individual glyph particles, preserving its visibility
@@ -143,7 +163,7 @@ export function attachParticleLabels(canvas) {
       context.globalAlpha = .9 * fade;
       context.fillStyle = "#07070a";
       context.beginPath();
-      for (const batch of points) dotPath(batch, ratio * .77);
+      for (const batch of points) dotPath(batch, ratio * interfaceScale * .77);
       context.fill();
     }
 
@@ -158,7 +178,7 @@ export function attachParticleLabels(canvas) {
 
   function groupShape(node, color, size, emphasis = 1) {
     const batch = [];
-    const clip = node.closest(".library-scroll")?.getBoundingClientRect();
+    const clip = scrollClip(node);
     return {
       label: {node, points: [[], [], [], batch], color, dotSize: size * ratio, emphasis, shadow: false},
       point(x, y) {
@@ -261,7 +281,7 @@ export function attachParticleLabels(canvas) {
   }
 
   function canAnimate() {
-    return context && maskContext && !reducedMotion.matches && !forcedColors.matches && !document.hidden;
+    return context && maskContext && "inert" in HTMLElement.prototype && !reducedMotion.matches && !forcedColors.matches && !document.hidden;
   }
 
   function movingScopes(getScopes) {
@@ -360,12 +380,21 @@ export function attachParticleLabels(canvas) {
   });
   addEventListener("resize", invalidate, {passive: true});
   addEventListener("scroll", invalidate, {capture: true, passive: true});
-  forcedColors.addEventListener("change", invalidate);
-  reducedMotion.addEventListener("change", invalidate);
+  for (const preference of [forcedColors, reducedMotion]) {
+    if (preference.addEventListener) preference.addEventListener("change", invalidate);
+    else preference.addListener(invalidate);
+  }
   document.addEventListener("visibilitychange", () => {
     if (document.hidden && transition) settle();
   });
-  document.fonts.ready.then(invalidate);
+  document.fonts?.ready.then(invalidate);
   invalidate();
-  return {exchange, registerMark: (node, dots) => marks.set(node, dots)};
+  return {
+    exchange, invalidate, registerMark: (node, dots) => marks.set(node, dots),
+    setInterfaceScale(scale) {
+      interfaceScale = scale;
+      if (transition) settle();
+      invalidate();
+    },
+  };
 }

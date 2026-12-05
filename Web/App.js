@@ -13,11 +13,12 @@ const motion = matchMedia("(prefers-reduced-motion: reduce)");
 const labels = attachParticleLabels(byId("particle-text"));
 const shell = byId("pixshell");
 const reveal = byId("toggle-controls");
+const root = document.documentElement;
 
-const directPage = document.documentElement.hasAttribute("data-direct-page");
+const directPage = root.hasAttribute("data-direct-page");
 const embedded = new URLSearchParams(location.search).get("embedded") === "1";
 if (embedded) {
-  document.documentElement.dataset.embedded = "true";
+  root.dataset.embedded = "true";
   for (const link of document.querySelectorAll("[data-entry-home]")) link.href = "/?embedded=1";
 }
 
@@ -99,9 +100,56 @@ const marks = {
   ],
 };
 
+const scaleKey = "pixshell.interface-scale";
+const scaleOptions = [...document.querySelectorAll("[data-ui-scale]")];
+let interfaceScale = 1;
+
+function layoutInterface(width, height) {
+  const layoutWidth = width / interfaceScale;
+  const layoutHeight = height / interfaceScale;
+  const layout = [];
+  if (layoutWidth <= 650) layout.push("narrow");
+  if (layoutWidth <= 540) layout.push("stacked");
+  if (layoutHeight <= 420 || (layoutWidth <= 540 && layoutHeight <= 575)) layout.push("compact");
+  const arrangement = layout.join(" ");
+  if (root.dataset.interfaceLayout !== arrangement) {
+    root.dataset.interfaceLayout = arrangement;
+    labels.invalidate();
+  }
+}
+
+function applyInterfaceScale(value) {
+  const option = scaleOptions.find((button) => button.dataset.uiScale === value);
+  const percent = option?.dataset.uiScale ?? "100";
+  interfaceScale = Number(percent) / 100;
+  for (const button of scaleOptions) button.setAttribute("aria-pressed", String(button.dataset.uiScale === percent));
+  root.dataset.interfaceScale = percent;
+  const rect = canvas.getBoundingClientRect();
+  layoutInterface(rect.width, rect.height);
+  for (const node of document.querySelectorAll("[data-icon]")) paintMark(node, node.dataset.icon);
+  labels.setInterfaceScale(interfaceScale);
+}
+
+function saveInterfaceScale(value) {
+  applyInterfaceScale(value);
+  const status = byId("interface-scale-status");
+  try {
+    if (value === "100") localStorage.removeItem(scaleKey);
+    else localStorage.setItem(scaleKey, value);
+    status.textContent = "Interface scale " + value + "%.";
+  } catch {
+    status.textContent = "Interface scale " + value + "% for this session. Browser storage is unavailable.";
+  }
+  const focused = document.activeElement;
+  if (focused && focused.closest("#interface-scale-page")) focused.scrollIntoView({block: "nearest"});
+}
+
 function paintMark(node, name) {
+  node.dataset.icon = name;
   const points = [];
-  const point = (x, y, color = "currentColor", spread = 0, opacity = 1) => points.push({x, y, color, spread, opacity});
+  const point = (x, y, color = "currentColor", spread = 0, opacity = 1) => {
+    points.push({x: x * interfaceScale, y: y * interfaceScale, color, spread: spread * interfaceScale, opacity});
+  };
   if (name === "orbit-arcs" || name === "galaxy") {
     if (name === "orbit-arcs") {
       for (let quarter = 0; quarter < 4; quarter += 1) {
@@ -134,7 +182,18 @@ function paintMark(node, name) {
   labels.registerMark(node, points);
 }
 
-for (const node of document.querySelectorAll("[data-icon]")) paintMark(node, node.dataset.icon);
+let savedScale;
+try {
+  savedScale = localStorage.getItem(scaleKey);
+} catch {
+  // The current document still supports scale changes with storage disabled.
+}
+applyInterfaceScale(savedScale);
+for (const button of scaleOptions) button.addEventListener("click", () => saveInterfaceScale(button.dataset.uiScale));
+byId("reset-interface-scale").addEventListener("click", () => saveInterfaceScale("100"));
+addEventListener("storage", (event) => {
+  if (event.key === scaleKey || event.key === null) applyInterfaceScale(event.newValue);
+});
 
 const tips = [
   ["Flight through deep space", "The journey curves through newly generated regions. The guide loops while it is open. Pause it or step through the tour at your own pace."],
@@ -143,7 +202,7 @@ const tips = [
   ["Look and roll", "Drag the viewport or use the default arrow keys to look. Z and C roll by default. On a touch screen, drag to look and hold the flight arrows to move."],
   ["Choose your speed", "In Flight, choose Slower or Faster to switch between Survey, Cruise and Deep travel. By default, hold Shift for a boost, R for cruise, or both for long-range travel in manual flight."],
   ["Pass through the field", "Distant stars fade smoothly as you pass their near limit. Galaxy formations fade before crossing the camera. Use Return home in Flight to reset your position in manual flight."],
-  ["Choose a render size", "Open Render size in Keys to choose Balanced, Full detail or Maximum pixels. The page shows the exact internal frame size. Larger frames can draw more slowly."],
+  ["Adjust your view", "Keys opens Render size for the universe and Interface scale for controls and text. The Render size page measures the physical display and drawn frame. Larger frames can draw more slowly."],
   ["Fly with a clear view", "Use the control icon in the title bar or the center of the circular menu to hide the interface while the journey continues. Restore it to resume the guide where you left it."],
   ["Use the guide your way", "Tab reaches the controls. Enter or Space activates a button. Back, Next and Replay let you steer this guide. It loops until you pause or skip it."],
   ["Find information and policies", "Open Keys to change shortcuts, or About for documentation and the Privacy, Terms, and License pages. About also links to the developer’s GitHub account."],
@@ -171,7 +230,7 @@ const navButtons = [...document.querySelectorAll(".section-button")];
 const stepMarks = tips.map(() => timeline.appendChild(document.createElement("span")));
 const pageTitles = {
   about: "About PixShell", community: "PixShell community", controls: "Keyboard shortcuts", documentation: "Documentation",
-  quality: "Rendering quality", privacy: "PixShell privacy notice", terms: "Terms", license: "License",
+  quality: "Rendering quality", "interface-scale": "Interface scale", privacy: "PixShell privacy notice", terms: "Terms", license: "License",
   support: "Support on Microsoft Store",
 };
 let currentPanel = directPage ? libraryPanel : undefined;
@@ -341,6 +400,7 @@ function showPage(name, button, focus = button) {
     byId("library-title").textContent = pageTitles[name];
     for (const page of Object.keys(pageTitles)) byId(page + "-page").hidden = page !== name;
     byId("library-back").hidden = name === "about" || button !== byId("open-about");
+    libraryPanel.scrollTop = 0;
     libraryScroll.scrollTop = 0;
     if (!controlsHidden) byId("library-title").focus({preventScroll: true});
   }, focus);
@@ -355,6 +415,7 @@ keysButton.addEventListener("click", () => showPage("controls", keysButton));
 aboutButton.addEventListener("click", () => showPage("about", aboutButton));
 byId("library-back").addEventListener("click", () => showPage("about", aboutButton));
 byId("open-quality").addEventListener("click", () => showPage("quality", keysButton));
+byId("open-interface-scale").addEventListener("click", () => showPage("interface-scale", keysButton));
 for (const button of libraryPanel.querySelectorAll("[data-page]")) {
   button.addEventListener("click", () => showPage(button.dataset.page, aboutButton));
 }
@@ -395,16 +456,45 @@ if (/^https:\/\/apps\.microsoft\.com\/detail\/[a-z\d]{12}$/i.test(storeListing))
 const activeActions = new Map();
 const speeds = ["Survey", "Cruise", "Deep travel"];
 const qualityOptions = {
-  balanced: {pixels: 960 * 540, axis: 1920, description: "Reduces the number of pixels drawn to improve software rendering speed."},
-  full: {pixels: 1920 * 1080, axis: 3840, description: "Uses physical display pixels up to 2.1 million pixels."},
-  maximum: {pixels: 3840 * 2160, axis: 5120, description: "Uses physical display pixels up to 8.3 million pixels and 5,120 pixels per axis. The larger frame can reduce animation speed."},
+  balanced: {pixels: 960 * 540, axis: 1920, description: "Limits the frame to 518,400 pixels to improve animation speed."},
+  full: {pixels: 1920 * 1080, axis: 3840, description: "Uses up to 2,073,600 pixels, equivalent to 1920 × 1080."},
+  maximum: {pixels: 3840 * 2160, axis: 5120, description: "Uses up to 8,294,400 pixels and 5,120 pixels per axis. Larger frames can reduce animation speed."},
 };
-let quality = "full";
+const renderBudgetKey = "pixshell.render-budget";
 const qualityButtons = [...document.querySelectorAll("[data-quality]")];
-byId("quality-description").textContent = qualityOptions[quality].description;
+const qualityStorageStatus = byId("quality-storage-status");
+const sessionBudgetNotice = "This render budget applies for this session. Browser storage is unavailable.";
+let quality = "maximum";
+try {
+  const savedBudget = localStorage.getItem(renderBudgetKey);
+  if (qualityButtons.some((button) => button.dataset.quality === savedBudget)) quality = savedBudget;
+} catch {
+  qualityStorageStatus.textContent = sessionBudgetNotice;
+}
+
+function showQualitySelection() {
+  for (const button of qualityButtons) button.setAttribute("aria-pressed", String(button.dataset.quality === quality));
+  byId("quality-description").textContent = qualityOptions[quality].description;
+}
+
+showQualitySelection();
 
 let worker;
+let engineReady = false;
 let ready = false;
+let startupTimer;
+let startupDeadline;
+let startupRemaining = 45_000;
+let frameRequest;
+let drawing = false;
+let previousFrameTime;
+let targetSize;
+let presentedSize;
+let displaySize;
+let displayDensity;
+let rejectedSize;
+let standardContext;
+let transferBuffer;
 let journeyActive = false;
 let gear = 1;
 let drag;
@@ -416,22 +506,169 @@ const shortcuts = createShortcuts({
   isActive: () => !controlsHidden && currentPanel === libraryPanel && !byId("controls-page").hidden,
 });
 
-function dimensions() {
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(1, rect.width);
-  const h = Math.max(1, rect.height);
-  const {pixels, axis} = qualityOptions[quality];
-  const scale = Math.min(
-    devicePixelRatio,
-    Math.sqrt(pixels / (w * h)),
-    axis / w,
-    axis / h,
-  );
-  return {width: Math.max(1, Math.floor(w * scale)), height: Math.max(1, Math.floor(h * scale))};
+function sameSize(a, b) {
+  return a?.width === b?.width && a?.height === b?.height;
 }
 
-function reportSize() {
-  if (ready) worker.postMessage({type: "resize", ...dimensions()});
+function updateSizeReadout(id, text) {
+  const node = byId(id);
+  if (node.textContent !== text) node.textContent = text;
+}
+
+function reportSizes() {
+  if (!displaySize || !targetSize) return;
+  const format = (size) => size.width + " × " + size.height;
+  updateSizeReadout("display-size", format(displaySize));
+  if (presentedSize) updateSizeReadout("render-size", format(presentedSize));
+  let detail = "Updating the frame size.";
+  if (sameSize(targetSize, rejectedSize)) detail = "This frame size is unavailable. Choose a smaller quality mode.";
+  else if (sameSize(targetSize, presentedSize)) detail = sameSize(targetSize, displaySize)
+    ? "Rendering at physical display size."
+    : "This quality mode scales the frame to fit the display.";
+  updateSizeReadout("render-size-status", detail);
+}
+
+function observeDisplay(physicalBox) {
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) {
+    displaySize = undefined;
+    resetFrameTime();
+    pauseStartupClock();
+    return;
+  }
+  layoutInterface(rect.width, rect.height);
+  const ratio = window.devicePixelRatio || 1;
+  if (displayDensity !== ratio) labels.invalidate();
+  displayDensity = ratio;
+  const width = Math.max(1, Math.round(rect.width * ratio));
+  const height = Math.max(1, Math.round(rect.height * ratio));
+  const credibleBox = physicalBox
+    && Math.abs(physicalBox.inlineSize - width) <= 1
+    && Math.abs(physicalBox.blockSize - height) <= 1;
+  displaySize = {
+    width: credibleBox ? Math.max(1, physicalBox.inlineSize) : width,
+    height: credibleBox ? Math.max(1, physicalBox.blockSize) : height,
+  };
+  selectSize();
+}
+
+function selectSize() {
+  if (!displaySize) return;
+  const {width, height} = displaySize;
+  const {pixels, axis} = qualityOptions[quality];
+  if (width <= axis && height <= axis && width * height <= pixels) {
+    targetSize = displaySize;
+  } else {
+    const scale = Math.min(Math.sqrt(pixels / (width * height)), axis / width, axis / height);
+    targetSize = {width: Math.max(1, Math.floor(width * scale)), height: Math.max(1, Math.floor(height * scale))};
+  }
+  reportSizes();
+  scheduleFrame();
+  scheduleStartupClock();
+}
+
+function pauseStartupClock() {
+  if (startupTimer === undefined) return;
+  clearTimeout(startupTimer);
+  startupTimer = undefined;
+  startupRemaining = Math.max(0, startupDeadline - performance.now());
+}
+
+function scheduleStartupClock() {
+  if (!worker || ready || !displaySize || document.hidden || startupTimer !== undefined) return;
+  startupDeadline = performance.now() + startupRemaining;
+  startupTimer = setTimeout(() => {
+    startupTimer = undefined;
+    if (worker && !ready && displaySize && !document.hidden) {
+      rendererFailure("PixShell did not draw its first frame in time. Reload to try again.", false);
+    }
+  }, startupRemaining);
+}
+
+function scheduleFrame() {
+  if (engineReady && displaySize && !sameSize(targetSize, rejectedSize) && !document.hidden && !drawing && frameRequest === undefined) {
+    frameRequest = requestAnimationFrame(requestFrame);
+  }
+}
+
+function requestFrame(time) {
+  frameRequest = undefined;
+  if (!worker || !displaySize || document.hidden) return;
+  drawing = true;
+  // Some browser scale changes update DPR without delivering a layout or media event.
+  if (displayDensity !== (window.devicePixelRatio || 1)) observeDisplay();
+  if (!displaySize || sameSize(targetSize, rejectedSize)) {
+    drawing = false;
+    return;
+  }
+  const seconds = previousFrameTime === undefined ? 0 : Math.min(1, Math.max(0, (time - previousFrameTime) / 1000));
+  previousFrameTime = time;
+  const buffer = transferBuffer;
+  transferBuffer = undefined;
+  worker.postMessage({type: "draw", seconds, ...targetSize, buffer}, buffer ? [buffer] : []);
+}
+
+function rejectFrame({width, height}) {
+  rejectedSize = {width, height};
+  drawing = false;
+  resetFrameTime();
+  clearInputs();
+  reportSizes();
+  scheduleFrame();
+}
+
+function acceptFrame({width, height, buffer}) {
+  if (buffer) {
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+    standardContext.putImageData(new ImageData(new Uint8ClampedArray(buffer), width, height), 0, 0);
+    transferBuffer = buffer;
+  }
+  const actual = {width, height};
+  if (!sameSize(actual, presentedSize)) {
+    presentedSize = actual;
+    reportSizes();
+  }
+  drawing = false;
+  if (!ready) {
+    ready = true;
+    pauseStartupClock();
+    startup.hidden = true;
+    shell.dataset.rendererState = "ready";
+    updateControls();
+    if (!directPage && !motion.matches && !currentPanel) openTour(false);
+  }
+  scheduleFrame();
+}
+
+function resetFrameTime() {
+  if (frameRequest !== undefined) cancelAnimationFrame(frameRequest);
+  frameRequest = undefined;
+  previousFrameTime = undefined;
+}
+
+function monitorDisplay() {
+  if (typeof ResizeObserver === "function") {
+    const observer = new ResizeObserver(([entry]) => observeDisplay(entry.devicePixelContentBoxSize?.[0]));
+    try {
+      observer.observe(canvas, {box: "device-pixel-content-box"});
+    } catch {
+      observer.observe(canvas);
+    }
+  }
+  function watchDensity() {
+    observeDisplay();
+    const density = matchMedia("(resolution: " + window.devicePixelRatio + "dppx)");
+    function onChange() {
+      if (density.removeEventListener) density.removeEventListener("change", onChange);
+      else density.removeListener(onChange);
+      watchDensity();
+    }
+    if (density.addEventListener) density.addEventListener("change", onChange);
+    else density.addListener(onChange);
+  }
+  watchDensity();
+  addEventListener("resize", () => observeDisplay(), {passive: true});
 }
 
 function updateControls() {
@@ -477,12 +714,17 @@ function clearInputs() {
 
 function failure(message) {
   ready = false;
+  engineReady = false;
+  pauseStartupClock();
+  resetFrameTime();
   worker?.terminate();
   worker = undefined;
-  activeActions.clear();
+  drawing = false;
+  clearInputs();
   state.textContent = "Unavailable";
   state.dataset.active = "false";
   startup.hidden = false;
+  shell.dataset.rendererState = "failed";
   byId("startup-title").textContent = "PixShell could not start";
   byId("startup-detail").textContent = message;
   byId("startup-detail").hidden = false;
@@ -499,21 +741,33 @@ for (const [command, button] of [journey, slower, faster, reset].entries()) {
 }
 for (const button of qualityButtons) {
   button.addEventListener("click", () => {
+    rejectedSize = undefined;
     quality = button.dataset.quality;
-    for (const option of qualityButtons) option.setAttribute("aria-pressed", String(option === button));
-    byId("quality-description").textContent = qualityOptions[quality].description;
-    reportSize();
+    showQualitySelection();
+    try {
+      localStorage.setItem(renderBudgetKey, quality);
+      qualityStorageStatus.textContent = "Render budget saved in this browser.";
+    } catch {
+      qualityStorageStatus.textContent = sessionBudgetNotice;
+    }
+    selectSize();
   });
 }
-addEventListener("resize", reportSize, {passive: true});
 addEventListener("blur", clearInputs);
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) clearInputs();
-  worker?.postMessage({type: "visibility", visible: !document.hidden});
+  if (document.hidden) {
+    clearInputs();
+    resetFrameTime();
+    pauseStartupClock();
+  } else {
+    observeDisplay();
+    scheduleFrame();
+  }
   scheduleTour();
 });
 document.addEventListener("keydown", (event) => {
-  if (event.code === "Escape" && !controlsHidden && currentPanel) {
+  if (event.isComposing || event.keyCode === 229) return;
+  if ((event.code === "Escape" || event.key === "Escape") && !controlsHidden && currentPanel) {
     closePanel();
     return;
   }
@@ -544,9 +798,11 @@ canvas.addEventListener("pointermove", (event) => {
   drag.x = event.clientX;
   drag.y = event.clientY;
 });
-canvas.addEventListener("lostpointercapture", (event) => {
-  if (drag?.id === event.pointerId) drag = undefined;
-});
+for (const name of ["pointercancel", "lostpointercapture"]) {
+  canvas.addEventListener(name, (event) => {
+    if (drag?.id === event.pointerId) drag = undefined;
+  });
+}
 
 for (const pad of document.querySelectorAll("[data-flight]")) {
   const action = Number(pad.dataset.flight);
@@ -558,12 +814,14 @@ for (const pad of document.querySelectorAll("[data-flight]")) {
     pad.dataset.held = "true";
     press("pad:" + event.pointerId, action);
   });
-  pad.addEventListener("lostpointercapture", (event) => {
-    pad.dataset.held = "false";
-    release("pad:" + event.pointerId);
-  });
+  for (const name of ["pointercancel", "lostpointercapture"]) {
+    pad.addEventListener(name, (event) => {
+      pad.dataset.held = "false";
+      release("pad:" + event.pointerId);
+    });
+  }
   pad.addEventListener("keydown", (event) => {
-    if (event.code !== "Space" && event.code !== "Enter") return;
+    if (event.isComposing || (event.key !== " " && event.key !== "Enter" && event.code !== "Space" && event.code !== "Enter")) return;
     event.preventDefault();
     pad.dataset.held = "true";
     press(keySource, action);
@@ -576,39 +834,66 @@ for (const pad of document.querySelectorAll("[data-flight]")) {
   }
 }
 
-startup.hidden = false;
+const standardCanvas = byId("standard-canvas");
+const canTransfer = typeof canvas.transferControlToOffscreen === "function";
+const requestedCanvas = new URLSearchParams(location.search).get("canvas");
+const useStandard = requestedCanvas === "standard" || (!canTransfer && requestedCanvas !== "worker");
+standardCanvas.addEventListener("click", () => {
+  const url = new URL(location.href);
+  url.searchParams.set("canvas", "standard");
+  location.replace(url);
+});
+
+function rendererFailure(message, allowStandard) {
+  failure(message);
+  standardCanvas.hidden = !allowStandard || useStandard;
+}
+
+monitorDisplay();
+shell.dataset.rendererState = "starting";
+if (useStandard) byId("startup-title").textContent = "Generating the universe with Standard canvas";
 try {
-  if (typeof canvas.transferControlToOffscreen !== "function" || typeof WebAssembly !== "object") {
-    throw new Error("Use a current browser with WebAssembly and OffscreenCanvas support.");
-  }
-  worker = new Worker(new URL("./Engine worker.js", import.meta.url), {type: "module"});
-  worker.addEventListener("error", () => failure("The browser could not start the renderer."));
-  worker.addEventListener("message", ({data}) => {
-    if (data.type === "error") failure(data.message);
-    else if (data.type === "size") {
-      byId("render-size").textContent = String(data.width) + " × " + data.height;
-    } else if (data.type === "controls") {
-      journeyActive = data.journey;
-      gear = data.gear;
-      updateControls();
-    } else if (data.type === "ready") {
-      ready = true;
-      startup.hidden = true;
-      updateControls();
-      reportSize();
-      if (!directPage && !motion.matches && !currentPanel) openTour(false);
+  if (typeof Worker !== "function" || typeof WebAssembly !== "object") {
+    rendererFailure("PixShell requires WebAssembly and module workers.", false);
+  } else if (!canTransfer && !useStandard) {
+    rendererFailure("This browser does not transfer a canvas to a worker. Choose Standard canvas to run the same PixShell renderer.", true);
+  } else {
+    let detached;
+    if (useStandard) {
+      standardContext = canvas.getContext("2d", {alpha: false});
+      if (!standardContext) throw new Error("This browser could not create the standard canvas.");
+    } else {
+      detached = canvas.transferControlToOffscreen();
     }
-  });
-  const detached = canvas.transferControlToOffscreen();
-  worker.postMessage({
-    type: "initialize",
-    canvas: detached,
-    reducedMotion: motion.matches,
-    visible: !document.hidden,
-    ...dimensions(),
-  }, [detached]);
+    byId("render-presentation").textContent = useStandard ? "Standard canvas" : "Worker canvas";
+    worker = new Worker(new URL("./Engine worker.js", import.meta.url), {type: "module"});
+    worker.addEventListener("error", () => rendererFailure("The browser could not run the PixShell worker.", false));
+    worker.addEventListener("message", ({data}) => {
+      try {
+        if (data.type === "error") rendererFailure(data.message, Boolean(data.allowStandard));
+        else if (data.type === "initialized") {
+          engineReady = true;
+          scheduleFrame();
+        } else if (data.type === "frame") acceptFrame(data);
+        else if (data.type === "size-rejected") rejectFrame(data);
+        else if (data.type === "controls") {
+          journeyActive = data.journey;
+          gear = data.gear;
+          updateControls();
+        }
+      } catch (error) {
+        rendererFailure(error.message, false);
+      }
+    });
+    worker.postMessage({
+      type: "initialize",
+      canvas: detached,
+      reducedMotion: motion.matches,
+    }, detached ? [detached] : []);
+    scheduleStartupClock();
+  }
 } catch (error) {
-  failure(error.message);
+  rendererFailure(error.message, !useStandard);
 }
 
 fetch(new URL("./release.json", document.baseURI))

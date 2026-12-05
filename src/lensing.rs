@@ -785,10 +785,6 @@ impl SurfaceTexture {
         let clouds = (4.1 * x + 3.2 * y + a).sin() * (2.9 * x - 5.2 * y + b).sin();
         let filaments = (7.4 * x - 3.5 * y + c).sin() * (5.9 * x + 7.6 * y + b).sin();
         let knots = (15.8 * x + 9.2 * y + b).sin() * (10.4 * x - 16.3 * y + c).sin();
-        let warp = 0.13 + 0.14 * (1.73 * x + c).sin() + 0.062 * x;
-        let lane = (-((y - warp) / 0.18).powi(2)).exp()
-            * smoothstep((2.12 - x.abs()) / 0.75)
-            * (0.82 + 0.16 * clouds);
         let body = (-1.96 * radius).exp();
         let boundary = smoothstep((GALAXY_EDGE - radius) / 0.55);
         let (light, blue_light, nebula_light) = match self.form {
@@ -830,11 +826,17 @@ impl SurfaceTexture {
                 )
             }
         };
-        (
-            light * boundary * (1.0 - self.dust_density * lane),
-            blue_light,
-            nebula_light,
-        )
+        // The spiral already absorbs light along its winding ridges.
+        let transmission = if matches!(self.form, MemberForm::Spiral) {
+            1.0
+        } else {
+            let warp = 0.13 + 0.14 * (1.73 * x + c).sin() + 0.062 * x;
+            let lane = (-((y - warp) / 0.18).powi(2)).exp()
+                * smoothstep((2.12 - x.abs()) / 0.75)
+                * (0.82 + 0.16 * clouds);
+            1.0 - self.dust_density * lane
+        };
+        (light * boundary * transmission, blue_light, nebula_light)
     }
 }
 
@@ -1200,6 +1202,32 @@ mod tests {
             .iter()
             .filter(|particle| particle.color[2] > particle.color[0]);
         assert!(blue.count() > 200);
+    }
+
+    #[test]
+    fn cluster_spirals_skip_the_cross_disk_dust_lane() {
+        let x: f64 = 0.8;
+        let y = 0.32;
+        let radius = x.hypot(y);
+        let mut texture = SurfaceTexture {
+            form: MemberForm::Spiral,
+            phase: [0.0; 3],
+            winding: 1.5,
+            arm_count: 2.0,
+            dust_density: 0.0,
+        };
+        let clear = texture.radiance(x, y, radius);
+        assert!(clear.0 > 0.0);
+        texture.dust_density = 0.8;
+        assert_eq!(texture.radiance(x, y, radius), clear);
+
+        for form in [MemberForm::Elliptical, MemberForm::Lenticular] {
+            texture.form = form;
+            let dimmed = texture.radiance(x, y, radius).0;
+            texture.dust_density = 0.0;
+            assert!(dimmed < 0.65 * texture.radiance(x, y, radius).0);
+            texture.dust_density = 0.8;
+        }
     }
 
     #[test]

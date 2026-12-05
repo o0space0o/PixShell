@@ -11,10 +11,13 @@ mod interface_documents;
 mod interface_font;
 #[path = "interface_motion.rs"]
 mod interface_motion;
+#[path = "interface_settings.rs"]
+mod interface_settings;
 
 use interface_documents::document;
 
 use interface_font::ParticleFont;
+pub(crate) use interface_settings::InterfaceScale;
 
 const TEXT: [f32; 3] = [0.99, 0.97, 0.92];
 const SECONDARY: [f32; 3] = [0.74, 0.76, 0.75];
@@ -24,6 +27,94 @@ const GUIDE_STEP_TIME: f64 = 10.0;
 const TRANSITION_TIME: f64 = 0.68;
 const MENU_TRAVEL_TIME: f32 = 0.56;
 const CAPTION: f32 = 51.0;
+const LIVE_CAPTION: f32 = 62.0;
+const LIVE_MIN_BODY: f32 = 100.0;
+const CAPTION_BUTTON: f32 = 48.0;
+const LIVE_RETURN_X: f32 = 148.0;
+const MIN_LAYOUT_WIDTH: f32 = 480.0;
+const MIN_LAYOUT_HEIGHT: f32 = 540.0;
+
+fn dpi_scale(dpi: u32, preference: InterfaceScale) -> f32 {
+    (dpi.max(1) as f32 / 96.0) * (f32::from(preference.percent()) / 100.0)
+}
+
+fn interface_scale(width: u32, height: u32, dpi: u32, preference: InterfaceScale) -> f32 {
+    let scale = dpi_scale(dpi, preference);
+    scale
+        .min(width.max(1) as f32 / MIN_LAYOUT_WIDTH)
+        .min(height.max(1) as f32 / MIN_LAYOUT_HEIGHT)
+}
+
+struct CaptionGeometry {
+    width: f32,
+    height: f32,
+    scale: f32,
+}
+
+impl CaptionGeometry {
+    fn new(width: u32, height: u32, dpi: u32, preference: InterfaceScale, live: bool) -> Self {
+        let scale = if live {
+            dpi_scale(dpi, preference)
+                .min(width.max(1) as f32 / MIN_LAYOUT_WIDTH)
+                .min(height.max(1) as f32 / (LIVE_CAPTION + LIVE_MIN_BODY))
+        } else {
+            interface_scale(width, height, dpi, preference)
+        };
+        Self {
+            width: width as f32 / scale,
+            height: if live { LIVE_CAPTION } else { CAPTION },
+            scale,
+        }
+    }
+
+    fn button(&self, from_right: u16) -> UiRect {
+        UiRect::new(
+            self.width - f32::from(from_right) * CAPTION_BUTTON,
+            1.0,
+            CAPTION_BUTTON,
+            self.height - 2.0,
+        )
+    }
+
+    fn live_return(&self) -> UiRect {
+        let width = (self.width - 4.0 * CAPTION_BUTTON - LIVE_RETURN_X - 12.0).clamp(128.0, 176.0);
+        UiRect::new(LIVE_RETURN_X, (self.height - 42.0) * 0.5, width, 42.0)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CaptionHit {
+    Client,
+    Drag,
+    Maximize,
+}
+
+pub(crate) fn caption_hit_after_resize(
+    width: u32,
+    height: u32,
+    dpi: u32,
+    preference: InterfaceScale,
+    live: bool,
+    point: [f32; 2],
+) -> CaptionHit {
+    let caption = CaptionGeometry::new(width, height, dpi, preference, live);
+    let point = point.map(|axis| axis / caption.scale);
+    if caption.button(2).contains(point) {
+        CaptionHit::Maximize
+    } else if UiRect::new(
+        0.0,
+        0.0,
+        caption.width - 4.0 * CAPTION_BUTTON,
+        caption.height,
+    )
+    .contains(point)
+        && !(live && caption.live_return().contains(point))
+    {
+        CaptionHit::Drag
+    } else {
+        CaptionHit::Client
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum UiLink {
@@ -85,6 +176,7 @@ pub(crate) enum UiAction {
     SkipGuide,
     PreviousBindings,
     NextBindings,
+    CycleInterfaceScale,
     Rebind(usize),
     ResetBindings,
     Open(UiLink),
@@ -108,6 +200,7 @@ pub(crate) enum UiCommand {
     Reset,
     Rebind(usize),
     ResetBindings,
+    CycleInterfaceScale,
     OpenLive,
     OpenCommunity,
     OpenGithub,
@@ -135,6 +228,7 @@ pub(crate) struct UiStatus {
     pub(crate) live: bool,
     pub(crate) live_failed: bool,
     pub(crate) live_controls_ready: bool,
+    pub(crate) interface_scale: InterfaceScale,
     pub(crate) release: ReleaseStatus,
 }
 
@@ -194,6 +288,7 @@ pub(crate) struct UiControl {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ControlDesign {
     Caption,
+    CaptionRail,
     Radial,
     Rail,
     Button,
@@ -208,13 +303,20 @@ pub(crate) struct UiLayout {
     view: View,
     pub(crate) description: String,
     pub(crate) live_bounds: Option<UiRect>,
+    pub(crate) live: bool,
+    pub(crate) interface_scale: InterfaceScale,
+    physical_size: [u32; 2],
+    dpi: u32,
     scale: f32,
+    caption_scale: f32,
     extent: [f32; 2],
     caption: UiRect,
     panel: Option<UiRect>,
     dial: [f32; 2],
     visible_rows: usize,
     document_lines: Vec<String>,
+    guide_text: Option<GuideText>,
+    display_status: Option<String>,
 }
 
 impl UiLayout {
@@ -226,8 +328,20 @@ impl UiLayout {
             .map(|control| control.action)
     }
 
-    pub(crate) fn is_title_drag(&self, point: [f32; 2]) -> bool {
-        self.caption.contains(point) && self.action_at(point).is_none()
+    pub(crate) fn matches_geometry(&self, size: [u32; 2], dpi: u32) -> bool {
+        self.physical_size == size && self.dpi == dpi
+    }
+
+    pub(crate) fn caption_hit(&self, point: [f32; 2]) -> CaptionHit {
+        if self.caption.contains(point) {
+            match self.action_at(point) {
+                Some(UiAction::ToggleMaximize) => CaptionHit::Maximize,
+                None => CaptionHit::Drag,
+                _ => CaptionHit::Client,
+            }
+        } else {
+            CaptionHit::Client
+        }
     }
 
     pub(crate) fn contains_panel(&self, point: [f32; 2]) -> bool {
@@ -244,12 +358,21 @@ impl UiLayout {
         rect: UiRect,
         design: ControlDesign,
     ) {
+        let scale = self.control_scale(design);
         self.controls.push(UiControl {
             action,
             label: label.into(),
-            rect: rect.scaled(self.scale),
+            rect: rect.scaled(scale),
             design,
         });
+    }
+
+    fn control_scale(&self, design: ControlDesign) -> f32 {
+        if matches!(design, ControlDesign::Caption | ControlDesign::CaptionRail) {
+            self.caption_scale
+        } else {
+            self.scale
+        }
     }
 }
 
@@ -289,6 +412,21 @@ struct GuideStep {
     title: &'static str,
     body: &'static str,
     highlight: Option<UiAction>,
+}
+
+struct GuideText {
+    title: Vec<String>,
+    body: Vec<String>,
+}
+
+impl GuideText {
+    fn body_top(&self) -> f32 {
+        56.0 + self.title.len() as f32 * 31.0
+    }
+
+    fn height(&self) -> f32 {
+        (self.body_top() + self.body.len() as f32 * 22.0 + 78.0).max(312.0)
+    }
 }
 
 const GUIDE: &[GuideStep] = &[
@@ -550,7 +688,7 @@ impl Interface {
         let menu_visible =
             self.expanded && self.opening == 1.0 && self.live_menu == LiveMenu::Native;
         match control.design {
-            ControlDesign::Caption | ControlDesign::Rail => true,
+            ControlDesign::Caption | ControlDesign::CaptionRail | ControlDesign::Rail => true,
             ControlDesign::Radial => menu_visible,
             _ => menu_visible && self.transition.is_none() && layout.view == self.view,
         }
@@ -614,6 +752,7 @@ impl Interface {
             }
             UiAction::Rebind(index) => return Some(UiCommand::Rebind(index)),
             UiAction::ResetBindings => return Some(UiCommand::ResetBindings),
+            UiAction::CycleInterfaceScale => return Some(UiCommand::CycleInterfaceScale),
             UiAction::Open(UiLink::Website) => {
                 self.live_menu = LiveMenu::Collapsing;
                 self.ready_command = None;
@@ -723,37 +862,71 @@ impl Interface {
         dpi: u32,
         status: &UiStatus,
     ) -> UiLayout {
-        let scale = (dpi.max(72) as f32 / 96.0).min((width as f32 / 480.0).max(0.65));
+        let preference = status.interface_scale;
+        let scale = interface_scale(width, height, dpi, preference);
+        let caption = CaptionGeometry::new(width, height, dpi, preference, status.live);
+        let caption_height = caption.height * caption.scale;
         let [w, h] = [width as f32 / scale, height as f32 / scale];
+        let live_top = caption_height.ceil() + 1.0;
+        let display_status =
+            (!status.live && self.expanded && self.view.page == Page::About).then(|| {
+                let percent = (f64::from(dpi) * 100.0 / 96.0).round() as u32;
+                format!("{width} × {height} px · {percent}% DPI")
+            });
+        let mut description = self.description(status);
+        if let Some(display) = &display_status {
+            description.push_str(" Render area ");
+            description.push_str(display);
+            description.push('.');
+        }
         let mut layout = UiLayout {
             controls: Vec::new(),
             moving_controls: Vec::new(),
             view: self.view,
             scale,
+            caption_scale: caption.scale,
             extent: [w, h],
-            description: self.description(status),
-            live_bounds: (status.live && status.release.verified() && !status.live_failed).then(
-                || UiRect::new(0.0, CAPTION + 1.0, w, (h - CAPTION - 1.0).max(0.0)).scaled(scale),
-            ),
-            caption: UiRect::new(0.0, 0.0, w, CAPTION).scaled(scale),
+            description,
+            live_bounds: (status.live
+                && status.release.verified()
+                && !status.live_failed
+                && live_top < height as f32)
+                .then_some(UiRect::new(
+                    0.0,
+                    live_top,
+                    width as f32,
+                    height as f32 - live_top,
+                )),
+            live: status.live,
+            interface_scale: preference,
+            physical_size: [width, height],
+            dpi,
+            caption: UiRect::new(0.0, 0.0, width as f32, caption_height),
             panel: None,
             dial: [108.0, 183.0],
             visible_rows: 0,
             document_lines: Vec::new(),
+            guide_text: None,
+            display_status,
         };
 
         if status.live {
             layout.change(
                 UiAction::ReturnNative,
                 "Return to PixShell",
-                UiRect::new(148.0, 5.0, 147.0, 36.0),
-                ControlDesign::Rail,
+                caption.live_return(),
+                ControlDesign::CaptionRail,
             );
             if status.live_failed && status.release.verified() {
                 layout.change(
                     UiAction::OpenWebsiteInBrowser,
                     "Open website in browser",
-                    UiRect::new(w * 0.5 - 97.0, h * 0.5 + 65.0, 194.0, 38.0),
+                    UiRect::new(
+                        w * 0.5 - 97.0,
+                        (h + caption_height / scale) * 0.5 + 65.0,
+                        194.0,
+                        38.0,
+                    ),
                     ControlDesign::Rail,
                 );
             }
@@ -791,7 +964,6 @@ impl Interface {
             }
         }
 
-        let button_width = 48.0;
         if !status.live || status.live_controls_ready {
             layout.change(
                 UiAction::ToggleControls,
@@ -802,7 +974,7 @@ impl Interface {
                 } else {
                     "Show controls"
                 },
-                UiRect::new(w - 4.0 * button_width, 1.0, button_width, CAPTION - 2.0),
+                caption.button(4),
                 ControlDesign::Caption,
             );
         }
@@ -819,17 +991,7 @@ impl Interface {
             ),
             (1, UiAction::Close, "Close"),
         ] {
-            layout.change(
-                action,
-                label,
-                UiRect::new(
-                    w - i as f32 * button_width,
-                    1.0,
-                    button_width,
-                    CAPTION - 2.0,
-                ),
-                ControlDesign::Caption,
-            );
+            layout.change(action, label, caption.button(i), ControlDesign::Caption);
         }
         layout.view = self.view;
         layout
@@ -871,8 +1033,9 @@ impl Interface {
             ),
             Page::Keyboard => "Keyboard shortcuts. Select a command to change its key.".to_string(),
             Page::About => format!(
-                "About PixShell. Website, community, project, support, and policies. {}.",
-                status.release.label()
+                "About PixShell. Website, community, project, support, and policies. {}. Interface scale {}%.",
+                status.release.label(),
+                status.interface_scale.percent()
             ),
             Page::Document(_) => self.document.as_ref().map_or_else(
                 || "Information".to_string(),
@@ -895,10 +1058,19 @@ impl Interface {
         let inner = width - 40.0;
         let left = x + 20.0;
         let height = match self.view.page {
-            Page::Guide => 312.0,
+            Page::Guide => {
+                let step = &GUIDE[self.view.index];
+                let text = GuideText {
+                    title: wrap(step.title, inner, 27.0),
+                    body: wrap(step.body, inner, 18.0),
+                };
+                let height = text.height();
+                layout.guide_text = Some(text);
+                height
+            }
             Page::Flight => 282.0,
-            Page::About if inner >= 306.0 => 342.0,
-            Page::About => 445.0,
+            Page::About if inner >= 306.0 => 376.0,
+            Page::About => 459.0,
             Page::Keyboard | Page::Document(_) => (h - y - 22.0).clamp(260.0, 472.0),
         };
         layout.panel = Some(UiRect::new(x, y, width, height).scaled(layout.scale));
@@ -982,12 +1154,29 @@ impl Interface {
                 }
             }
             Page::Keyboard => {
-                self.binding_rows = ((height - 160.0) / 40.0).floor().clamp(2.0, 7.0) as usize;
+                let previous_rows = self.binding_rows;
+                self.binding_rows = ((height - 192.0) / 40.0).floor().clamp(1.0, 7.0) as usize;
                 self.binding_last_start =
                     status.bindings.len().saturating_sub(1) / self.binding_rows * self.binding_rows;
-                let start = self.view.index.min(self.binding_last_start);
+                let previous_start = self.view.index;
+                let anchor = match self.focused {
+                    Some(UiAction::Rebind(index))
+                        if previous_rows != self.binding_rows
+                            && (previous_start..previous_start + previous_rows)
+                                .contains(&index) =>
+                    {
+                        index
+                    }
+                    _ => previous_start,
+                };
+                let start =
+                    (anchor / self.binding_rows * self.binding_rows).min(self.binding_last_start);
                 self.view.index = start;
-                self.binding_start = self.binding_start.min(self.binding_last_start);
+                self.binding_start = if self.transition.is_none() {
+                    start
+                } else {
+                    self.binding_start.min(self.binding_last_start)
+                };
                 let rows = status
                     .bindings
                     .iter()
@@ -1051,6 +1240,17 @@ impl Interface {
                         ControlDesign::Link,
                     );
                 }
+                layout.change(
+                    UiAction::CycleInterfaceScale,
+                    format!("Interface scale {}%", status.interface_scale.percent()),
+                    UiRect::new(
+                        left,
+                        y + if wide { 277.0 } else { 386.0 },
+                        inner.min(196.0),
+                        34.0,
+                    ),
+                    ControlDesign::Button,
+                );
             }
             Page::Document(_) => {
                 let has_web_policies = self
@@ -1115,18 +1315,28 @@ impl Interface {
         let mut paint = Paint {
             particles,
             font: &mut self.font,
-            scale: layout.scale,
+            scale: layout.caption_scale,
             alpha: 1.0,
         };
-        let caption_width = layout.caption.width() / layout.scale;
+        let caption_width = layout.caption.width() / layout.caption_scale;
+        let caption_height = layout.caption.height() / layout.caption_scale;
+        let title_offset = (caption_height - CAPTION) * 0.5;
         paint.line(
-            [16.0, CAPTION],
-            [caption_width - 16.0, CAPTION],
+            [16.0, caption_height],
+            [caption_width - 16.0, caption_height],
             shade(BORDER, 0.62),
             0.85,
         );
-        paint.logo([29.0, 24.0], 11.0, TEXT);
-        paint.text([51.0, 8.0], "PixShell", 22.0, TEXT, true, false)?;
+        paint.logo([29.0, 24.0 + title_offset], 11.0, TEXT);
+        paint.text(
+            [51.0, 8.0 + title_offset],
+            "PixShell",
+            22.0,
+            TEXT,
+            true,
+            false,
+        )?;
+        paint.scale = layout.scale;
         let dial = layout.dial;
         let open = if status.live { 0.0 } else { self.opening };
         let open_start = paint.particles.len();
@@ -1184,7 +1394,8 @@ impl Interface {
                 && self.expanded
                 && !status.live
                 && GUIDE[self.view.index].highlight == Some(control.action);
-            let center = control.rect.center().map(|value| value / layout.scale);
+            paint.scale = layout.control_scale(control.design);
+            let center = control.rect.center().map(|value| value / paint.scale);
             match control.design {
                 ControlDesign::Caption => {
                     paint.caption_icon(
@@ -1199,14 +1410,25 @@ impl Interface {
                         },
                     );
                 }
-                ControlDesign::Rail => {
-                    let rect = control.rect.scaled(1.0 / layout.scale);
+                ControlDesign::CaptionRail | ControlDesign::Rail => {
+                    let rect = control.rect.scaled(1.0 / paint.scale);
                     paint.corners(rect, 9.0, BORDER);
                     let color = if hovered || focused { TEXT } else { ACCENT };
-                    paint.text(
-                        [center[0], rect.top + 10.0],
+                    let label_size = if control.design == ControlDesign::CaptionRail {
+                        16.0
+                    } else {
+                        14.0
+                    };
+                    let label_size = paint.label_height(
                         &control.label,
-                        14.0,
+                        label_size,
+                        rect.width() - 14.0,
+                        true,
+                    )?;
+                    paint.text(
+                        [center[0], center[1] - label_size * 0.6 - 1.0],
+                        &control.label,
+                        label_size,
                         color,
                         true,
                         true,
@@ -1223,11 +1445,15 @@ impl Interface {
                 _ => {}
             }
         }
+        paint.scale = layout.scale;
 
         if status.live {
             if !status.release.verified() || status.live_failed || status.notice.is_some() {
                 let [width, height] = layout.extent;
-                let center = [width * 0.5, (height + CAPTION) * 0.5];
+                let center = [
+                    width * 0.5,
+                    (height + layout.caption.bottom / layout.scale) * 0.5,
+                ];
                 let title = if !status.release.verified() {
                     status.release.label()
                 } else if status.live_failed {
@@ -1285,9 +1511,11 @@ impl Interface {
             Page::Guide => {
                 let place = format!("Guide  ·  {} / {}", self.view.index + 1, GUIDE.len());
                 paint.text([left, top + 18.0], &place, 15.0, ACCENT, true, false)?;
-                let step = &GUIDE[self.view.index];
-                let title = wrap(step.title, width, 27.0);
-                for (line, content) in title.iter().enumerate() {
+                let text = layout
+                    .guide_text
+                    .as_ref()
+                    .expect("The guide layout includes its copy");
+                for (line, content) in text.title.iter().enumerate() {
                     paint.text(
                         [left, top + 49.0 + line as f32 * 31.0],
                         content,
@@ -1297,9 +1525,8 @@ impl Interface {
                         false,
                     )?;
                 }
-                let body_top = top + 56.0 + title.len() as f32 * 31.0;
-                let body = wrap(step.body, width, 18.0);
-                for (line, content) in body.iter().take(6).enumerate() {
+                let body_top = top + text.body_top();
+                for (line, content) in text.body.iter().enumerate() {
                     paint.text(
                         [left, body_top + line as f32 * 22.0],
                         content,
@@ -1314,9 +1541,9 @@ impl Interface {
                 for i in 0..GUIDE.len() {
                     let a = left + i as f32 * d;
                     paint.line([a, progress_y], [a + d - 5.0, progress_y], BORDER, 1.4);
-                    let progress = if i < self.guide_step {
+                    let progress = if i < self.view.index {
                         1.0
-                    } else if i == self.guide_step {
+                    } else if i == self.view.index {
                         (self.guide_seconds / GUIDE_STEP_TIME).clamp(0.0, 1.0) as f32
                     } else {
                         0.0
@@ -1346,19 +1573,28 @@ impl Interface {
                     true,
                     false,
                 )?;
-                paint.text(
-                    [left, top + 109.0],
-                    &status.speed_label,
-                    17.0,
-                    TEXT,
-                    false,
-                    false,
-                )?;
+                for (line, label) in wrap(&status.speed_label, width, 17.0)
+                    .into_iter()
+                    .enumerate()
+                {
+                    paint.text(
+                        [left, top + 103.0 + line as f32 * 20.0],
+                        &label,
+                        17.0,
+                        TEXT,
+                        false,
+                        false,
+                    )?;
+                }
             }
             Page::Keyboard => {
                 paint.text(
                     [left, top + 22.0],
-                    "Keyboard shortcuts",
+                    if width < 250.0 {
+                        "Shortcuts"
+                    } else {
+                        "Keyboard shortcuts"
+                    },
                     28.0,
                     TEXT,
                     true,
@@ -1411,18 +1647,24 @@ impl Interface {
                     true,
                     false,
                 )?;
-                paint.text(
-                    [left, top + 66.0],
-                    &status.release.label(),
-                    15.0,
-                    SECONDARY,
-                    false,
-                    false,
-                )?;
+                for (line, label) in wrap(&status.release.label(), width, 15.0)
+                    .into_iter()
+                    .take(2)
+                    .enumerate()
+                {
+                    paint.text(
+                        [left, top + 66.0 + line as f32 * 17.0],
+                        &label,
+                        15.0,
+                        SECONDARY,
+                        false,
+                        false,
+                    )?;
+                }
                 if let Some(notice) = status.notice.as_deref() {
                     for (line, row) in wrap(notice, width, 14.0).into_iter().take(2).enumerate() {
                         paint.text(
-                            [left, panel.bottom - 56.0 + line as f32 * 17.0],
+                            [left, panel.bottom - 37.0 + line as f32 * 17.0],
                             &row,
                             14.0,
                             ACCENT,
@@ -1430,6 +1672,15 @@ impl Interface {
                             false,
                         )?;
                     }
+                } else if let Some(display) = &layout.display_status {
+                    paint.text(
+                        [left, panel.bottom - 30.0],
+                        display,
+                        14.0,
+                        SECONDARY,
+                        false,
+                        false,
+                    )?;
                 }
             }
             Page::Document(_) => {
@@ -1462,7 +1713,10 @@ impl Interface {
         for control in controls {
             if matches!(
                 control.design,
-                ControlDesign::Radial | ControlDesign::Caption | ControlDesign::Rail
+                ControlDesign::Radial
+                    | ControlDesign::Caption
+                    | ControlDesign::CaptionRail
+                    | ControlDesign::Rail
             ) {
                 continue;
             }
@@ -1487,18 +1741,22 @@ impl Interface {
                 UiAction::Rebind(index) => {
                     if let Some((name, key)) = status.bindings.get(index) {
                         let selecting = status.rebind == Some(index);
+                        let label = if selecting { "…" } else { key };
+                        let name_size =
+                            paint.label_height(name, 15.0, rect.width() - 92.0, false)?;
+                        let key_size = paint.label_height(label, 14.0, 72.0, true)?;
                         paint.text(
                             [rect.left + 11.0, rect.top + 6.0],
                             name,
-                            if rect.width() < 240.0 { 13.0 } else { 15.0 },
+                            name_size,
                             button_ink,
                             false,
                             false,
                         )?;
                         paint.text(
                             [rect.right - 48.0, rect.top + 7.0],
-                            if selecting { "…" } else { key },
-                            14.0,
+                            label,
+                            key_size,
                             if selecting { ACCENT } else { SECONDARY },
                             true,
                             true,
@@ -1508,10 +1766,12 @@ impl Interface {
                 UiAction::Open(link) => {
                     let external =
                         matches!(link, UiLink::Community | UiLink::Github | UiLink::Store);
+                    let label_size =
+                        paint.label_height(&control.label, 15.0, rect.width() - 35.0, true)?;
                     paint.text(
                         [rect.left + 12.0, rect.top + 6.0],
                         &control.label,
-                        15.0,
+                        label_size,
                         button_ink,
                         true,
                         false,
@@ -1604,6 +1864,17 @@ struct Paint<'a> {
 }
 
 impl Paint<'_> {
+    fn label_height(&mut self, text: &str, height: f32, width: f32, strong: bool) -> Result<f32> {
+        let em = (height * self.scale).round().max(1.0) as u16;
+        let (_, actual_width) = self.font.samples(text, em, strong)?;
+        let available = width * self.scale;
+        Ok(if actual_width > available {
+            (f32::from(em) * available / actual_width).floor().max(1.0) / self.scale
+        } else {
+            height
+        })
+    }
+
     fn corners(&mut self, rect: UiRect, length: f32, color: [f32; 3]) {
         for (x, sx) in [(rect.left, 1.0), (rect.right, -1.0)] {
             for (y, sy) in [(rect.top, 1.0), (rect.bottom, -1.0)] {
@@ -1799,9 +2070,9 @@ mod tests {
     fn particle_controls_are_focusable_and_caption_buttons_exclude_drag() {
         let mut interface = Interface::new();
         let layout = interface.layout(1040, 690, 96, &UiStatus::default());
-        assert!(layout.is_title_drag([220.0, 22.0]));
+        assert_eq!(layout.caption_hit([220.0, 22.0]), CaptionHit::Drag);
         assert_eq!(layout.action_at([1020.0, 22.0]), Some(UiAction::Close));
-        assert!(!layout.is_title_drag([1020.0, 22.0]));
+        assert_eq!(layout.caption_hit([1020.0, 22.0]), CaptionHit::Client);
         interface.focus_next(&layout, false);
         assert_eq!(
             interface.focused_action(&layout),
@@ -2037,6 +2308,139 @@ mod tests {
     }
 
     #[test]
+    fn short_and_high_dpi_windows_keep_every_panel_control_inside_the_render_area() {
+        let mut ui = Interface::new();
+        ui.set_motion_enabled(false);
+        let mut status = UiStatus {
+            bindings: (0..21)
+                .map(|row| (format!("Action {row}"), "K".into()))
+                .collect(),
+            ..UiStatus::default()
+        };
+        let viewports = [
+            (320, 240, 96),
+            (480, 360, 96),
+            (640, 360, 144),
+            (960, 600, 192),
+            (480, 900, 192),
+            (3440, 1440, 120),
+            (3840, 2160, 192),
+        ];
+        let cases = viewports.into_iter().flat_map(|viewport| {
+            [
+                InterfaceScale::Small,
+                InterfaceScale::Standard,
+                InterfaceScale::Large,
+                InterfaceScale::Largest,
+            ]
+            .map(|scale| (viewport, scale))
+        });
+        for ((width, height, dpi), scale) in cases {
+            status.interface_scale = scale;
+            for action in [
+                UiAction::Guide,
+                UiAction::Flight,
+                UiAction::Keyboard,
+                UiAction::About,
+                UiAction::Open(UiLink::Documentation),
+            ] {
+                ui.activate(action);
+                let layout = ui.layout(width, height, dpi, &status);
+                let panel = layout.panel.unwrap();
+                assert!(
+                    panel.right <= width as f32 + 0.01 && panel.bottom <= height as f32 + 0.01,
+                    "{action:?} at {width}×{height}, {dpi} DPI, {scale:?}"
+                );
+                assert!(
+                    layout.controls.iter().all(|control| {
+                        let rect = control.rect;
+                        rect.left >= 0.0
+                            && rect.top >= 0.0
+                            && rect.right <= width as f32 + 0.01
+                            && rect.bottom <= height as f32 + 0.01
+                    }),
+                    "{action:?} controls at {width}×{height}, {dpi} DPI, {scale:?}"
+                );
+            }
+            status.live = true;
+            status.live_controls_ready = true;
+            status.release = ReleaseStatus::Current;
+            let layout = ui.layout(width, height, dpi, &status);
+            let returned = layout
+                .controls
+                .iter()
+                .find(|control| control.action == UiAction::ReturnNative)
+                .unwrap();
+            let right_controls = layout
+                .controls
+                .iter()
+                .find(|control| control.action == UiAction::ToggleControls)
+                .unwrap();
+            assert!(
+                returned.rect.right < right_controls.rect.left,
+                "Live controls at {width}×{height}, {dpi} DPI, {scale:?}"
+            );
+            let live = layout.live_bounds.unwrap();
+            assert!(live.top >= layout.caption.bottom);
+            assert_eq!(live.right, width as f32);
+            assert_eq!(live.bottom, height as f32);
+            status.live = false;
+        }
+    }
+
+    #[test]
+    fn guide_reflows_all_twelve_steps_and_displays_the_physical_resolution() {
+        let mut ui = Interface::new();
+        ui.set_motion_enabled(false);
+        let status = UiStatus::default();
+        for step in GUIDE {
+            let layout = ui.layout(480, 360, 144, &status);
+            let text = layout.guide_text.unwrap();
+            assert_eq!(text.body.join(" "), step.body);
+            let panel = layout.panel.unwrap();
+            let progress = panel.height() / layout.scale - 72.0;
+            assert!(text.body_top() + text.body.len() as f32 * 22.0 < progress);
+            ui.activate(UiAction::NextGuide);
+        }
+        ui.activate(UiAction::About);
+        let layout = ui.layout(480, 360, 144, &status);
+        assert_eq!(
+            layout.display_status.as_deref(),
+            Some("480 × 360 px · 150% DPI")
+        );
+        assert!(layout.description.contains("Render area 480 × 360 px"));
+    }
+
+    #[test]
+    fn resizing_the_shortcut_page_preserves_the_focused_key_and_separates_its_footer() {
+        let mut ui = Interface::new();
+        ui.set_motion_enabled(false);
+        let status = UiStatus {
+            bindings: (0..21)
+                .map(|row| (format!("Action {row}"), "K".into()))
+                .collect(),
+            ..UiStatus::default()
+        };
+        ui.activate(UiAction::Keyboard);
+        ui.layout(840, 900, 96, &status);
+        ui.activate(UiAction::NextBindings);
+        let tall = ui.layout(840, 900, 96, &status);
+        ui.focus_control(&tall, Some(UiAction::Rebind(13)));
+        assert_eq!(ui.focused_action(&tall), Some(UiAction::Rebind(13)));
+        let short = ui.layout(840, 540, 96, &status);
+        assert_eq!(ui.focused_action(&short), Some(UiAction::Rebind(13)));
+        assert_eq!(ui.view.index, 12);
+        let footer = short.panel.unwrap().bottom - 84.0 * short.scale;
+        assert!(
+            short
+                .controls
+                .iter()
+                .filter(|control| matches!(control.action, UiAction::Rebind(_)))
+                .all(|control| control.rect.bottom < footer)
+        );
+    }
+
+    #[test]
     fn live_opens_after_the_native_menu_collapses_and_returns_to_the_same_page() {
         let mut ui = Interface::new();
         let status = UiStatus::default();
@@ -2130,7 +2534,7 @@ mod tests {
             .expect("Published web content has bounds");
         assert_eq!(
             [bounds.left, bounds.top, bounds.right, bounds.bottom],
-            [0.0, CAPTION + 1.0, 1040.0, 690.0]
+            [0.0, LIVE_CAPTION + 1.0, 1040.0, 690.0]
         );
         assert_eq!(
             layout.action_at([200.0, 20.0]),
@@ -2161,6 +2565,76 @@ mod tests {
             interface.activate(UiAction::ReturnNative),
             Some(UiCommand::ReturnNative)
         );
+    }
+
+    #[test]
+    fn compact_live_caption_keeps_a_full_height_return_and_native_maximize_target() {
+        let mut interface = Interface::new();
+        let status = UiStatus {
+            live: true,
+            live_controls_ready: true,
+            release: ReleaseStatus::Current,
+            ..UiStatus::default()
+        };
+        for (width, height, return_width) in [(480, 360, 128.0), (1920, 1032, 176.0)] {
+            let layout = interface.layout(width, height, 96, &status);
+            assert_eq!(layout.caption.bottom, 62.0);
+            assert_eq!(layout.live_bounds.unwrap().top, 63.0);
+            let button = layout
+                .controls
+                .iter()
+                .find(|control| control.action == UiAction::ReturnNative)
+                .unwrap();
+            assert_eq!(button.rect.width(), return_width);
+            assert_eq!(button.rect.height(), 42.0);
+            assert_eq!(
+                layout.action_at(button.rect.center()),
+                Some(UiAction::ReturnNative)
+            );
+            let max = layout
+                .controls
+                .iter()
+                .find(|control| control.action == UiAction::ToggleMaximize)
+                .unwrap();
+            let point = max.rect.center();
+            assert_eq!(layout.caption_hit(point), CaptionHit::Maximize);
+            assert_eq!(
+                caption_hit_after_resize(width, height, 96, status.interface_scale, true, point),
+                CaptionHit::Maximize
+            );
+        }
+    }
+
+    #[test]
+    fn interface_scale_changes_the_menu_and_live_caption_with_the_same_client_size() {
+        let mut interface = Interface::new();
+        interface.set_motion_enabled(false);
+        interface.activate(UiAction::About);
+        let mut status = UiStatus::default();
+        let standard = interface.layout(1920, 1032, 96, &status);
+        status.interface_scale = InterfaceScale::Largest;
+        let larger = interface.layout(1920, 1032, 96, &status);
+        assert_eq!(standard.physical_size, larger.physical_size);
+        assert_eq!(larger.scale, 1.5);
+        let control = larger
+            .controls
+            .iter()
+            .find(|control| control.action == UiAction::CycleInterfaceScale)
+            .unwrap();
+        assert_eq!(control.label, "Interface scale 150%");
+        assert!(interface.action_is_available(&larger, control.action));
+        assert_eq!(
+            interface.activate(control.action),
+            Some(UiCommand::CycleInterfaceScale)
+        );
+        status.live = true;
+        status.release = ReleaseStatus::Current;
+        let live = interface.layout(1920, 1032, 96, &status);
+        assert_eq!(live.caption.bottom, 93.0);
+        assert_eq!(live.live_bounds.unwrap().top, 94.0);
+        let compact = interface.layout(480, 360, 96, &status);
+        assert_eq!(compact.caption.bottom, 62.0);
+        assert_eq!(compact.live_bounds.unwrap().bottom, 360.0);
     }
 
     #[test]

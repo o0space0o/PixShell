@@ -41,6 +41,14 @@ pub(crate) fn sample(
     let pitch = 0.80 + ((surface >> 11) & 31) as f32 * (0.90 / 32.0);
     let hand = if surface & 0x10000 == 0 { 1.0 } else { -1.0 };
     let count = arm_count(subtype, surface >> 30);
+    let spiral_axis = if morphology == 2 {
+        let orientation =
+            (surface.wrapping_mul(0x9e37_79b9) >> 24) as f32 * (std::f32::consts::TAU / 256.0);
+        let (sine, cosine) = orientation.sin_cos();
+        [cosine, sine]
+    } else {
+        [1.0, 0.0]
+    };
     let concentration = 5.2 + ((surface >> 22) & 63) as f32 * (4.0 / 64.0);
     let dust_amount = 3.8 + ((surface >> 17) & 31) as f32 * (2.1 / 32.0);
     let luminosity_step = step * (0.67 * inverse_vertical);
@@ -94,19 +102,32 @@ pub(crate) fn sample(
             2 => {
                 let angle = if r2 > 1e-8 { disk_y.atan2(x) } else { 0.0 };
                 let winding = count * pitch * r / (1.0 + 0.32 * r);
+                let direction = [x, disk_y].map(|component| component / r.max(0.0001));
+                let along = direction[0] * spiral_axis[0] + direction[1] * spiral_axis[1];
+                let across = direction[1] * spiral_axis[0] - direction[0] * spiral_axis[1];
+                let harmonic = 2.0 * along * across;
+                let bend = (0.82 * across + 0.37 * harmonic) * r / (1.0 + 0.40 * r);
                 let wave = count * angle - phase - hand * (winding + 0.43 * disk_z)
+                    + bend
                     + 0.30 * fine_weight * (density - 0.5);
-                let ridge = ease((wave.cos() - 0.26) / 0.74);
+                let ridge_floor = 0.26 + 0.20 * along - 0.10 * harmonic;
+                let ridge = ease((wave.cos() - ridge_floor) / (1.0 - ridge_floor));
                 let branch = ease(((wave - hand * (0.57 + 0.10 * r)).cos() - 0.76) / 0.24);
+                let arm_end = ease((2.48 + 0.74 * along + 0.30 * harmonic - r) / 0.55);
+                let radial_arm = ease(r * 1.7) * arm_end;
                 let arms = (ridge * ridge + 0.43 * branch * fine_weight * patch)
-                    * ease(r * 1.7)
+                    * radial_arm
+                    * (0.86 + 0.34 * along + 0.13 * harmonic)
                     * (0.76 + 0.24 * hand * x.clamp(-1.0, 1.0));
-                let lanes = (0.5 + 0.5 * (wave + hand * 0.59).cos()).powi(5);
+                let arm_gas = ease(ridge + branch * fine_weight) * radial_arm;
+                // The offset follows the inner edge of the arm. Keep the
+                // dark lane strong while leaving the inter-arm disk clear.
+                let lane = ease(((wave + hand * 0.59).cos() - 0.74) / 0.26);
                 (
                     0.78 * bulge + disk * (0.12 + 0.51 * arms),
-                    disk * (0.055 + 1.02 * arms),
-                    disk * (0.07 + 1.38 * arms) * patch,
-                    0.26 + 1.08 * lanes * ease(r * 2.1),
+                    disk * (0.055 * arm_gas + 1.02 * arms),
+                    disk * (0.07 * arm_gas + 1.38 * arms) * patch,
+                    1.34 * lane * ease(r * 2.1) * arm_end,
                 )
             }
             3 => (
@@ -272,6 +293,38 @@ mod tests {
             contrast += (compact[2] - resolved[2]).abs();
         }
         assert!(contrast > 0.03, "{contrast}");
+    }
+
+    #[test]
+    fn spiral_dust_and_gas_follow_the_arms_and_leave_clear_gaps() {
+        for surface in [2, 0x7d1a_9312, 0xa84b_1832, 0xea11_7c42] {
+            let phase = ((surface >> 3) & 255) as f32 * (std::f32::consts::TAU / 256.0);
+            let pitch = 0.80 + ((surface >> 11) & 31) as f32 * (0.90 / 32.0);
+            let hand = if surface & 0x10000 == 0 { 1.0 } else { -1.0 };
+            let count = arm_count((surface >> 28) & 3, surface >> 30);
+            for radius in [0.7, 1.1] {
+                let winding = count * pitch * radius / (1.0 + 0.32 * radius);
+                let angle = (phase + hand * (winding - 0.59)) / count;
+                let at = |angle: f32| [radius * angle.cos(), radius * angle.sin()];
+                let gap_angle = angle + std::f32::consts::PI / count;
+                for minor in [7.0, 40.0] {
+                    let lane = (-8..=8)
+                        .map(|step| {
+                            sample(at(angle + step as f32 * 0.15 / count), surface, 0.0, minor)[3]
+                        })
+                        .fold(0.0, f32::max);
+                    let [gap_red, _, gap_blue, gap_opacity] =
+                        sample(at(gap_angle), surface, 0.0, minor);
+                    assert!(
+                        lane > 0.015 && gap_opacity < 0.0001,
+                        "{surface:#x} at {radius}, {minor}px: lane {lane}, gap {gap_opacity}"
+                    );
+                    // The gap keeps the old-star spectrum. Gas emission
+                    // would add a different ratio of red to blue light.
+                    assert!(gap_red > 0.0 && (gap_red * 0.56 - gap_blue * 1.31).abs() < 1e-5);
+                }
+            }
+        }
     }
 
     #[test]

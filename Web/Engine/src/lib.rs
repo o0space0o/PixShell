@@ -184,14 +184,10 @@ pub extern "C" fn pixshell_draw(seconds: f64, elapsed: f64) -> u32 {
             &mut engine.particles,
             Motion::new(elapsed),
         );
-        if engine
+        engine
             .raster
             .draw(width, height, &engine.particles, &mut engine.pixels)
-            .is_err()
-        {
-            return false;
-        }
-        true
+            .is_ok()
     }))
 }
 
