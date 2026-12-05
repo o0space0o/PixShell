@@ -32,6 +32,7 @@ const LIVE_CAPTION: f32 = 62.0;
 const LIVE_MIN_BODY: f32 = 100.0;
 const CAPTION_BUTTON: f32 = 48.0;
 const LIVE_RETURN_X: f32 = 148.0;
+pub(crate) const MIN_WINDOW_DIP: [i32; 2] = [640, 480];
 const MIN_LAYOUT_WIDTH: f32 = 480.0;
 const MIN_LAYOUT_HEIGHT: f32 = 540.0;
 const MENU_RADIUS: f32 = 76.0;
@@ -335,6 +336,7 @@ pub(crate) struct UiLayout {
 
 struct DisplayInfo {
     frame: String,
+    window_minimum: String,
     windows_scale: String,
     renderer: &'static str,
     limited_by_window: bool,
@@ -521,7 +523,7 @@ const GUIDE: &[GuideStep] = &[
     },
     GuideStep {
         title: "Arrange your view",
-        body: "Open Display to see the physical frame and change the interface scale. Drag the title bar to move the window, or drag an edge to resize it.",
+        body: "Open Display for the physical frame, minimum window size, and interface scale. Drag the title bar to move the window, or drag an edge to resize it.",
         highlight: Some(UiAction::Display),
     },
     GuideStep {
@@ -940,6 +942,7 @@ impl Interface {
         let live_top = caption_height.ceil() + 1.0;
         let display = (!status.live && self.view.page == Page::Display).then(|| DisplayInfo {
             frame: format!("{width} × {height} px"),
+            window_minimum: format!("{} × {} logical px", MIN_WINDOW_DIP[0], MIN_WINDOW_DIP[1]),
             windows_scale: format!("{}%", (f64::from(dpi) * 100.0 / 96.0).round() as u32),
             renderer: match status.renderer {
                 Some(ExecutionMode::Gpu) => "Direct3D 11",
@@ -1112,8 +1115,9 @@ impl Interface {
                     ""
                 };
                 format!(
-                    "Display. Physical frame {}. Windows scale {}. Renderer {}. Interface scale {}%.{}",
+                    "Display. Physical frame {}. Normal window minimum {}. Windows scale {}. Renderer {}. Interface scale {}%.{}",
                     display.frame,
+                    display.window_minimum,
                     display.windows_scale,
                     display.renderer,
                     status.interface_scale.percent(),
@@ -1158,7 +1162,7 @@ impl Interface {
             Page::Flight => 282.0,
             Page::Controls => 172.0,
             Page::Mouse => 264.0,
-            Page::Display => 340.0,
+            Page::Display => 390.0,
             Page::About if inner >= 306.0 => 350.0,
             Page::About => 459.0,
             Page::Keyboard | Page::Document(_) => (h - y - 22.0).clamp(260.0, 472.0),
@@ -1344,7 +1348,7 @@ impl Interface {
                 layout.change(
                     UiAction::CycleInterfaceScale,
                     format!("Interface scale {}%", status.interface_scale.percent()),
-                    UiRect::new(left, y + 226.0, inner.min(196.0), 34.0),
+                    UiRect::new(left, y + 276.0, inner.min(196.0), 34.0),
                     ControlDesign::Button,
                 );
             }
@@ -1779,6 +1783,7 @@ impl Interface {
                     .expect("the Display panel has metrics");
                 for (index, (heading, value)) in [
                     ("Physical frame", display.frame.as_str()),
+                    ("Normal window minimum", display.window_minimum.as_str()),
                     ("Windows scale", display.windows_scale.as_str()),
                     ("Renderer", display.renderer),
                 ]
@@ -1795,7 +1800,7 @@ impl Interface {
                 {
                     for (line, row) in wrap(notice, width, 14.0).into_iter().take(2).enumerate() {
                         paint.text(
-                            [left, top + 276.0 + line as f32 * 17.0],
+                            [left, top + 326.0 + line as f32 * 17.0],
                             &row,
                             14.0,
                             ACCENT,
@@ -2118,10 +2123,9 @@ impl Paint<'_> {
         let (samples, width) = self.font.samples(text, em, strong)?;
         let x = (position[0] * self.scale - if centered { width * 0.5 } else { 0.0 }).round();
         let y = (position[1] * self.scale).round();
-        // Preserve the small text lattice while narrowing the larger glyph
-        // particles. A modest peak gain keeps the finer dots readable.
+        // A modest peak gain keeps the subpixel glyph particles readable.
         let (radius, gain) = if em < 17 {
-            (0.42, 1.0)
+            (0.385, 1.22)
         } else {
             let detail = (f32::from(em - 17) / 22.0).min(1.0);
             let radius = 0.40 - 0.045 * detail;
@@ -2573,8 +2577,10 @@ mod tests {
             (480, 360, 96),
             (480, 540, 96),
             (640, 360, 144),
+            (640, 480, 96),
             (960, 600, 192),
             (480, 900, 192),
+            (1280, 960, 192),
             (3440, 1440, 120),
             (3840, 2160, 192),
         ];
@@ -2898,10 +2904,16 @@ mod tests {
         let compact = interface.layout(480, 360, 144, &status);
         let display = compact.display.as_ref().unwrap();
         assert_eq!(display.frame, "480 × 360 px");
+        assert_eq!(display.window_minimum, "640 × 480 logical px");
         assert_eq!(display.windows_scale, "150%");
         assert_eq!(display.renderer, "Software (CPU)");
         assert!(display.limited_by_window);
         assert!(compact.description.contains("Physical frame 480 × 360 px"));
+        assert!(
+            compact
+                .description
+                .contains("Normal window minimum 640 × 480 logical px")
+        );
         assert!(compact.description.contains("Windows scale 150%"));
         assert!(compact.description.contains("Interface scale 150%"));
         status.live = true;
@@ -2912,6 +2924,33 @@ mod tests {
         let compact = interface.layout(480, 360, 96, &status);
         assert_eq!(compact.caption.bottom, 62.0);
         assert_eq!(compact.live_bounds.unwrap().bottom, 360.0);
+    }
+
+    #[test]
+    fn normal_window_minimum_leaves_room_for_the_live_web_viewport() {
+        let mut interface = Interface::new();
+        for dpi in [96, 120, 144, 192] {
+            let [width, height] = MIN_WINDOW_DIP.map(|dip| (dip as u32 * dpi + 48) / 96);
+            for interface_scale in [
+                InterfaceScale::Small,
+                InterfaceScale::Standard,
+                InterfaceScale::Large,
+                InterfaceScale::Largest,
+            ] {
+                let status = UiStatus {
+                    live: true,
+                    release: ReleaseStatus::Current,
+                    interface_scale,
+                    ..UiStatus::default()
+                };
+                let layout = interface.layout(width, height, dpi, &status);
+                let bounds = layout.live_bounds.unwrap();
+                let css_scale = 96.0 / dpi as f32;
+                assert!(bounds.top > layout.caption.bottom);
+                assert!(bounds.width() * css_scale >= 384.0);
+                assert!(bounds.height() * css_scale >= 360.0);
+            }
+        }
     }
 
     #[test]

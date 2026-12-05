@@ -321,14 +321,14 @@ async function explicitlySelectStandardCanvas(browser, origin) {
 }
 
 async function shortViewportFlow(browser, origin) {
-  const context = await browser.newContext({viewport: {width: 390, height: 360}, hasTouch: true, deviceScaleFactor: 2, reducedMotion: "reduce"});
+  const context = await browser.newContext({viewport: {width: 384, height: 360}, hasTouch: true, deviceScaleFactor: 2, reducedMotion: "reduce"});
   try {
     const page = await context.newPage();
     await page.goto(`${origin}/community?embedded=1`);
     await ready(page);
     await page.getByRole("heading", {name: "PixShell community", exact: true}).waitFor();
     await checkPanelBounds(page);
-    await page.setViewportSize({width: 600, height: 310});
+    await page.setViewportSize({width: 640, height: 418});
     await checkPanelBounds(page);
     await openAbout(page);
     await page.getByRole("button", {name: "Microsoft Store", exact: true}).click();
@@ -336,7 +336,7 @@ async function shortViewportFlow(browser, origin) {
     assert.match(await page.locator("#store-availability").textContent(), /Return to PixShell, then About → Microsoft Store/);
     await checkPanelBounds(page);
 
-    await page.setViewportSize({width: 480, height: 297});
+    await page.setViewportSize({width: 480, height: 360});
     await page.locator("#open-tour").click();
     await page.locator("#tour").waitFor();
     await checkPanelBounds(page, "#tour");
@@ -348,12 +348,13 @@ async function shortViewportFlow(browser, origin) {
     assert.ok(gap >= 0, `Guide covers the primary navigation by ${-gap}px in the embedded viewport`);
     await checkPrimaryNavigation(page);
 
-    await page.setViewportSize({width: 280, height: 240});
+    await page.setViewportSize({width: 384, height: 360});
     await openDisplay(page);
     await page.locator('[data-ui-scale="150"]').click();
     await openDisplay(page);
     await checkPanelBounds(page);
     await checkPrimaryNavigation(page);
+    await page.getByText("The flight interface needs a viewport of at least 384 × 360 CSS pixels.", {exact: true}).waitFor();
     assert.equal(await pad.isVisible(), false);
     await checkUnscrolledPanelRow(page.getByRole("group", {name: "Interface scale", exact: true}));
     await openAbout(page);
@@ -384,13 +385,21 @@ async function shortViewportFlow(browser, origin) {
     await page.getByRole("heading", {name: "Keyboard shortcuts", exact: true}).waitFor();
     const forward = page.getByRole("button", {name: /Change shortcut for Fly forward/});
     await forward.click();
+    assert.equal(await forward.getAttribute("aria-pressed"), "true");
+    await page.setViewportSize({width: 383, height: 360});
+    await page.locator("#viewport-document #community-page").waitFor();
+    assert.equal(await page.locator("#flight-navigation").isVisible(), false);
+    await page.setViewportSize({width: 384, height: 360});
+    await page.getByRole("heading", {name: "Keyboard shortcuts", exact: true}).waitFor();
+    assert.equal(await forward.getAttribute("aria-pressed"), "false");
+    await forward.click();
     await page.keyboard.press("T");
     await page.waitForFunction(() => document.getElementById("shortcut-notice").textContent.includes("assigned to T"));
     await page.locator("#reset-shortcuts").click();
     await page.waitForFunction(() => document.getElementById("shortcut-notice").textContent.includes("Default shortcuts restored"));
     await page.getByRole("button", {name: "Back to Controls", exact: true}).click();
     await controlOptions.waitFor();
-    await page.setViewportSize({width: 568, height: 240});
+    await page.setViewportSize({width: 568, height: 360});
     await checkPrimaryNavigation(page);
     await page.locator("#open-flight").click();
     await checkPanelBounds(page, "#flight-panel");
@@ -402,6 +411,78 @@ async function shortViewportFlow(browser, origin) {
     assert.ok(gutters[1] >= gutters[0] - 1, `Touch controls overrun the trailing gutter: ${gutters}`);
     await page.locator("#close-flight").click();
     await pad.waitFor({state: "visible"});
+  } finally {
+    await context.close();
+  }
+}
+
+async function minimumViewportFlow(browser, origin, unavailableOrigin) {
+  const context = await browser.newContext({viewport: {width: 640, height: 480}, reducedMotion: "no-preference"});
+  try {
+    const page = await context.newPage();
+    await page.goto(origin);
+    await ready(page);
+    await openDisplay(page);
+    await page.getByRole("button", {name: "Balanced", exact: true}).click();
+    await page.locator('[data-ui-scale="150"]').click();
+    await page.locator("#open-tour").click();
+    await page.locator("#tour").waitFor();
+    await page.locator("#pause-tour").click();
+    await page.locator("#next-tip").click();
+    await page.waitForFunction(() => document.getElementById("tour-progress").textContent === "2 / 12");
+    await page.locator("#next-tip").focus();
+    await page.setViewportSize({width: 383, height: 360});
+    const notice = page.locator("#viewport-limit");
+    await notice.waitFor();
+    await checkPanelBounds(page, "#viewport-limit");
+    assert.match(await notice.textContent(), /384 × 360 CSS pixels/);
+    assert.match(await notice.textContent(), /Current viewport 383 × 360 CSS pixels/);
+    assert.equal(await page.locator("#flight-navigation").isVisible(), false);
+    assert.equal(await page.locator("#tour").isVisible(), false);
+    assert.equal(await page.locator("#flight-pad").isVisible(), false);
+    assert.equal(await page.locator("#universe").getAttribute("tabindex"), "-1");
+    assert.equal(await page.locator("#universe").evaluate(node => getComputedStyle(node).pointerEvents), "none");
+    assert.equal(await notice.evaluate(node => document.activeElement === node), true);
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("w");
+    await checkSize(page, 383, 360);
+    assert.equal(await page.locator("#state").textContent(), "Journey active");
+    await page.setViewportSize({width: 384, height: 360});
+    await notice.waitFor({state: "hidden"});
+    await page.locator("#tour").waitFor();
+    assert.equal(await page.locator("#tour-progress").textContent(), "2 / 12");
+    assert.equal(await page.locator("#pause-tour").textContent(), "Resume");
+    assert.equal(await page.locator("#next-tip").evaluate(node => document.activeElement === node), true);
+    assert.equal(await page.locator("html").getAttribute("data-interface-scale"), "150");
+    await checkPrimaryNavigation(page);
+    await page.setViewportSize({width: 384, height: 359});
+    await notice.waitFor();
+    assert.match(await notice.textContent(), /Current viewport 384 × 359 CSS pixels/);
+    await page.setViewportSize({width: 640, height: 418});
+    await page.locator("#tour").waitFor();
+    assert.equal(await page.locator("#tour-progress").textContent(), "2 / 12");
+    await page.setViewportSize({width: 1280, height: 720});
+    await checkSize(page, 960, 540);
+    await openDisplay(page);
+    assert.equal(await page.locator('[data-quality="balanced"]').getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator('[data-ui-scale="150"]').getAttribute("aria-pressed"), "true");
+
+    await page.locator("#toggle-controls").click();
+    await page.locator("#flight-navigation").waitFor({state: "hidden"});
+    await page.setViewportSize({width: 383, height: 360});
+    await notice.waitFor();
+    await page.setViewportSize({width: 640, height: 418});
+    await notice.waitFor({state: "hidden"});
+    assert.equal(await page.locator("#flight-navigation").isVisible(), false);
+    await page.locator("#toggle-controls").click();
+    await page.getByRole("heading", {name: "Display", exact: true}).waitFor();
+
+    await page.setViewportSize({width: 280, height: 240});
+    await page.goto(unavailableOrigin);
+    await page.waitForFunction(() => document.getElementById("pixshell").dataset.rendererState === "failed");
+    await page.locator("#retry").waitFor();
+    assert.match(await page.locator("#startup-detail").textContent(), /engine file could not be loaded/);
+    assert.equal(await notice.isVisible(), false);
   } finally {
     await context.close();
   }
@@ -430,7 +511,7 @@ async function interfaceScale(browser, origin) {
     assert.equal(await page.locator("#render-size").textContent(), initialFrame);
     await checkPanelBounds(page);
 
-    await page.setViewportSize({width: 390, height: 360});
+    await page.setViewportSize({width: 384, height: 360});
     await checkParticlePixels();
     await checkPanelBounds(page);
     await page.reload();
@@ -447,25 +528,34 @@ async function interfaceScale(browser, origin) {
 }
 
 async function directPages(browser, origin, unavailableOrigin) {
-  const context = await browser.newContext({javaScriptEnabled: false});
+  const context = await browser.newContext({viewport: {width: 280, height: 240}, javaScriptEnabled: false});
   try {
     const page = await context.newPage();
     await page.goto(`${origin}/community`);
     await page.getByRole("heading", {name: "PixShell community", exact: true}).waitFor();
     await page.getByRole("link", {name: "GitHub Discussions"}).waitFor();
+    assert.equal(await page.locator("#flight-navigation").isVisible(), false);
+    assert.equal(await page.locator("#universe").isVisible(), false);
     await page.goto(`${origin}/pixshell-privacy`);
     await page.getByRole("heading", {name: "PixShell privacy notice", exact: true}).waitFor();
+    await page.getByRole("link", {name: "Back to PixShell", exact: true}).waitFor();
   } finally {
     await context.close();
   }
-  const failureContext = await browser.newContext();
+  const failureContext = await browser.newContext({viewport: {width: 280, height: 240}});
   try {
     const page = await failureContext.newPage();
     await page.goto(`${unavailableOrigin}/pixshell-privacy`);
+    await page.waitForFunction(() => document.getElementById("pixshell").dataset.rendererState === "failed");
     await page.locator("#startup").waitFor({state: "visible"});
     assert.match(await page.locator("#startup-detail").textContent(), /engine file could not be loaded/);
     await page.getByRole("heading", {name: "PixShell privacy notice", exact: true}).waitFor();
+    await page.locator("#viewport-document #privacy-page").waitFor();
     await page.getByRole("link", {name: "Back to PixShell", exact: true}).waitFor();
+    const documentBox = await page.locator("#viewport-document").boundingBox();
+    const documentBottom = documentBox.y + documentBox.height;
+    const errorTop = (await page.locator("#startup").boundingBox()).y;
+    assert.ok(documentBottom <= errorTop, "The renderer error must remain visible alongside the privacy notice");
   } finally {
     await failureContext.close();
   }
@@ -487,6 +577,7 @@ try {
       for (const [description, check] of [
         ["physical size and navigation", desktopFlow],
         ["short embedded viewport", shortViewportFlow],
+        ["minimum viewport and recovery", minimumViewportFlow],
         ["standard canvas and high-resolution modes", qualityModes],
         ["saved render budget and storage denial", savedRenderBudget],
         ["explicit standard canvas recovery", explicitlySelectStandardCanvas],

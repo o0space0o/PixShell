@@ -51,14 +51,6 @@ const marks = {
     ".........", ".#.....#.", "..#...#..", "...#.#...", "....#....",
     "...#.#...", "..#...#..", ".#.....#.", ".........",
   ],
-  about: [
-    ".........", "...###...", "..#...#..", ".#..#..#.", ".#.....#.",
-    ".#..#..#.", "..#.#.#..", "...###...", ".........",
-  ],
-  controls: [
-    ".........", "..#...#..", "..#...#..", ".###..#..", "..#..###.",
-    "..#...#..", "..#...#..", "..#...#..", ".........",
-  ],
   "controls-visible": [
     ".........", ".#######.", ".........", ".........", ".#######.",
     ".........", ".........", ".#######.", ".........",
@@ -67,9 +59,6 @@ const marks = {
     "........#", ".#######.", "......#..", ".....#...", ".#######.",
     "...#.....", "..#......", ".#######.", "#........",
   ],
-  guide: ["..#####..", ".#.....#.", "#.....#.#", "#....##.#", "#...#...#", "#..##...#", "#.#.....#", ".#.....#.", "..#####.."],
-  flight: ["........#", "......###", "....##.#.", "..##..#..", ".#...#...", "..#.#....", "..##.....", ".#.......", "........."],
-  display: [".........", "#########", "#.......#", "#.......#", "#.......#", "#########", "....#....", "..#####..", "........."],
   privacy: [
     ".........", "...###...", "..#...#..", "..#...#..", "..#####..",
     "..#.#.#..", "..#...#..", "..#####..", ".........",
@@ -100,9 +89,92 @@ const marks = {
   ],
 };
 
+const menuMarks = {
+  guide: {
+    frame: [1, 1, 15, 15, 3.2],
+    strokes: [[[4.6, 11.6], [6.8, 6.8], [11.6, 4.6], [9.4, 9.4], [4.6, 11.6]]],
+  },
+  flight: {
+    strokes: [
+      [[1, 7.7], [15.2, 1.3], [10.1, 14.7], [6.1, 10.1], [1, 7.7]],
+      [[6.1, 10.1], [11.7, 4.9]],
+    ],
+  },
+  controls: {
+    rings: [[4.25, 5.5, 1.7], [11.75, 10.5, 1.7]],
+    strokes: [
+      [[4.25, 1.1], [4.25, 3.8]], [[4.25, 7.2], [4.25, 14.9]],
+      [[11.75, 1.1], [11.75, 8.8]], [[11.75, 12.2], [11.75, 14.9]],
+    ],
+  },
+  display: {
+    frame: [.65, 1.7, 15.35, 10.9, 1.35],
+    strokes: [[[8, 10.9], [8, 14.35]], [[4.45, 14.35], [11.55, 14.35]]],
+  },
+  about: {
+    rings: [[8, 8, 6.8]],
+    strokes: [[[8, 7.65], [8, 11.5]]],
+    points: [[8, 4.55]],
+  },
+};
+
+function traceMark(points, emit, closed = false) {
+  // Place particles at equal arc-length intervals across the whole stroke.
+  const end = points.length - (closed ? 0 : 1);
+  const segments = [];
+  let length = 0;
+  for (let i = 0; i < end; i += 1) {
+    const [x, y] = points[i];
+    const next = points[(i + 1) % points.length];
+    const dx = next[0] - x;
+    const dy = next[1] - y;
+    segments.push({x, y, dx, dy, start: length});
+    length += Math.hypot(dx, dy);
+  }
+  const intervals = Math.max(1, Math.round(length / 1.98));
+  let segment = 0;
+  for (let i = 0; i < intervals + (closed ? 0 : 1); i += 1) {
+    const distance = i * length / intervals;
+    while (segment + 1 < segments.length && distance >= segments[segment + 1].start) segment += 1;
+    const {x, y, dx, dy, start} = segments[segment];
+    const fraction = (distance - start) / ((segments[segment + 1]?.start ?? length) - start);
+    emit(x + dx * fraction, y + dy * fraction);
+  }
+}
+
+function paintMenuMark(mark, emit) {
+  const placed = [];
+  const point = (x, y) => {
+    if (placed.some(([px, py]) => (x - px) ** 2 + (y - py) ** 2 < 1.25 ** 2)) return;
+    placed.push([x, y]);
+    emit(x, y);
+  };
+  if (mark.frame) {
+    const [left, top, right, bottom, radius] = mark.frame;
+    const corners = [[right - radius, top + radius], [right - radius, bottom - radius],
+      [left + radius, bottom - radius], [left + radius, top + radius]];
+    const outline = corners.flatMap(([x, y], i) => Array.from({length: 7}, (_, step) => {
+      const angle = (i - 1 + step / 6) * Math.PI / 2;
+      return [x + radius * Math.cos(angle), y + radius * Math.sin(angle)];
+    }));
+    traceMark(outline, point, true);
+  }
+  for (const [x, y, radius] of mark.rings ?? []) {
+    const count = Math.round(Math.PI * 2 * radius / 1.98);
+    for (let i = 0; i < count; i += 1) {
+      const angle = Math.PI * 2 * i / count;
+      point(x + radius * Math.cos(angle), y + radius * Math.sin(angle));
+    }
+  }
+  for (const stroke of mark.strokes) traceMark(stroke, point);
+  for (const [x, y] of mark.points ?? []) point(x, y);
+}
+
 const scaleKey = "pixshell.interface-scale";
 const scaleOptions = [...document.querySelectorAll("[data-ui-scale]")];
+const minimumViewport = {width: 384, height: 360};
 let interfaceScale = 1;
+let viewportLimited = false;
 
 function layoutInterface(width, height) {
   const layoutWidth = width / interfaceScale;
@@ -127,7 +199,7 @@ function applyInterfaceScale(value) {
   const rect = canvas.getBoundingClientRect();
   layoutInterface(rect.width, rect.height);
   for (const node of document.querySelectorAll("[data-icon]")) paintMark(node, node.dataset.icon);
-  labels.setInterfaceScale(interfaceScale);
+  labels.setInterfaceScale(viewportLimited ? 1 : interfaceScale);
 }
 
 function saveInterfaceScale(value) {
@@ -148,7 +220,11 @@ function paintMark(node, name) {
   node.dataset.icon = name;
   const points = [];
   const point = (x, y, color = "currentColor", spread = 0, opacity = 1) => {
-    points.push({x: x * interfaceScale, y: y * interfaceScale, color, spread: spread * interfaceScale, opacity});
+    points.push({
+      x: Math.round(x * interfaceScale * 100) / 100,
+      y: Math.round(y * interfaceScale * 100) / 100,
+      color, spread: spread * interfaceScale, opacity,
+    });
   };
   if (name === "orbit-arcs" || name === "galaxy") {
     if (name === "orbit-arcs") {
@@ -173,6 +249,8 @@ function paintMark(node, name) {
       }
       point(12, 12, "var(--light)", .62);
     }
+  } else if (menuMarks[name]) {
+    paintMenuMark(menuMarks[name], point);
   } else {
     marks[name].forEach((row, y) => Array.from(row).forEach((cell, x) => {
       if (cell === "#") point(x * 2, y * 2);
@@ -249,7 +327,7 @@ function stopTourClock() {
 
 function scheduleTour() {
   stopTourClock();
-  if (currentPanel === tour && !tourPaused && !controlsHidden && !controlsShouldHide && !document.hidden) {
+  if (currentPanel === tour && !tourPaused && !controlsHidden && !controlsShouldHide && !viewportLimited && !document.hidden) {
     tourDeadline = performance.now() + tourRemaining;
     tourTimer = setTimeout(() => {
       tourTimer = undefined;
@@ -277,7 +355,7 @@ function changeTip(offset) {
 }
 
 function showGuideStep(next, replay = false) {
-  if (currentPanel !== tour || controlsShouldHide) return;
+  if (currentPanel !== tour || controlsShouldHide || viewportLimited) return;
   stopTourClock();
   requestedTip = next;
   const parts = () => currentPanel === tour ? guideParts : [];
@@ -310,7 +388,7 @@ function showPanel(panel, button, render, focus = button) {
     for (const nav of navButtons) nav.setAttribute("aria-expanded", String(nav === button));
     if (panel) panel.hidden = false;
     if (render) render();
-    if (!panel && !controlsHidden) previousFocus?.focus({preventScroll: true});
+    if (!panel && !controlsHidden && !viewportLimited) previousFocus?.focus({preventScroll: true});
   };
   labels.exchange({
     outgoing: () => [currentPanel], update: commit, incoming: () => [panel], anchor: singularityCenter,
@@ -335,7 +413,7 @@ function openTour(focus) {
     requestedTip = tip;
     updateTourPause();
     showTip();
-    if (focus && !controlsHidden) byId("restart-tour").focus({preventScroll: true});
+    if (focus && !controlsHidden && !viewportLimited) byId("restart-tour").focus({preventScroll: true});
   });
 }
 
@@ -361,6 +439,7 @@ function controlScopes() {
 }
 
 function toggleControls() {
+  if (viewportLimited) return;
   controlsShouldHide = !controlsShouldHide;
   const hide = controlsShouldHide;
   stopTourClock();
@@ -393,7 +472,7 @@ if (embedded) addEventListener("pixshell-toggle-controls", toggleControls);
 function showFlight() {
   const button = byId("open-flight");
   showPanel(flightPanel, button, () => {
-    if (!controlsHidden) byId("flight-title").focus({preventScroll: true});
+    if (!controlsHidden && !viewportLimited) byId("flight-title").focus({preventScroll: true});
   });
 }
 
@@ -406,7 +485,7 @@ function showPage(name, button, focus = button) {
     if (!back.hidden) back.textContent = "Back to " + button.querySelector("[data-particle-text]").textContent;
     libraryPanel.scrollTop = 0;
     libraryScroll.scrollTop = 0;
-    if (!controlsHidden) byId("library-title").focus({preventScroll: true});
+    if (!controlsHidden && !viewportLimited) byId("library-title").focus({preventScroll: true});
   }, focus);
 }
 
@@ -500,12 +579,20 @@ let transferBuffer;
 let journeyActive = false;
 let gear = 1;
 let drag;
+const viewportNotice = byId("viewport-limit");
+const viewportDocument = byId("viewport-document");
+const directArticle = directPage ? byId(root.dataset.entry + "-page") : null;
+const directParent = directArticle?.parentNode;
+const directNext = directArticle?.nextSibling;
+let directWasHidden;
+let previousViewportFocus;
+
 const shortcuts = createShortcuts({
   container: byId("shortcut-list"),
   notice: byId("shortcut-notice"),
   reset: byId("reset-shortcuts"),
   clearInputs,
-  isActive: () => !controlsHidden && currentPanel === libraryPanel && !byId("keyboard-page").hidden,
+  isActive: () => !viewportLimited && !controlsHidden && currentPanel === libraryPanel && !byId("keyboard-page").hidden,
 });
 
 function sameSize(a, b) {
@@ -530,8 +617,56 @@ function reportSizes() {
   updateSizeReadout("render-size-status", detail);
 }
 
+function updateViewportLimit(width, height) {
+  const limited = width < minimumViewport.width || height < minimumViewport.height;
+  if (limited && !directArticle) {
+    updateSizeReadout("viewport-actual", "Current viewport " + Math.floor(width) + " × " + Math.floor(height) + " CSS pixels.");
+  }
+  if (limited === viewportLimited) return;
+  viewportLimited = limited;
+  if (limited) {
+    const active = document.activeElement;
+    previousViewportFocus = active === canvas || active?.closest(".masthead, .navigation, .panel, .pad") ? active : null;
+    stopTourClock();
+    shortcuts.cancel();
+    clearInputs();
+    canvas.tabIndex = -1;
+    // Settle any in-flight menu change before temporarily presenting a document.
+    labels.setInterfaceScale(1);
+    shell.dataset.viewportLimited = "true";
+    if (directArticle) {
+      directWasHidden = directArticle.hidden;
+      directArticle.hidden = false;
+      byId("viewport-document-title").textContent = pageTitles[root.dataset.entry];
+      viewportDocument.append(directArticle);
+      viewportDocument.hidden = false;
+      if (previousViewportFocus) viewportDocument.focus({preventScroll: true});
+    } else {
+      viewportNotice.hidden = false;
+      if (previousViewportFocus && shell.dataset.rendererState !== "failed") {
+        viewportNotice.focus({preventScroll: true});
+      }
+    }
+    return;
+  }
+
+  if (directArticle) {
+    directParent.insertBefore(directArticle, directNext);
+    directArticle.hidden = directWasHidden;
+    viewportDocument.hidden = true;
+  }
+  viewportNotice.hidden = true;
+  delete shell.dataset.viewportLimited;
+  canvas.tabIndex = 0;
+  labels.setInterfaceScale(interfaceScale);
+  if (previousViewportFocus?.getClientRects().length) previousViewportFocus.focus({preventScroll: true});
+  previousViewportFocus = null;
+  scheduleTour();
+}
+
 function observeDisplay(physicalBox) {
   const rect = canvas.getBoundingClientRect();
+  updateViewportLimit(rect.width, rect.height);
   if (rect.width <= 0 || rect.height <= 0) {
     displaySize = undefined;
     resetFrameTime();
@@ -708,9 +843,17 @@ function release(source) {
 }
 
 function clearInputs() {
+  const padPointers = [...activeActions.keys()].filter((source) => source.startsWith("pad:"))
+    .map((source) => Number(source.slice(4)));
   activeActions.clear();
+  if (drag && canvas.hasPointerCapture(drag.id)) canvas.releasePointerCapture(drag.id);
   drag = undefined;
-  for (const pad of document.querySelectorAll("[data-flight]")) pad.dataset.held = "false";
+  for (const pad of document.querySelectorAll("[data-flight]")) {
+    for (const pointer of padPointers) {
+      if (pad.hasPointerCapture(pointer)) pad.releasePointerCapture(pointer);
+    }
+    pad.dataset.held = "false";
+  }
   sendCommand(4);
 }
 
@@ -768,7 +911,7 @@ document.addEventListener("visibilitychange", () => {
   scheduleTour();
 });
 document.addEventListener("keydown", (event) => {
-  if (event.isComposing || event.keyCode === 229) return;
+  if (viewportLimited || event.isComposing || event.keyCode === 229) return;
   if ((event.code === "Escape" || event.key === "Escape") && !controlsHidden && currentPanel) {
     closePanel();
     return;
@@ -787,7 +930,7 @@ document.addEventListener("keydown", (event) => {
 document.addEventListener("keyup", (event) => release(event.code));
 
 canvas.addEventListener("pointerdown", (event) => {
-  if (!ready || event.button !== 0 || drag) return;
+  if (viewportLimited || !ready || event.button !== 0 || drag) return;
   canvas.focus({preventScroll: true});
   canvas.setPointerCapture(event.pointerId);
   drag = {id: event.pointerId, x: event.clientX, y: event.clientY};
@@ -810,7 +953,7 @@ for (const pad of document.querySelectorAll("[data-flight]")) {
   const action = Number(pad.dataset.flight);
   const keySource = "pad-key:" + action;
   pad.addEventListener("pointerdown", (event) => {
-    if (!ready || event.button !== 0) return;
+    if (viewportLimited || !ready || event.button !== 0) return;
     event.preventDefault();
     pad.setPointerCapture(event.pointerId);
     pad.dataset.held = "true";
@@ -823,7 +966,7 @@ for (const pad of document.querySelectorAll("[data-flight]")) {
     });
   }
   pad.addEventListener("keydown", (event) => {
-    if (event.isComposing || (event.key !== " " && event.key !== "Enter" && event.code !== "Space" && event.code !== "Enter")) return;
+    if (viewportLimited || event.isComposing || (event.key !== " " && event.key !== "Enter" && event.code !== "Space" && event.code !== "Enter")) return;
     event.preventDefault();
     pad.dataset.held = "true";
     press(keySource, action);

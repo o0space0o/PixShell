@@ -114,38 +114,50 @@ fn rasterize(text: &str, em: u16, strong: bool) -> Result<FontMask> {
         std::slice::from_raw_parts(data.cast::<u32>(), length)
     };
     let mut pixels = Vec::new();
-    // Alternate the row offset to preserve sloped strokes without making the
-    // lettering look like a rectangular display grid. A second, finer pitch
-    // keeps the smallest text readable at the minimum window size.
-    let pitch = if em < 17 { 1.65 } else { 2.0 };
-    let row_pitch = pitch * 0.875;
+    // Sample thin strokes densely, with staggered rows to keep the dots from
+    // locking to the display's rectangular pixel grid.
+    let compact = em < 17;
+    let pitch = if compact { 1.16 } else { 1.25 };
+    let row_pitch = if compact { 0.98 } else { 1.10 };
+    let pull = if compact { 0.62 } else { 0.45 };
+    let texel = OVERSAMPLE as f32;
+    let cell_area = pitch * row_pitch * texel * texel;
     let mut row = 0;
-    while row as f32 * row_pitch < height as f32 / OVERSAMPLE as f32 {
+    while row as f32 * row_pitch < height as f32 / texel {
         let y = (row as f32 + 0.5) * row_pitch;
-        let mut x = pitch * if row % 2 == 0 { 0.40 } else { 0.85 };
-        while x < width as f32 / OVERSAMPLE as f32 {
+        let top = (y - row_pitch * 0.5) * texel;
+        let bottom = (y + row_pitch * 0.5) * texel;
+        let rows = top as usize..(bottom.ceil() as usize).min(height);
+        let mut x = pitch * if row % 2 == 0 { 0.40 } else { -0.10 };
+        while x < width as f32 / texel {
             let mut weight = 0.0;
             let mut sample_x = 0.0;
             let mut sample_y = 0.0;
-            let half = pitch * 0.52;
-            let texel = OVERSAMPLE as f32;
-            let rows = ((y - half) * texel).max(0.0) as usize
-                ..(((y + half) * texel).ceil() as usize).min(height);
-            let columns = ((x - half) * texel).max(0.0) as usize
-                ..(((x + half) * texel).ceil() as usize).min(width);
-            for iy in rows {
+            let left = (x - pitch * 0.5) * texel;
+            let right = (x + pitch * 0.5) * texel;
+            let columns = left.max(0.0) as usize..(right.ceil() as usize).min(width);
+            for iy in rows.clone() {
+                let sy = iy as f32;
+                let min_y = top.max(sy);
+                let max_y = bottom.min(sy + 1.0);
                 for ix in columns.clone() {
-                    let sample = (view[iy * width + ix] & 255) as f32 / 255.0;
+                    let sx = ix as f32;
+                    let min_x = left.max(sx);
+                    let max_x = right.min(sx + 1.0);
+                    let sample = (view[iy * width + ix] & 255) as f32 / 255.0
+                        * (max_x - min_x)
+                        * (max_y - min_y);
                     weight += sample;
-                    sample_x += sample * (ix as f32 + 0.5) / texel;
-                    sample_y += sample * (iy as f32 + 0.5) / texel;
+                    sample_x += sample * (min_x + max_x) * 0.5 / texel;
+                    sample_y += sample * (min_y + max_y) * 0.5 / texel;
                 }
             }
-            if weight >= 2.0 {
-                let center_x = x + (sample_x / weight - x).clamp(-0.45, 0.45) * 0.65;
-                let center_y = y + (sample_y / weight - y).clamp(-0.45, 0.45) * 0.65;
-                let intensity = (weight / (pitch * texel).powi(2) * 1.55).min(1.0);
-                pixels.push((center_x, center_y, intensity));
+            let coverage = weight / cell_area;
+            if coverage >= 0.07 {
+                let cx = x + (sample_x / weight - x).clamp(-0.3, 0.3) * pull;
+                let cy = y + (sample_y / weight - y).clamp(-0.3, 0.3) * pull;
+                let intensity = (coverage.powf(0.75) * 1.12).min(1.0);
+                pixels.push((cx, cy, intensity));
             }
             x += pitch;
         }
@@ -204,5 +216,41 @@ impl Drop for Selected<'_> {
         unsafe {
             SelectObject(self.dc.0, self.original);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_glyphs_keep_open_counters_and_fractional_particle_centers() {
+        let mut font = ParticleFont::default();
+        let (samples, width) = font.samples("O", 12, true).unwrap();
+        assert!(width > 0.0 && samples.len() > 25);
+        assert!(
+            samples
+                .iter()
+                .all(|&(x, y, ink)| { x.is_finite() && y.is_finite() && ink > 0.0 && ink <= 1.0 })
+        );
+        let mut minimum = [f32::INFINITY; 2];
+        let mut maximum = [f32::NEG_INFINITY; 2];
+        for &(x, y, _) in samples {
+            minimum = [minimum[0].min(x), minimum[1].min(y)];
+            maximum = [maximum[0].max(x), maximum[1].max(y)];
+        }
+        let [cx, cy] = std::array::from_fn(|i| (minimum[i] + maximum[i]) * 0.5);
+        assert!(
+            samples
+                .iter()
+                .all(|&(x, y, _)| (x - cx).hypot(y - cy) > 1.0)
+        );
+        assert!(samples.iter().any(|&(_, _, ink)| ink >= 0.9));
+        assert!(samples.iter().any(|&(_, _, ink)| ink < 0.5));
+        let off_grid = samples
+            .iter()
+            .filter(|&&(x, y, _)| (x.fract() - 0.5).abs() > 0.08 && (y.fract() - 0.5).abs() > 0.08)
+            .count();
+        assert!(off_grid > samples.len() / 2);
     }
 }

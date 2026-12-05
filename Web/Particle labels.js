@@ -60,9 +60,11 @@ export function attachParticleLabels(canvas) {
     const compactNavigation = root.dataset.interfaceLayout?.includes("compact") && node.closest("#orbit-pages");
     const glyphScale = compactNavigation ? Math.min(interfaceScale, fontSize / 15) : interfaceScale;
     const smallFont = fontSize < 17 * glyphScale;
-    const pitch = (smallFont ? 1.65 : 2) * glyphScale;
+    // Sample thin strokes more closely at lower device pixel densities.
+    const spacing = compactNavigation ? .73 + .07 * densityProgress : .82 + .05 * densityProgress;
+    const pitch = (smallFont ? 1.65 : 2) * glyphScale * spacing;
     const rowPitch = pitch * .875;
-    const dotFactor = .94 - .14 * densityProgress;
+    const dotFactor = 1.02 - .22 * densityProgress;
     const dotSize = (smallFont ? 1.28 : 1.58) * glyphScale * ratio * dotFactor;
     // Keep readable contrast even while a button is disabled.
     const emphasis = node.matches(":disabled") ? .62 : 1;
@@ -84,14 +86,15 @@ export function attachParticleLabels(canvas) {
       const baseline = line.top - y + ascent;
       maskContext.fillText(content, line.left - x, baseline);
       const coverage = maskContext.getImageData(0, 0, mask.width, mask.height).data;
-
       // Use the Windows particle font's staggered lattice and weighted mask cells.
       const half = .52 * pitch;
+      const maxDrift = .14 * pitch;
       for (let row = 0; row * rowPitch < mask.height / maskScale; row += 1) {
         const cy = (row + .5) * rowPitch;
         if (clip && (y + cy < clip.top || y + cy >= clip.bottom)) continue;
         const top = Math.max(0, Math.floor((cy - half) * maskScale));
         const bottom = Math.min(mask.height, Math.ceil((cy + half) * maskScale));
+        const centerRow = Math.min(mask.height - 1, Math.floor(cy * maskScale));
         for (let cx = pitch * (row % 2 === 0 ? .4 : .85); cx < mask.width / maskScale; cx += pitch) {
           if (clip && (x + cx < clip.left || x + cx >= clip.right)) continue;
           const left = Math.max(0, Math.floor((cx - half) * maskScale));
@@ -107,10 +110,14 @@ export function attachParticleLabels(canvas) {
               sampleY += alpha * (iy + .5) / maskScale;
             }
           }
-          if (weight < 2) continue;
-          const dx = Math.max(-.45, Math.min(.45, sampleX / weight - cx)) * .65;
-          const dy = Math.max(-.45, Math.min(.45, sampleY / weight - cy)) * .65;
-          const level = Math.min(3, Math.floor(weight / (pitch * maskScale) ** 2 * 6.2));
+          if (!weight) continue;
+          // Keep the stroke center bright and let partial coverage define the edge.
+          const centerAlpha = coverage[(centerRow * mask.width + Math.floor(cx * maskScale)) * 4 + 3] / 255;
+          const strength = .72 * weight / ((right - left) * (bottom - top)) + .28 * centerAlpha;
+          if (strength < .12) continue;
+          const dx = Math.max(-maxDrift, Math.min(maxDrift, sampleX / weight - cx));
+          const dy = Math.max(-maxDrift, Math.min(maxDrift, sampleY / weight - cy));
+          const level = Math.min(3, Math.floor(strength * 5));
           points[level].push((x + cx + dx) * ratio, (y + cy + dy) * ratio);
         }
       }
@@ -136,6 +143,7 @@ export function attachParticleLabels(canvas) {
     const openness = remaining * remaining * (3 - 2 * remaining);
     const fade = Math.sqrt(openness);
     function dotPath(batch, spread) {
+      const radius = dotSize * (.16 + .34 * fade) + spread;
       for (let i = 0; i < batch.length; i += 2) {
         let x = batch[i];
         let y = batch[i + 1];
@@ -151,29 +159,24 @@ export function attachParticleLabels(canvas) {
           x = center.x + (dx * cos - dy * sin) * reach;
           y = center.y + (dx * sin + dy * cos) * reach;
         }
-        const diameter = dotSize * (.32 + .68 * fade) + 2 * spread;
-        const radius = diameter / 2;
-        if (diameter <= 1) context.rect(x - radius, y - radius, diameter, diameter);
-        else {
-          context.moveTo(x + radius, y);
-          context.arc(x, y, radius, 0, Math.PI * 2);
-        }
+        context.moveTo(x + radius, y);
+        context.arc(x, y, radius, 0, Math.PI * 2);
       }
     }
     // Occlude the sky only around individual glyph particles, preserving its visibility
     // through the interface while each label keeps contrast over bright formations.
     if (label.shadow !== false) {
-      context.globalAlpha = (.91 - .07 * densityProgress) * fade;
+      context.globalAlpha = .94 * fade;
       context.fillStyle = "#07070a";
       context.beginPath();
-      for (const batch of points) dotPath(batch, ratio * label.glyphScale * (.42 - .16 * densityProgress));
+      for (const batch of points) dotPath(batch, ratio * label.glyphScale * (.57 - .12 * densityProgress));
       context.fill();
     }
 
     context.fillStyle = color;
-    const faintDot = .52 - .09 * densityProgress;
+    const faintDot = .64 - .18 * densityProgress;
     for (let level = 0; level < points.length; level += 1) {
-      context.globalAlpha = emphasis * fade * (faintDot + (1 - faintDot) * level / 3);
+      context.globalAlpha = emphasis * fade * (faintDot + (1 - faintDot) * Math.sqrt(level / 3));
       context.beginPath();
       dotPath(points[level], 0);
       context.fill();

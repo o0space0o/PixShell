@@ -33,8 +33,8 @@ use windows::core::{BOOL, Error, PCWSTR, Result, w};
 use crate::accessibility;
 use crate::camera::Camera;
 use crate::interface::{
-    CaptionHit, Interface, InterfaceScale, UiAction, UiCommand, UiLayout, UiRect, UiStatus,
-    caption_hit_after_resize,
+    CaptionHit, Interface, InterfaceScale, MIN_WINDOW_DIP, UiAction, UiCommand, UiLayout, UiRect,
+    UiStatus, caption_hit_after_resize,
 };
 use crate::journey::Journey;
 use crate::motion::Motion;
@@ -53,7 +53,6 @@ const LONG_RANGE_SPEED_SCALE: f64 = 10_000_000.0;
 const WM_MOUSELEAVE: u32 = 0x02a3;
 const WM_NCMOUSELEAVE: u32 = 0x02a2;
 const REFERENCE_DPI: u32 = 96;
-const MIN_WINDOW_DIP: [i32; 2] = [480, 360];
 
 fn client_area_animations_enabled() -> bool {
     let mut enabled = BOOL(1);
@@ -1376,17 +1375,23 @@ mod tests {
             ptMaxTrackSize: POINT { x: 32_000, y: 8000 },
             ..Default::default()
         };
+        for (dpi, minimum) in [(96, (640, 480)), (192, (1280, 960))] {
+            set_window_limits(&mut limits, None, dpi);
+            assert_eq!((limits.ptMinTrackSize.x, limits.ptMinTrackSize.y), minimum);
+        }
         let work = RECT {
             left: -700,
             top: -60,
             right: -80,
             bottom: 410,
         };
-        set_window_limits(&mut limits, Some(work), 192);
-        assert_eq!(
-            (limits.ptMinTrackSize.x, limits.ptMinTrackSize.y),
-            (620, 470)
-        );
+        for dpi in [96, 192] {
+            set_window_limits(&mut limits, Some(work), dpi);
+            assert_eq!(
+                (limits.ptMinTrackSize.x, limits.ptMinTrackSize.y),
+                (620, 470)
+            );
+        }
         assert_eq!((limits.ptMaxSize.x, limits.ptMaxSize.y), (1932, 1052));
         assert_eq!((limits.ptMaxPosition.x, limits.ptMaxPosition.y), (-6, -6));
         assert_eq!(

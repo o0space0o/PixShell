@@ -1,5 +1,15 @@
 # PixShell stability audit
 
+## Particle lettering and supported sizes in 0.13.4
+
+Browser text uses round particles at every tested pixel density. Denser foreground samples make the glyph strokes continuous at normal viewing size. The tint behind the letters follows the glyph particles, leaving the rest of the sky visible. Display choices use 13 px text at 100% interface scale. The full browser interface requires 384 × 360 CSS pixels. The Windows window normally uses a 640 × 480 minimum client size in logical pixels, subject to the monitor work area.
+
+The five web navigation icons sample round particles along curves and strokes. A comparison of 135 emitters at 1× and 3× confirmed that the animated particles start at the static icon positions. Desktop and 384 × 360 visuals were checked at 1×, 2×, and 3× densities.
+
+On the Windows Dev Kit, a resize request for 320 × 240 produced a 640 × 480 client at 96 DPI. Display reported the resulting physical frame and the normal logical minimum. The Live layout left at least 640 × 396 CSS pixels at the normal minimum with 150% interface scale selected. Native lettering and icon captures were reviewed at standard and 200% Windows scaling with a bright galaxy behind the interface.
+
+The final 0.13.4 web archive passed 32 flows across Edge, Chromium, Firefox, and Windows WebKit. It preserved the selected interface scale and render budget across the minimum-size boundary. ARM64 and x64 emulation each passed 132 native tests. The 16-view Direct3D comparison stayed within two 8-bit RGB levels per channel, and both architectures in the 1.13.4.0 bundle passed package validation.
+
 ## Microsoft Store menu and particle detail in 0.13.2
 
 About uses Microsoft Store in both editions. The browser links to the free Windows listing. The embedded web edition directs users to the Windows title bar's Return to PixShell control, where About can open the same listing.
@@ -66,6 +76,8 @@ node 'Tools/Check web browsers.mjs' '<web release directory>'
 ```
 
 The browser check covers startup, fractional-density resize, narrow touch layout, navigation, saved interface scale, saved render budgets, Standard canvas, 4K and 5120 × 1440 frame sizes, and direct Privacy and Community pages. It checks for uncaught page errors, invalid stored render budgets, and denied storage writes. Pass browser names after the release directory to select engines. The check serves the built release with its production security headers and deliberately breaks the engine download in a separate test.
+
+Inspect the particle text at its displayed size. Read the primary navigation, Display settings, and guide text at the default scale and in the minimum window. Repeat at high display density and with a bright formation behind the labels. Check that letter strokes stay legible through the menu transitions and that individual particles remain visible at high density.
 
 At 480 × 297, the 0.11.3 embedded view covered 41 px of the Keys button with the guide panel. The compact navigation leaves space between the guide and the Keys button. Interface scale changes keep the viewport rendering at 480 × 297. The 280 × 240 browser check at 150% covers both touch control gutters. Windows layout tests exercise every scale choice on viewports from 320 × 240 through 3840 × 2160 at Windows scaling up to 200%.
 

@@ -4,8 +4,6 @@ PixShell is a Windows and web app for exploring a procedurally generated univers
 
 PixShell preloads its 137.4-billion-light-year-wide starting survey. Flight can continue past it in any direction as the same generator extends the survey through adjoining regions. Each launch creates one time-seeded universe. Returning to a region in that session recovers its layout.
 
-[Windows preview](windows-guide.png)
-
 ## Build and run
 
 Use the native ARM64 or x64 MSVC Rust toolchain (Rust 1.88 or later), Visual Studio C++ Build Tools for the target architecture, and the Windows SDK. [Microsoft's Rust setup guide](https://learn.microsoft.com/en-us/windows/dev-environment/rust/setup)
@@ -26,7 +24,7 @@ The guide starts during the automatic journey and loops while open. It walks thr
 
 **Tab** and **Shift+Tab** move keyboard focus. **Enter** activates a focused control. The menu exposes control names, positions, action roles, focus, and current guide or page text to Windows accessibility clients. Open **Controls → Keyboard** to change or restore shortcuts. **Controls → Mouse** explains the local pointer and camera controls. On a successful shortcut change PixShell stores the bindings in `%LOCALAPPDATA%/PixShell/Shortcuts.txt`.
 
-In **Display**, select **Interface scale** to cycle between 85%, 100%, 125%, and 150%. Windows saves the selection locally. Display also shows the physical frame and Windows scale. PixShell fits the controls to the available space in small windows.
+In **Display**, select **Interface scale** to cycle between 85%, 100%, 125%, and 150%. Windows saves the selection locally. Display shows the physical frame, Windows scale, and standard minimum window size. The window uses a 640 × 480 minimum client size in Windows logical pixels when the monitor work area can fit it.
 
 ## Flight controls
 
@@ -65,7 +63,7 @@ Thienpont Kevin owns the original code and publishes it under the MIT License. T
 
 The browser edition uses the same five navigation sections, particle text, and unobstructed flight view. Its particle transitions follow the browser’s reduced-motion preference. The web edition runs the shared flight, star field, galaxy volume, and software raster code in a WebAssembly worker. It generates signed regions as needed. The desktop edition preloads its full starting survey. **Display** shows the physical display, rendered frame, and canvas presentation. Maximum pixels is the default, with a limit of 8,294,400 pixels per frame and 5,120 per axis. Choose the Full HD or Balanced budget to reduce software rendering time. [Official PixShell homepage](https://o0space0o.app/) · [Web engine build and checks](Web/Engine/README.md)
 
-**Display → Interface scale** offers 85%, 100%, 125%, and 150% independently of render resolution. The browser saves both display preferences locally. Open **Controls → Keyboard** to manage shortcuts or **Controls → Mouse** for mouse and touch instructions. Live PixShell in the Windows app uses its separate browser profile for the content below the native caption.
+**Display → Interface scale** offers 85%, 100%, 125%, and 150% independently of render resolution. The browser saves both display preferences locally. The flight menus require at least 384 × 360 CSS pixels. A smaller view shows the current size and the requirement, and the menus return once the view fits. Open **Controls → Keyboard** to manage shortcuts or **Controls → Mouse** for mouse and touch instructions. Live PixShell in the Windows app uses its separate browser profile for the content below the native caption.
 
 Web flight requires WebAssembly and module workers. Browsers without worker canvas support start in Standard canvas mode. It uses the same engine with frame presentation on the main thread. If worker canvas initialization fails, **Use standard canvas** is available as a separate action. Privacy and Community pages can be read with JavaScript disabled. [OffscreenCanvas browser support](https://developer.mozilla.org/en-US/docs/Web/API/HTMLCanvasElement/transferControlToOffscreen)
 

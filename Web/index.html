@@ -175,6 +175,7 @@
             <span data-particle-text>Presentation</span> <output id="render-presentation" aria-label="Canvas presentation" data-particle-text>Unavailable</output>
           </p>
           <p id="render-size-status" data-particle-text></p>
+          <p data-particle-text>The flight interface needs a viewport of at least 384 × 360 CSS pixels.</p>
         </article>
         <article id="privacy-page" hidden>
           <a class="quiet inline-link entry-home" id="privacy-home" data-entry-home="privacy" href="/" data-particle-text>Back to PixShell</a>
@@ -208,6 +209,17 @@
         </article>
         <button id="library-back" class="quiet" type="button" hidden data-particle-text>Back to About</button>
       </div>
+    </section>
+
+    <aside class="panel viewport-limit" id="viewport-limit" tabindex="0" aria-labelledby="viewport-limit-title"
+        aria-describedby="viewport-required viewport-actual viewport-restore" hidden>
+      <h2 id="viewport-limit-title" data-particle-text>Enlarge the viewport</h2>
+      <p id="viewport-required" data-particle-text>Flight controls require 384 × 360 CSS pixels.</p>
+      <p id="viewport-actual" data-particle-text></p>
+      <p id="viewport-restore" data-particle-text>Enlarge the window or rotate your device to restore the controls.</p>
+    </aside>
+    <section class="panel viewport-document" id="viewport-document" tabindex="0" aria-labelledby="viewport-document-title" hidden>
+      <h1 id="viewport-document-title" data-particle-text></h1>
     </section>
 
     <div class="startup" id="startup">
