@@ -1,0 +1,8 @@
+/target/
+/Web/Engine/target/
+/Reference/
+/Blender/*.blend
+/Blender/*.blend[0-9]*
+/Web/Privacy.html
+/Web/Companion policy.css
+/Web/Companion policy.js

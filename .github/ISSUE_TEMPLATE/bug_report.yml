@@ -1,0 +1,28 @@
+name: Bug report
+description: Report a reproducible problem in PixShell.
+title: "[Bug] "
+body:
+  - type: input
+    id: version
+    attributes:
+      label: PixShell version
+      description: Include the version and whether you used the Windows app or the website.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Device and rendering details
+      description: Include your OS, browser or GPU, render size or mode, and any relevant logs with personal information removed.

@@ -1,0 +1,371 @@
+export function attachParticleLabels(canvas) {
+  const context = canvas.getContext("2d");
+  const mask = document.createElement("canvas");
+  const maskContext = mask.getContext("2d", {willReadFrequently: true});
+  const root = document.documentElement;
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  const forcedColors = matchMedia("(forced-colors: active)");
+  const range = document.createRange();
+  let ratio = 1;
+  let labels = [];
+  let dirty = true;
+  let frame;
+  let transition;
+  let queued;
+  const marks = new WeakMap();
+  const phaseMilliseconds = 340;
+  const maskScale = 3;
+
+  // The actual DOM text supplies layout and accessibility. Rasterize each visual
+  // line into a mask so flowing article text and manually sized UI share a renderer.
+  function linesFor(text) {
+    const lines = [];
+    for (let index = 0; index < text.length; index += 1) {
+      range.setStart(text, index);
+      range.setEnd(text, index + 1);
+      const location = range.getBoundingClientRect();
+      if (!location.width || !location.height) continue;
+      const last = lines.at(-1);
+      if (last && last.top === location.top) {
+        last.end = index + 1;
+        last.right = Math.max(last.right, location.right);
+      } else {
+        lines.push({start: index, end: index + 1, top: location.top, left: location.left, right: location.right, height: location.height});
+      }
+    }
+    return lines;
+  }
+
+  function capture(node) {
+    const rect = node.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const text = node.firstChild;
+    if (text?.nodeType !== Node.TEXT_NODE || !text.length) return;
+    const style = getComputedStyle(node);
+    const scrollRegion = node.closest(".library-scroll") ?? node.closest(".panel");
+    const clip = scrollRegion?.getBoundingClientRect();
+    const color = style.color;
+    const fontSize = parseFloat(style.fontSize);
+    const pitch = fontSize < 17 ? 1.65 : 2;
+    const rowPitch = pitch * .875;
+    const dotSize = (fontSize < 17 ? 1.28 : 1.58) * ratio;
+    // Keep readable contrast even while a button is disabled.
+    const emphasis = node.matches(":disabled") ? .62 : 1;
+    const points = [[], [], [], []];
+
+    for (const line of linesFor(text)) {
+      if (clip && (line.top >= clip.bottom || line.top + line.height <= clip.top)) continue;
+      const x = line.left - 2;
+      const y = line.top - 2;
+      mask.width = Math.ceil((line.right - x + 3) * maskScale);
+      mask.height = Math.ceil((line.height + 5) * maskScale);
+      maskContext.setTransform(maskScale, 0, 0, maskScale, 0, 0);
+      maskContext.font = style.fontStyle + " " + style.fontWeight + " " + fontSize + "px " + style.fontFamily;
+      maskContext.letterSpacing = style.letterSpacing === "normal" ? "0px" : style.letterSpacing;
+      maskContext.fontKerning = style.fontKerning;
+      const content = text.data.slice(line.start, line.end);
+      const metrics = maskContext.measureText(content);
+      const baseline = line.top - y + metrics.fontBoundingBoxAscent;
+      maskContext.fillText(content, line.left - x, baseline);
+      const coverage = maskContext.getImageData(0, 0, mask.width, mask.height).data;
+
+      // Use the Windows particle font's staggered lattice and weighted mask cells.
+      const half = .52 * pitch;
+      for (let row = 0; row * rowPitch < mask.height / maskScale; row += 1) {
+        const cy = (row + .5) * rowPitch;
+        if (clip && (y + cy < clip.top || y + cy >= clip.bottom)) continue;
+        const top = Math.max(0, Math.floor((cy - half) * maskScale));
+        const bottom = Math.min(mask.height, Math.ceil((cy + half) * maskScale));
+        for (let cx = pitch * (row % 2 === 0 ? .4 : .85); cx < mask.width / maskScale; cx += pitch) {
+          const left = Math.max(0, Math.floor((cx - half) * maskScale));
+          const right = Math.min(mask.width, Math.ceil((cx + half) * maskScale));
+          let weight = 0;
+          let sampleX = 0;
+          let sampleY = 0;
+          for (let iy = top; iy < bottom; iy += 1) {
+            for (let ix = left; ix < right; ix += 1) {
+              const alpha = coverage[(iy * mask.width + ix) * 4 + 3] / 255;
+              weight += alpha;
+              sampleX += alpha * (ix + .5) / maskScale;
+              sampleY += alpha * (iy + .5) / maskScale;
+            }
+          }
+          if (weight < 2) continue;
+          const dx = Math.max(-.45, Math.min(.45, sampleX / weight - cx)) * .65;
+          const dy = Math.max(-.45, Math.min(.45, sampleY / weight - cy)) * .65;
+          const level = Math.min(3, Math.floor(weight / (pitch * maskScale) ** 2 * 6.2));
+          points[level].push((x + cx + dx) * ratio - dotSize / 2, (y + cy + dy) * ratio - dotSize / 2);
+        }
+      }
+    }
+    return {node, points, color, emphasis, dotSize};
+  }
+
+  function sample() {
+    ratio = Math.min(2, devicePixelRatio);
+    canvas.width = Math.ceil(innerWidth * ratio);
+    canvas.height = Math.ceil(innerHeight * ratio);
+    labels = Array.from(document.querySelectorAll("[data-particle-text]"), capture).filter(Boolean);
+    dirty = false;
+  }
+
+  function drawLabel(label, amount, center) {
+    const {points, color, emphasis, dotSize} = label;
+    const remaining = 1 - amount;
+    const openness = remaining * remaining * (3 - 2 * remaining);
+    const fade = Math.sqrt(openness);
+    function dotPath(batch, spread) {
+      for (let i = 0; i < batch.length; i += 2) {
+        let x = batch[i];
+        let y = batch[i + 1];
+        if (amount) {
+          const dx = x - center.x;
+          const dy = y - center.y;
+          const distance = Math.hypot(dx, dy) / ratio;
+          const lane = ((i / 2 * 71) % 29) / 28;
+          const twist = (1 - openness) * (.25 + 1.4 * distance / (distance + 145)) * (.65 + .7 * lane);
+          const reach = openness * (1 + (lane - .5) * .3 * (1 - openness));
+          const sin = Math.sin(twist);
+          const cos = Math.cos(twist);
+          x = center.x + (dx * cos - dy * sin) * reach;
+          y = center.y + (dx * sin + dy * cos) * reach;
+        }
+        const diameter = dotSize * (.32 + .68 * fade) + 2 * spread;
+        const px = x - spread;
+        const py = y - spread;
+        if (diameter <= 1) context.rect(px, py, diameter, diameter);
+        else context.roundRect(px, py, diameter, diameter, diameter * .42);
+      }
+    }
+    // Occlude the sky only around individual glyph particles, preserving its visibility
+    // through the interface while each label keeps contrast over bright formations.
+    if (label.shadow !== false) {
+      context.globalAlpha = .9 * fade;
+      context.fillStyle = "#07070a";
+      context.beginPath();
+      for (const batch of points) dotPath(batch, ratio * .77);
+      context.fill();
+    }
+
+    context.fillStyle = color;
+    for (let level = 0; level < points.length; level += 1) {
+      context.globalAlpha = emphasis * fade * (.37 + level * .21);
+      context.beginPath();
+      dotPath(points[level], 0);
+      context.fill();
+    }
+  }
+
+  function groupShape(node, color, size, emphasis = 1) {
+    const batch = [];
+    const clip = node.closest(".library-scroll")?.getBoundingClientRect();
+    return {
+      label: {node, points: [[], [], [], batch], color, dotSize: size * ratio, emphasis, shadow: false},
+      point(x, y) {
+        if (clip && (x < clip.left || y < clip.top || x >= clip.right || y >= clip.bottom)) return;
+        batch.push((x - size / 2) * ratio, (y - size / 2) * ratio);
+      },
+    };
+  }
+
+  function captureMarks(node, rect) {
+    const style = getComputedStyle(node, "::before");
+    const width = parseFloat(style.width);
+    const x = rect.left + (parseFloat(style.left) || 0) + width / 2;
+    const y = rect.top + (parseFloat(style.top) || 0) + width / 2;
+    const groups = new Map();
+    for (const dot of marks.get(node)) {
+      const {color, spread, opacity} = dot;
+      const key = color + spread + opacity;
+      if (!groups.has(key)) {
+        const fill = color === "var(--light)" ? style.getPropertyValue("--light").trim() : style.color;
+        groups.set(key, groupShape(node, fill, width + 2 * spread, opacity));
+      }
+      groups.get(key).point(x + dot.x, y + dot.y);
+    }
+    return Array.from(groups.values(), (group) => group.label);
+  }
+
+  function captureRule(node, rect, pseudo) {
+    const style = getComputedStyle(node, pseudo);
+    const size = parseFloat(style.borderTopWidth);
+    if (!size || style.display === "none" || style.borderTopStyle !== "dotted") return;
+    const left = rect.left + (parseFloat(style.left) || 0);
+    const right = rect.right - (parseFloat(style.right) || 0);
+    const top = parseFloat(style.top);
+    const y = Number.isFinite(top) ? rect.top + top : rect.bottom - (parseFloat(style.bottom) || 0) - size;
+    const group = groupShape(node, style.borderTopColor, size);
+    for (let x = left + size / 2; x < right; x += 2 * size) group.point(x, (pseudo ? y : rect.top) + size / 2);
+    return group.label;
+  }
+
+  function captureIndicator(node, rect) {
+    const style = getComputedStyle(node, "::before");
+    const size = parseFloat(style.width);
+    if (!size || style.content === "none" || style.display === "none") return;
+    const group = groupShape(node, style.backgroundColor, size);
+    const isState = node.classList.contains("state");
+    const x = isState ? rect.left + size / 2 : rect.left + rect.width / 2;
+    const y = isState ? rect.top + rect.height / 2 : rect.top + (parseFloat(style.top) || 0) + size / 2;
+    group.point(x, y);
+    return group.label;
+  }
+
+  function snapshot(scopes) {
+    if (dirty) sample();
+    const dots = labels.filter(({node}) => scopes.some((scope) => scope.contains(node)));
+    const chrome = ".particle-icon, .orbit, .panel, .quiet, .accent, .caption-rule, .tour-timeline span, .state, .section-button[aria-expanded=true]";
+    for (const scope of scopes) {
+      const nodes = [...scope.querySelectorAll(chrome)];
+      if (scope.matches(chrome)) nodes.unshift(scope);
+      for (const node of nodes) {
+        const rect = node.getBoundingClientRect();
+        if (!rect.width || !rect.height) continue;
+        if (marks.has(node)) dots.push(...captureMarks(node, rect));
+        else {
+          let shape;
+          if (node.matches(".state, .section-button")) shape = captureIndicator(node, rect);
+          else if (node.matches(".panel")) shape = captureRule(node, rect, "::before");
+          else if (node.matches(".caption-rule, .tour-timeline span")) shape = captureRule(node, rect);
+          else shape = captureRule(node, rect, "::after");
+          if (shape) dots.push(shape);
+        }
+      }
+    }
+    return dots;
+  }
+
+  function schedule() {
+    if (frame === undefined) frame = requestAnimationFrame(paint);
+  }
+
+  function paint(now) {
+    frame = undefined;
+    const useParticles = context && maskContext && !forcedColors.matches;
+    root.classList.toggle("particle-labels", Boolean(useParticles));
+    if (transition && !canAnimate()) settle();
+    if (!useParticles) return;
+    if (transition && now - transition.started >= phaseMilliseconds) advance();
+    if (dirty) sample();
+    context.clearRect(0, 0, canvas.width, canvas.height);
+    for (const label of labels) {
+      if (transition?.scopes.some((scope) => scope.contains(label.node))) continue;
+      drawLabel(label, 0);
+    }
+    if (transition) {
+      const elapsed = Math.min(1, Math.max(0, (now - transition.started) / phaseMilliseconds));
+      const amount = transition.phase === "out" ? elapsed : 1 - elapsed;
+      for (const label of transition.dots) drawLabel(label, amount, transition.center);
+      schedule();
+    }
+  }
+
+  function canAnimate() {
+    return context && maskContext && !reducedMotion.matches && !forcedColors.matches && !document.hidden;
+  }
+
+  function movingScopes(getScopes) {
+    return getScopes().filter((node) => node?.getClientRects().length);
+  }
+
+  function beginPhase(phase, scopes, request, center) {
+    const dots = snapshot(scopes);
+    if (!dots.length) return false;
+    transition = {phase, scopes, request, center, dots, started: performance.now(), inert: []};
+    for (const node of scopes) {
+      node.dataset.particleMotion = phase;
+      if (phase === "out" && !node.inert) {
+        node.inert = true;
+        transition.inert.push(node);
+      }
+    }
+    schedule();
+    return true;
+  }
+
+  function releasePhase() {
+    const completed = transition;
+    transition = undefined;
+    for (const node of completed.scopes) delete node.dataset.particleMotion;
+    for (const node of completed.inert) node.inert = false;
+    return completed;
+  }
+
+  function arrive(request, center) {
+    request.update();
+    dirty = true;
+    const next = movingScopes(request.incoming);
+    if (!beginPhase("in", next, request, center ?? request.anchor(ratio))) runQueued();
+  }
+
+  function runQueued() {
+    if (!queued) return;
+    const next = queued;
+    queued = undefined;
+    exchange(next);
+  }
+
+  function advance() {
+    const completed = releasePhase();
+    if (completed.phase === "in") {
+      runQueued();
+      return;
+    }
+    let request = completed.request;
+    if (queued) {
+      const scopes = movingScopes(queued.outgoing);
+      if (scopes.length === completed.scopes.length && scopes.every((node) => completed.scopes.includes(node))) {
+        request = queued;
+        queued = undefined;
+      }
+    }
+    arrive(request, completed.center);
+  }
+
+  function settle() {
+    const completed = releasePhase();
+    if (completed.phase === "out") completed.request.update();
+    if (queued) {
+      queued.update();
+      queued = undefined;
+    }
+    invalidate();
+  }
+
+  function invalidate() {
+    dirty = true;
+    schedule();
+  }
+
+  function exchange(request) {
+    if (!canAnimate()) {
+      if (transition) settle();
+      request.update();
+      invalidate();
+      return;
+    }
+    if (transition) {
+      queued = request;
+      return;
+    }
+    if (dirty) sample();
+    const scopes = movingScopes(request.outgoing);
+    const center = request.anchor(ratio);
+    if (!beginPhase("out", scopes, request, center)) arrive(request);
+  }
+
+  new MutationObserver(invalidate).observe(document.querySelector("main"), {
+    subtree: true, childList: true, characterData: true, attributes: true,
+    attributeFilter: ["hidden", "disabled", "data-active", "data-controls-hidden", "aria-expanded", "aria-pressed"],
+  });
+  addEventListener("resize", invalidate, {passive: true});
+  addEventListener("scroll", invalidate, {capture: true, passive: true});
+  forcedColors.addEventListener("change", invalidate);
+  reducedMotion.addEventListener("change", invalidate);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && transition) settle();
+  });
+  document.fonts.ready.then(invalidate);
+  invalidate();
+  return {exchange, registerMark: (node, dots) => marks.set(node, dots)};
+}

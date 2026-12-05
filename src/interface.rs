@@ -1,0 +1,2207 @@
+use std::f32::consts::{PI, TAU};
+
+use windows::core::Result;
+
+use crate::official::ReleaseStatus;
+use crate::render::ProjectedStar;
+
+#[path = "interface_documents.rs"]
+mod interface_documents;
+#[path = "interface_font.rs"]
+mod interface_font;
+#[path = "interface_motion.rs"]
+mod interface_motion;
+
+use interface_documents::document;
+
+use interface_font::ParticleFont;
+
+const TEXT: [f32; 3] = [0.99, 0.97, 0.92];
+const SECONDARY: [f32; 3] = [0.74, 0.76, 0.75];
+const ACCENT: [f32; 3] = [0.98, 0.81, 0.59];
+const BORDER: [f32; 3] = [0.28, 0.29, 0.28];
+const GUIDE_STEP_TIME: f64 = 10.0;
+const TRANSITION_TIME: f64 = 0.68;
+const MENU_TRAVEL_TIME: f32 = 0.56;
+const CAPTION: f32 = 51.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum UiLink {
+    Documentation,
+    Website,
+    Community,
+    Github,
+    Store,
+    Privacy,
+    Terms,
+    License,
+}
+
+impl UiLink {
+    const ALL: [Self; 8] = [
+        Self::Documentation,
+        Self::Website,
+        Self::Community,
+        Self::Github,
+        Self::Privacy,
+        Self::Terms,
+        Self::License,
+        Self::Store,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Documentation => "Documentation",
+            Self::Website => "Live PixShell",
+            Self::Community => "Community",
+            Self::Github => "Project on GitHub",
+            Self::Store => "Support on Store",
+            Self::Privacy => "Privacy",
+            Self::Terms => "Terms",
+            Self::License => "License",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum UiAction {
+    Minimize,
+    ToggleMaximize,
+    Close,
+    ToggleControls,
+    ToggleMenu,
+    Flight,
+    Guide,
+    Keyboard,
+    About,
+    ToggleJourney,
+    Slower,
+    Faster,
+    Reset,
+    ReplayGuide,
+    PauseGuide,
+    PreviousGuide,
+    NextGuide,
+    SkipGuide,
+    PreviousBindings,
+    NextBindings,
+    Rebind(usize),
+    ResetBindings,
+    Open(UiLink),
+    Back,
+    PreviousDocument,
+    NextDocument,
+    ReturnNative,
+    OpenWebPolicies,
+    OpenWebsiteInBrowser,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum UiCommand {
+    Minimize,
+    ToggleMaximize,
+    Close,
+    ToggleControls,
+    ToggleJourney,
+    Slower,
+    Faster,
+    Reset,
+    Rebind(usize),
+    ResetBindings,
+    OpenLive,
+    OpenCommunity,
+    OpenGithub,
+    OpenStore,
+    ReturnNative,
+    OpenWebPolicies,
+    OpenWebsiteInBrowser,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct UiDocument {
+    pub(crate) title: String,
+    pub(crate) lines: Vec<String>,
+    pub(crate) web_policies: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct UiStatus {
+    pub(crate) journey_active: bool,
+    pub(crate) speed_label: String,
+    pub(crate) maximized: bool,
+    pub(crate) bindings: Vec<(String, String)>,
+    pub(crate) rebind: Option<usize>,
+    pub(crate) notice: Option<String>,
+    pub(crate) live: bool,
+    pub(crate) live_failed: bool,
+    pub(crate) live_controls_ready: bool,
+    pub(crate) release: ReleaseStatus,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct UiRect {
+    pub(crate) left: f32,
+    pub(crate) top: f32,
+    pub(crate) right: f32,
+    pub(crate) bottom: f32,
+}
+
+impl UiRect {
+    fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            left: x,
+            top: y,
+            right: x + width,
+            bottom: y + height,
+        }
+    }
+
+    fn scaled(self, scale: f32) -> Self {
+        Self::new(
+            self.left * scale,
+            self.top * scale,
+            self.width() * scale,
+            self.height() * scale,
+        )
+    }
+
+    pub(crate) fn contains(self, [x, y]: [f32; 2]) -> bool {
+        self.left <= x && x < self.right && self.top <= y && y < self.bottom
+    }
+
+    fn width(self) -> f32 {
+        self.right - self.left
+    }
+    fn height(self) -> f32 {
+        self.bottom - self.top
+    }
+    fn center(self) -> [f32; 2] {
+        [
+            self.left + self.width() * 0.5,
+            self.top + self.height() * 0.5,
+        ]
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UiControl {
+    pub(crate) action: UiAction,
+    pub(crate) label: String,
+    pub(crate) rect: UiRect,
+    design: ControlDesign,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ControlDesign {
+    Caption,
+    Radial,
+    Rail,
+    Button,
+    Primary,
+    Binding,
+    Link,
+}
+
+pub(crate) struct UiLayout {
+    pub(crate) controls: Vec<UiControl>,
+    moving_controls: Vec<UiControl>,
+    view: View,
+    pub(crate) description: String,
+    pub(crate) live_bounds: Option<UiRect>,
+    scale: f32,
+    extent: [f32; 2],
+    caption: UiRect,
+    panel: Option<UiRect>,
+    dial: [f32; 2],
+    visible_rows: usize,
+    document_lines: Vec<String>,
+}
+
+impl UiLayout {
+    pub(crate) fn action_at(&self, point: [f32; 2]) -> Option<UiAction> {
+        self.controls
+            .iter()
+            .rev()
+            .find(|control| control.rect.contains(point))
+            .map(|control| control.action)
+    }
+
+    pub(crate) fn is_title_drag(&self, point: [f32; 2]) -> bool {
+        self.caption.contains(point) && self.action_at(point).is_none()
+    }
+
+    pub(crate) fn contains_panel(&self, point: [f32; 2]) -> bool {
+        self.caption.contains(point)
+            || (self.moving_controls.is_empty()
+                && self.panel.is_some_and(|panel| panel.contains(point)))
+            || self.action_at(point).is_some()
+    }
+
+    fn change(
+        &mut self,
+        action: UiAction,
+        label: impl Into<String>,
+        rect: UiRect,
+        design: ControlDesign,
+    ) {
+        self.controls.push(UiControl {
+            action,
+            label: label.into(),
+            rect: rect.scaled(self.scale),
+            design,
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Flight,
+    Guide,
+    Keyboard,
+    About,
+    Document(UiLink),
+}
+
+impl Page {
+    const fn action(self) -> UiAction {
+        match self {
+            Self::Flight => UiAction::Flight,
+            Self::Guide => UiAction::Guide,
+            Self::Keyboard => UiAction::Keyboard,
+            Self::About | Self::Document(_) => UiAction::About,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct View {
+    page: Page,
+    index: usize,
+}
+
+impl View {
+    const fn new(page: Page, index: usize) -> Self {
+        Self { page, index }
+    }
+}
+
+struct GuideStep {
+    title: &'static str,
+    body: &'static str,
+    highlight: Option<UiAction>,
+}
+
+const GUIDE: &[GuideStep] = &[
+    GuideStep {
+        title: "Flight through deep space",
+        body: "The journey curves through newly generated regions. The guide loops while it is open. Pause it or step through the tour at your own pace.",
+        highlight: None,
+    },
+    GuideStep {
+        title: "Take the controls",
+        body: "Use W and S to move forward or back, and A and D to move sideways. Steering or moving takes over from the automated journey.",
+        highlight: Some(UiAction::Flight),
+    },
+    GuideStep {
+        title: "Explore at your pace",
+        body: "Open Flight to start or stop the journey. Choose a slower or faster speed, or use Return home to reset position and orientation.",
+        highlight: Some(UiAction::Flight),
+    },
+    GuideStep {
+        title: "Look in any direction",
+        body: "Use the arrows or hold the right mouse button and move the mouse to look around. Q and E change height. Z and C roll the view.",
+        highlight: Some(UiAction::Flight),
+    },
+    GuideStep {
+        title: "Travel between galaxies",
+        body: "Hold Shift while moving to boost. Hold Ctrl for long-range cruise. Combine them for the fastest manual travel. J toggles the journey.",
+        highlight: Some(UiAction::Flight),
+    },
+    GuideStep {
+        title: "Read the deep field",
+        body: "Distant stars renew as you fly. Glowing arms and darker dust lanes come into view on close passes. Nearby light curves away from the flight path.",
+        highlight: None,
+    },
+    GuideStep {
+        title: "Make the controls yours",
+        body: "Open Keys to change a shortcut. Select a command, then press the key you want to use. Press Tab to move through the particle controls.",
+        highlight: Some(UiAction::Keyboard),
+    },
+    GuideStep {
+        title: "Arrange your view",
+        body: "Drag the title bar to move the window, or drag an edge to resize it. The title bar controls minimize, maximize, or close the view.",
+        highlight: Some(UiAction::ToggleMaximize),
+    },
+    GuideStep {
+        title: "Watch without controls",
+        body: "Use the particle button beside Minimize to hide the menus and guide, or show them again. The journey keeps going while you watch.",
+        highlight: Some(UiAction::ToggleControls),
+    },
+    GuideStep {
+        title: "Read the flight manual",
+        body: "About opens documentation for the camera, render modes, shortcuts, and accessibility. You can also read Privacy, Terms, and License there.",
+        highlight: Some(UiAction::About),
+    },
+    GuideStep {
+        title: "Choose a renderer",
+        body: "PixShell for Windows starts in Direct3D mode. Launch with --mode cpu to select software rendering. About explains both and links to the web edition.",
+        highlight: Some(UiAction::About),
+    },
+    GuideStep {
+        title: "Continue the journey",
+        body: "About shows the web edition's release status. Live PixShell opens in this window. Select Return to PixShell to resume your flight here.",
+        highlight: Some(UiAction::About),
+    },
+];
+
+#[derive(Clone, Copy)]
+struct Transition {
+    target: View,
+    openness: f32,
+    collapsing: bool,
+    after: AfterCollapse,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterCollapse {
+    ShowView,
+    RestartGuide,
+    Command(UiCommand),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveMenu {
+    Native,
+    Collapsing,
+    Covered,
+}
+
+pub(crate) struct Interface {
+    font: ParticleFont,
+    view: View,
+    document: Option<UiDocument>,
+    transition: Option<Transition>,
+    expanded: bool,
+    opening: f32,
+    motion_enabled: bool,
+    live_menu: LiveMenu,
+    ready_command: Option<UiCommand>,
+    pointer: Option<[f32; 2]>,
+    focused: Option<UiAction>,
+    guide_step: usize,
+    guide_clock_step: usize,
+    guide_seconds: f64,
+    guide_playing: bool,
+    binding_start: usize,
+    binding_rows: usize,
+    binding_last_start: usize,
+    document_last_page: usize,
+}
+
+impl Interface {
+    pub(crate) fn new() -> Self {
+        Self {
+            font: ParticleFont::default(),
+            view: View::new(Page::Guide, 0),
+            document: None,
+            transition: None,
+            expanded: true,
+            opening: 1.0,
+            motion_enabled: true,
+            live_menu: LiveMenu::Native,
+            ready_command: None,
+            pointer: None,
+            focused: None,
+            guide_step: 0,
+            guide_clock_step: 0,
+            guide_seconds: 0.0,
+            guide_playing: true,
+            binding_start: 0,
+            binding_rows: 6,
+            binding_last_start: 0,
+            document_last_page: 0,
+        }
+    }
+
+    pub(crate) fn tick(&mut self, dt: f64) {
+        let dt = dt.clamp(0.0, 0.2);
+        let visible = self.expanded && self.live_menu == LiveMenu::Native;
+        if self.motion_enabled {
+            let direction = if visible { 1.0 } else { -1.0 };
+            self.opening =
+                (self.opening + direction * dt as f32 / MENU_TRAVEL_TIME).clamp(0.0, 1.0);
+        } else {
+            self.opening = if visible { 1.0 } else { 0.0 };
+        }
+        if let Some(mut transition) = self.transition.take() {
+            let progress = (dt / (TRANSITION_TIME * 0.5)) as f32;
+            if transition.collapsing && progress >= transition.openness {
+                self.present(transition.target, transition.after);
+                transition.openness = (progress - transition.openness).min(1.0);
+                transition.collapsing = false;
+            } else if transition.collapsing {
+                transition.openness -= progress;
+            } else {
+                transition.openness = (transition.openness + progress).min(1.0);
+            }
+            self.transition =
+                (transition.collapsing || transition.openness < 1.0).then_some(transition);
+        }
+        if self.live_menu == LiveMenu::Collapsing && self.opening == 0.0 {
+            self.live_menu = LiveMenu::Covered;
+            self.ready_command = Some(UiCommand::OpenLive);
+            self.transition = None;
+        }
+        if self.view.page == Page::Guide
+            && visible
+            && self.guide_playing
+            && self.transition.is_none()
+        {
+            self.guide_seconds += dt;
+            if self.guide_seconds >= GUIDE_STEP_TIME {
+                let next = (self.guide_step + 1) % GUIDE.len();
+                self.set_guide_step(next);
+            }
+        }
+    }
+
+    pub(crate) fn set_motion_enabled(&mut self, enabled: bool) {
+        self.motion_enabled = enabled;
+        if !enabled {
+            if let Some(transition) = self.transition.take()
+                && transition.collapsing
+            {
+                self.present(transition.target, transition.after);
+            }
+            if self.live_menu == LiveMenu::Collapsing {
+                self.live_menu = LiveMenu::Covered;
+                self.ready_command = Some(UiCommand::OpenLive);
+            }
+            self.opening = if self.expanded && self.live_menu == LiveMenu::Native {
+                1.0
+            } else {
+                0.0
+            };
+        }
+    }
+
+    pub(crate) fn take_command(&mut self) -> Option<UiCommand> {
+        self.ready_command.take()
+    }
+
+    pub(crate) fn return_from_live(&mut self) {
+        self.live_menu = LiveMenu::Native;
+        self.opening = if self.motion_enabled || !self.expanded {
+            0.0
+        } else {
+            1.0
+        };
+        self.focused = Some(UiAction::ToggleControls);
+    }
+
+    pub(crate) fn set_pointer(&mut self, pointer: Option<[f32; 2]>) {
+        self.pointer = pointer;
+    }
+
+    pub(crate) fn focus_next(&mut self, layout: &UiLayout, reverse: bool) {
+        let count = layout.controls.len();
+        if count == 0 {
+            return;
+        }
+        let current = layout
+            .controls
+            .iter()
+            .position(|control| Some(control.action) == self.focused);
+        let current = current.unwrap_or(if reverse { 0 } else { count - 1 });
+        self.focused = (1..=count)
+            .map(|offset| {
+                let index = if reverse {
+                    (current + count - offset) % count
+                } else {
+                    (current + offset) % count
+                };
+                &layout.controls[index]
+            })
+            .find(|control| self.control_is_available(layout, control))
+            .map(|control| control.action);
+    }
+
+    pub(crate) fn focused_action(&self, layout: &UiLayout) -> Option<UiAction> {
+        self.focused
+            .filter(|&action| self.action_is_available(layout, action))
+    }
+
+    pub(crate) fn set_focus(&mut self, action: Option<UiAction>) {
+        self.focused = action;
+    }
+
+    pub(crate) fn focus_control(&mut self, layout: &UiLayout, action: Option<UiAction>) {
+        self.set_focus(action.filter(|&action| self.action_is_available(layout, action)));
+    }
+
+    pub(crate) fn action_is_available(&self, layout: &UiLayout, action: UiAction) -> bool {
+        layout
+            .controls
+            .iter()
+            .any(|control| control.action == action && self.control_is_available(layout, control))
+    }
+
+    fn control_is_available(&self, layout: &UiLayout, control: &UiControl) -> bool {
+        let menu_visible =
+            self.expanded && self.opening == 1.0 && self.live_menu == LiveMenu::Native;
+        match control.design {
+            ControlDesign::Caption | ControlDesign::Rail => true,
+            ControlDesign::Radial => menu_visible,
+            _ => menu_visible && self.transition.is_none() && layout.view == self.view,
+        }
+    }
+
+    pub(crate) fn activate(&mut self, action: UiAction) -> Option<UiCommand> {
+        match action {
+            UiAction::Minimize => return Some(UiCommand::Minimize),
+            UiAction::ToggleMaximize => return Some(UiCommand::ToggleMaximize),
+            UiAction::Close => return Some(UiCommand::Close),
+            UiAction::ToggleControls => return Some(UiCommand::ToggleControls),
+            UiAction::ToggleMenu => {
+                self.live_menu = LiveMenu::Native;
+                self.expanded = !self.expanded;
+                if self.ready_command == Some(UiCommand::OpenLive) {
+                    self.ready_command = None;
+                }
+                if let Some(transition) = &mut self.transition
+                    && matches!(transition.after, AfterCollapse::Command(_))
+                {
+                    transition.after = AfterCollapse::ShowView;
+                }
+            }
+            UiAction::Flight => self.navigate(Page::Flight),
+            UiAction::Guide => self.navigate(Page::Guide),
+            UiAction::Keyboard => self.navigate(Page::Keyboard),
+            UiAction::About | UiAction::Back => self.navigate(Page::About),
+            UiAction::ToggleJourney => return Some(UiCommand::ToggleJourney),
+            UiAction::Slower => return Some(UiCommand::Slower),
+            UiAction::Faster => return Some(UiCommand::Faster),
+            UiAction::Reset => return Some(UiCommand::Reset),
+            UiAction::ReplayGuide => {
+                self.guide_step = 0;
+                self.guide_playing = true;
+                self.stage(View::new(Page::Guide, 0), AfterCollapse::RestartGuide);
+            }
+            UiAction::PauseGuide => {
+                self.guide_playing = !self.guide_playing;
+                if self.guide_playing && self.guide_seconds >= GUIDE_STEP_TIME {
+                    self.guide_seconds = 0.0;
+                }
+            }
+            UiAction::PreviousGuide => {
+                self.set_guide_step((self.guide_step + GUIDE.len() - 1) % GUIDE.len())
+            }
+            UiAction::NextGuide => self.set_guide_step((self.guide_step + 1) % GUIDE.len()),
+            UiAction::SkipGuide => {
+                self.guide_playing = false;
+                self.navigate(Page::Flight);
+            }
+            UiAction::PreviousBindings => {
+                self.binding_start = self.binding_start.saturating_sub(self.binding_rows);
+                self.navigate(Page::Keyboard);
+            }
+            UiAction::NextBindings => {
+                self.binding_start = self
+                    .binding_start
+                    .saturating_add(self.binding_rows)
+                    .min(self.binding_last_start);
+                self.navigate(Page::Keyboard);
+            }
+            UiAction::Rebind(index) => return Some(UiCommand::Rebind(index)),
+            UiAction::ResetBindings => return Some(UiCommand::ResetBindings),
+            UiAction::Open(UiLink::Website) => {
+                self.live_menu = LiveMenu::Collapsing;
+                self.ready_command = None;
+                if let Some(transition) = &mut self.transition {
+                    transition.after = AfterCollapse::ShowView;
+                }
+            }
+            UiAction::Open(UiLink::Community) => self.open_external(UiCommand::OpenCommunity),
+            UiAction::Open(UiLink::Github) => self.open_external(UiCommand::OpenGithub),
+            UiAction::Open(UiLink::Store) => self.open_external(UiCommand::OpenStore),
+            UiAction::Open(link) => {
+                self.stage(View::new(Page::Document(link), 0), AfterCollapse::ShowView);
+            }
+            UiAction::PreviousDocument => self.step_document(false),
+            UiAction::NextDocument => self.step_document(true),
+            UiAction::ReturnNative => return Some(UiCommand::ReturnNative),
+            UiAction::OpenWebPolicies => self.open_external(UiCommand::OpenWebPolicies),
+            UiAction::OpenWebsiteInBrowser => return Some(UiCommand::OpenWebsiteInBrowser),
+        }
+        None
+    }
+
+    fn navigate(&mut self, target: Page) {
+        let index = match target {
+            Page::Guide => self.guide_step,
+            Page::Keyboard => self.binding_start,
+            _ => 0,
+        };
+        self.stage(View::new(target, index), AfterCollapse::ShowView);
+    }
+
+    fn set_guide_step(&mut self, index: usize) {
+        self.guide_step = index;
+        self.navigate(Page::Guide);
+    }
+
+    fn step_document(&mut self, forward: bool) {
+        let view = self
+            .transition
+            .map_or(self.view, |transition| transition.target);
+        if matches!(view.page, Page::Document(_)) {
+            let index = if forward {
+                view.index.saturating_add(1).min(self.document_last_page)
+            } else {
+                view.index.saturating_sub(1)
+            };
+            self.stage(View::new(view.page, index), AfterCollapse::ShowView);
+        }
+    }
+
+    fn open_external(&mut self, command: UiCommand) {
+        self.stage(self.view, AfterCollapse::Command(command));
+    }
+
+    fn stage(&mut self, target: View, after: AfterCollapse) {
+        self.live_menu = LiveMenu::Native;
+        self.ready_command = None;
+        self.expanded = true;
+        if !self.motion_enabled || self.opening == 0.0 {
+            self.transition = None;
+            self.present(target, after);
+            return;
+        }
+        let change = target != self.view || after != AfterCollapse::ShowView;
+        if let Some(transition) = &mut self.transition {
+            if transition.target != target
+                || transition.collapsing != change
+                || (change && transition.after != after)
+            {
+                transition.target = target;
+                transition.collapsing = change;
+                transition.after = after;
+            }
+        } else if change {
+            self.transition = Some(Transition {
+                target,
+                openness: 1.0,
+                collapsing: true,
+                after,
+            });
+        }
+    }
+
+    fn present(&mut self, target: View, after: AfterCollapse) {
+        if self.view.page != target.page {
+            self.document = match target.page {
+                Page::Document(link) => Some(document(link)),
+                _ => None,
+            };
+        }
+        if target.page == Page::Guide
+            && (self.guide_clock_step != target.index || after == AfterCollapse::RestartGuide)
+        {
+            self.guide_clock_step = target.index;
+            self.guide_seconds = 0.0;
+        }
+        self.view = target;
+        if let AfterCollapse::Command(command) = after {
+            self.ready_command = Some(command);
+        }
+    }
+
+    pub(crate) fn layout(
+        &mut self,
+        width: u32,
+        height: u32,
+        dpi: u32,
+        status: &UiStatus,
+    ) -> UiLayout {
+        let scale = (dpi.max(72) as f32 / 96.0).min((width as f32 / 480.0).max(0.65));
+        let [w, h] = [width as f32 / scale, height as f32 / scale];
+        let mut layout = UiLayout {
+            controls: Vec::new(),
+            moving_controls: Vec::new(),
+            view: self.view,
+            scale,
+            extent: [w, h],
+            description: self.description(status),
+            live_bounds: (status.live && status.release.verified() && !status.live_failed).then(
+                || UiRect::new(0.0, CAPTION + 1.0, w, (h - CAPTION - 1.0).max(0.0)).scaled(scale),
+            ),
+            caption: UiRect::new(0.0, 0.0, w, CAPTION).scaled(scale),
+            panel: None,
+            dial: [108.0, 183.0],
+            visible_rows: 0,
+            document_lines: Vec::new(),
+        };
+
+        if status.live {
+            layout.change(
+                UiAction::ReturnNative,
+                "Return to PixShell",
+                UiRect::new(148.0, 5.0, 147.0, 36.0),
+                ControlDesign::Rail,
+            );
+            if status.live_failed && status.release.verified() {
+                layout.change(
+                    UiAction::OpenWebsiteInBrowser,
+                    "Open website in browser",
+                    UiRect::new(w * 0.5 - 97.0, h * 0.5 + 65.0, 194.0, 38.0),
+                    ControlDesign::Rail,
+                );
+            }
+        } else if self.opening > 0.0 || (self.expanded && self.live_menu == LiveMenu::Native) {
+            layout.change(
+                UiAction::ToggleMenu,
+                "Hide navigation",
+                UiRect::new(layout.dial[0] - 25.0, layout.dial[1] - 25.0, 50.0, 50.0),
+                ControlDesign::Radial,
+            );
+            for (shift, action, label) in [
+                ([0.0, -70.0], UiAction::Guide, "Guide"),
+                ([70.0, 0.0], UiAction::Flight, "Flight"),
+                ([0.0, 70.0], UiAction::Keyboard, "Keys"),
+                ([-70.0, 0.0], UiAction::About, "About"),
+            ] {
+                layout.change(
+                    action,
+                    label,
+                    UiRect::new(
+                        layout.dial[0] + shift[0] - 29.0,
+                        layout.dial[1] + shift[1] - 26.0,
+                        58.0,
+                        52.0,
+                    ),
+                    ControlDesign::Radial,
+                );
+            }
+            let panel_start = layout.controls.len();
+            self.panel_layout(&mut layout, w, h, status);
+            if self.opening < 1.0 || !self.expanded || self.live_menu != LiveMenu::Native {
+                std::mem::swap(&mut layout.moving_controls, &mut layout.controls);
+            } else if self.transition.is_some() {
+                layout.moving_controls = layout.controls.split_off(panel_start);
+            }
+        }
+
+        let button_width = 48.0;
+        if !status.live || status.live_controls_ready {
+            layout.change(
+                UiAction::ToggleControls,
+                if status.live {
+                    "Toggle web controls"
+                } else if self.expanded {
+                    "Hide controls"
+                } else {
+                    "Show controls"
+                },
+                UiRect::new(w - 4.0 * button_width, 1.0, button_width, CAPTION - 2.0),
+                ControlDesign::Caption,
+            );
+        }
+        for (i, action, label) in [
+            (3, UiAction::Minimize, "Minimize"),
+            (
+                2,
+                UiAction::ToggleMaximize,
+                if status.maximized {
+                    "Restore window"
+                } else {
+                    "Maximize"
+                },
+            ),
+            (1, UiAction::Close, "Close"),
+        ] {
+            layout.change(
+                action,
+                label,
+                UiRect::new(
+                    w - i as f32 * button_width,
+                    1.0,
+                    button_width,
+                    CAPTION - 2.0,
+                ),
+                ControlDesign::Caption,
+            );
+        }
+        layout.view = self.view;
+        layout
+    }
+
+    fn description(&self, status: &UiStatus) -> String {
+        if status.live && !status.release.verified() {
+            return format!(
+                "{}. Select Return to PixShell to rejoin the journey.",
+                status.release.label()
+            );
+        }
+        if status.live && status.live_failed {
+            return "The embedded website is unavailable. Open it in your browser or select Return to PixShell.".to_string();
+        }
+        if status.live {
+            return "Live PixShell. Select Return to PixShell to rejoin the journey.".to_string();
+        }
+        if !self.expanded {
+            return "PixShell deep-space flight. Select Show controls to restore the menus."
+                .to_string();
+        }
+        let mut description = match self.view.page {
+            Page::Guide => format!(
+                "Flight guide step {} of {}. {}. {}",
+                self.view.index + 1,
+                GUIDE.len(),
+                GUIDE[self.view.index].title,
+                GUIDE[self.view.index].body
+            ),
+            Page::Flight => format!(
+                "Flight. {}. {}",
+                if status.journey_active {
+                    "Journey active"
+                } else {
+                    "Manual flight"
+                },
+                status.speed_label
+            ),
+            Page::Keyboard => "Keyboard shortcuts. Select a command to change its key.".to_string(),
+            Page::About => format!(
+                "About PixShell. Website, community, project, support, and policies. {}.",
+                status.release.label()
+            ),
+            Page::Document(_) => self.document.as_ref().map_or_else(
+                || "Information".to_string(),
+                |document| format!("{}. {}", document.title, document.lines.join(" ")),
+            ),
+        };
+        if matches!(self.view.page, Page::About | Page::Keyboard)
+            && let Some(notice) = &status.notice
+        {
+            description.push(' ');
+            description.push_str(notice);
+        }
+        description
+    }
+
+    fn panel_layout(&mut self, layout: &mut UiLayout, w: f32, h: f32, status: &UiStatus) {
+        let x = 223.0;
+        let y = 81.0;
+        let width = (w - x - 16.0).clamp(224.0, 480.0);
+        let inner = width - 40.0;
+        let left = x + 20.0;
+        let height = match self.view.page {
+            Page::Guide => 312.0,
+            Page::Flight => 282.0,
+            Page::About if inner >= 306.0 => 342.0,
+            Page::About => 445.0,
+            Page::Keyboard | Page::Document(_) => (h - y - 22.0).clamp(260.0, 472.0),
+        };
+        layout.panel = Some(UiRect::new(x, y, width, height).scaled(layout.scale));
+        let button = |layout: &mut UiLayout, x, y, width, action, label, design| {
+            layout.change(action, label, UiRect::new(x, y, width, 34.0), design);
+        };
+        let gap = 7.0;
+        match self.view.page {
+            Page::Guide => {
+                let btn = (inner - 3.0 * gap) / 4.0;
+                button(
+                    layout,
+                    x + width - 80.0,
+                    y + 11.0,
+                    60.0,
+                    UiAction::ReplayGuide,
+                    "Replay",
+                    ControlDesign::Button,
+                );
+                for (i, action, label) in [
+                    (0, UiAction::PreviousGuide, "Back"),
+                    (
+                        1,
+                        UiAction::PauseGuide,
+                        if self.guide_playing {
+                            "Pause"
+                        } else if width >= 300.0 {
+                            "Resume"
+                        } else {
+                            "Play"
+                        },
+                    ),
+                    (2, UiAction::NextGuide, "Next"),
+                    (3, UiAction::SkipGuide, "Skip"),
+                ] {
+                    button(
+                        layout,
+                        left + i as f32 * (btn + gap),
+                        y + height - 53.0,
+                        btn,
+                        action,
+                        label,
+                        if i == 2 {
+                            ControlDesign::Primary
+                        } else {
+                            ControlDesign::Button
+                        },
+                    );
+                }
+            }
+            Page::Flight => {
+                let btn = (inner - gap) / 2.0;
+                for (x, y, action, label) in [
+                    (left, y + 145.0, UiAction::Slower, "Slower"),
+                    (left + btn + gap, y + 145.0, UiAction::Faster, "Faster"),
+                    (
+                        left,
+                        y + 193.0,
+                        UiAction::ToggleJourney,
+                        if status.journey_active {
+                            "Stop journey"
+                        } else {
+                            "Start journey"
+                        },
+                    ),
+                    (left + btn + gap, y + 193.0, UiAction::Reset, "Return home"),
+                ] {
+                    button(
+                        layout,
+                        x,
+                        y,
+                        btn,
+                        action,
+                        label,
+                        if action == UiAction::ToggleJourney {
+                            ControlDesign::Primary
+                        } else {
+                            ControlDesign::Button
+                        },
+                    );
+                }
+            }
+            Page::Keyboard => {
+                self.binding_rows = ((height - 160.0) / 40.0).floor().clamp(2.0, 7.0) as usize;
+                self.binding_last_start =
+                    status.bindings.len().saturating_sub(1) / self.binding_rows * self.binding_rows;
+                let start = self.view.index.min(self.binding_last_start);
+                self.view.index = start;
+                self.binding_start = self.binding_start.min(self.binding_last_start);
+                let rows = status
+                    .bindings
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(self.binding_rows);
+                layout.visible_rows = rows.len();
+                for (row, (i, (name, key))) in rows.enumerate() {
+                    layout.change(
+                        UiAction::Rebind(i),
+                        format!("{name}, {key}"),
+                        UiRect::new(left, y + 107.0 + row as f32 * 40.0, inner, 35.0),
+                        ControlDesign::Binding,
+                    );
+                }
+                let btn = (inner - 2.0 * gap) / 3.0;
+                for (i, action, label, enabled) in [
+                    (0, UiAction::PreviousBindings, "Back", start > 0),
+                    (
+                        1,
+                        UiAction::NextBindings,
+                        "Next",
+                        start + self.binding_rows < status.bindings.len(),
+                    ),
+                    (
+                        2,
+                        UiAction::ResetBindings,
+                        "Reset",
+                        !status.bindings.is_empty(),
+                    ),
+                ] {
+                    if enabled {
+                        button(
+                            layout,
+                            left + i as f32 * (btn + gap),
+                            y + height - 49.0,
+                            btn,
+                            action,
+                            label,
+                            ControlDesign::Button,
+                        );
+                    }
+                }
+            }
+            Page::About => {
+                let wide = inner >= 306.0;
+                let width = if wide { (inner - gap) * 0.5 } else { inner };
+                for (index, link) in UiLink::ALL.into_iter().enumerate() {
+                    let [column, row] = if wide {
+                        [index % 2, index / 2]
+                    } else {
+                        [0, index]
+                    };
+                    button(
+                        layout,
+                        left + column as f32 * (width + gap),
+                        y + 104.0 + row as f32 * if wide { 43.0 } else { 34.0 },
+                        width,
+                        UiAction::Open(link),
+                        link.label(),
+                        ControlDesign::Link,
+                    );
+                }
+            }
+            Page::Document(_) => {
+                let has_web_policies = self
+                    .document
+                    .as_ref()
+                    .is_some_and(|document| document.web_policies);
+                let rows_height = if has_web_policies {
+                    height - 198.0
+                } else {
+                    height - 159.0
+                };
+                let rows = (rows_height / 22.0).floor().clamp(2.0, 14.0) as usize;
+                let paragraphs = self
+                    .document
+                    .as_ref()
+                    .map_or(&[][..], |doc| doc.lines.as_slice());
+                let mut pages = document_pages(paragraphs, inner, rows);
+                let last = pages.len() - 1;
+                self.document_last_page = last;
+                let index = self.view.index.min(last);
+                self.view.index = index;
+                layout.document_lines = pages.swap_remove(index);
+                let btn = (inner - 2.0 * gap) / 3.0;
+                if has_web_policies {
+                    button(
+                        layout,
+                        left,
+                        y + height - 91.0,
+                        inner,
+                        UiAction::OpenWebPolicies,
+                        "Read privacy notice online",
+                        ControlDesign::Link,
+                    );
+                }
+                for (i, action, label, enabled) in [
+                    (0, UiAction::Back, "About", true),
+                    (1, UiAction::PreviousDocument, "Back", index > 0),
+                    (2, UiAction::NextDocument, "Next", index < last),
+                ] {
+                    if enabled {
+                        button(
+                            layout,
+                            left + i as f32 * (btn + gap),
+                            y + height - 49.0,
+                            btn,
+                            action,
+                            label,
+                            ControlDesign::Button,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn draw(
+        &mut self,
+        layout: &UiLayout,
+        status: &UiStatus,
+        particles: &mut Vec<ProjectedStar>,
+    ) -> Result<()> {
+        let mut paint = Paint {
+            particles,
+            font: &mut self.font,
+            scale: layout.scale,
+            alpha: 1.0,
+        };
+        let caption_width = layout.caption.width() / layout.scale;
+        paint.line(
+            [16.0, CAPTION],
+            [caption_width - 16.0, CAPTION],
+            shade(BORDER, 0.62),
+            0.85,
+        );
+        paint.logo([29.0, 24.0], 11.0, TEXT);
+        paint.text([51.0, 8.0], "PixShell", 22.0, TEXT, true, false)?;
+        let dial = layout.dial;
+        let open = if status.live { 0.0 } else { self.opening };
+        let open_start = paint.particles.len();
+        let controls = layout.controls.iter().chain(&layout.moving_controls);
+        if open > 0.0 {
+            for quarter in 0..4 {
+                let angle = quarter as f32 * PI * 0.5 + 0.42;
+                paint.arc(dial, 70.0, angle, PI * 0.5 - 0.84, 0.78, BORDER);
+            }
+            for control in controls
+                .clone()
+                .filter(|control| control.design == ControlDesign::Radial)
+            {
+                let center = control.rect.center().map(|value| value / layout.scale);
+                let active = control.action == self.view.page.action();
+                let guided = self.view.page == Page::Guide
+                    && GUIDE[self.view.index].highlight == Some(control.action);
+                let hot = self
+                    .pointer
+                    .is_some_and(|point| control.rect.contains(point))
+                    || self.focused == Some(control.action);
+                let ink = if active || guided || hot {
+                    ACCENT
+                } else {
+                    TEXT
+                };
+                if control.action == UiAction::ToggleMenu {
+                    paint.logo(center, 12.0, ink);
+                    if hot {
+                        paint.arc(center, 18.0, PI * 0.15, PI * 1.7, 0.75, BORDER);
+                    }
+                    continue;
+                }
+                paint.nav_icon([center[0], center[1] - 8.0], control.action, ink);
+                paint.text(
+                    [center[0], center[1] + 4.0],
+                    &control.label,
+                    18.0,
+                    ink,
+                    true,
+                    true,
+                )?;
+                if active || hot {
+                    paint.point([center[0], center[1] - 22.0], 1.25, ink);
+                }
+            }
+            interface_motion::collapse(paint.particles, open_start, dial, paint.scale, open);
+        }
+        for control in &layout.controls {
+            let hovered = self
+                .pointer
+                .is_some_and(|point| control.rect.contains(point));
+            let focused = self.focused == Some(control.action);
+            let guided = self.view.page == Page::Guide
+                && self.expanded
+                && !status.live
+                && GUIDE[self.view.index].highlight == Some(control.action);
+            let center = control.rect.center().map(|value| value / layout.scale);
+            match control.design {
+                ControlDesign::Caption => {
+                    paint.caption_icon(
+                        center,
+                        control.action,
+                        hovered,
+                        focused || guided,
+                        if control.action == UiAction::ToggleControls {
+                            status.live || self.expanded
+                        } else {
+                            status.maximized
+                        },
+                    );
+                }
+                ControlDesign::Rail => {
+                    let rect = control.rect.scaled(1.0 / layout.scale);
+                    paint.corners(rect, 9.0, BORDER);
+                    let color = if hovered || focused { TEXT } else { ACCENT };
+                    paint.text(
+                        [center[0], rect.top + 10.0],
+                        &control.label,
+                        14.0,
+                        color,
+                        true,
+                        true,
+                    )?;
+                    if focused {
+                        paint.line(
+                            [rect.left + 9.0, rect.bottom - 5.0],
+                            [rect.right - 9.0, rect.bottom - 5.0],
+                            ACCENT,
+                            1.0,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if status.live {
+            if !status.release.verified() || status.live_failed || status.notice.is_some() {
+                let [width, height] = layout.extent;
+                let center = [width * 0.5, (height + CAPTION) * 0.5];
+                let title = if !status.release.verified() {
+                    status.release.label()
+                } else if status.live_failed {
+                    "The PixShell website could not load".into()
+                } else {
+                    "Opening Live PixShell".into()
+                };
+                let body = if status.live_failed && status.release.verified() {
+                    "Try opening it in your browser or return to PixShell."
+                } else {
+                    "Continue your journey in the desktop app."
+                };
+                paint.logo([center[0], center[1] - 68.0], 24.0, ACCENT);
+                for (i, line) in wrap(&title, width - 48.0, 29.0).into_iter().enumerate() {
+                    paint.text(
+                        [center[0], center[1] - 29.0 + i as f32 * 33.0],
+                        &line,
+                        29.0,
+                        TEXT,
+                        true,
+                        true,
+                    )?;
+                }
+                paint.text(
+                    [center[0], center[1] + 34.0],
+                    body,
+                    17.0,
+                    SECONDARY,
+                    false,
+                    true,
+                )?;
+            }
+            return Ok(());
+        }
+
+        let Some(panel) = layout.panel else {
+            return Ok(());
+        };
+        let panel = panel.scaled(1.0 / layout.scale);
+        let page_start = paint.particles.len();
+        let page_open = self
+            .transition
+            .map_or(open, |transition| open * transition.openness);
+        paint.line(
+            [panel.left + 20.0, panel.top],
+            [panel.right - 20.0, panel.top],
+            BORDER,
+            0.77,
+        );
+
+        let left = panel.left + 20.0;
+        let top = panel.top;
+        let width = panel.width() - 40.0;
+        match self.view.page {
+            Page::Guide => {
+                let place = format!("Guide  ·  {} / {}", self.view.index + 1, GUIDE.len());
+                paint.text([left, top + 18.0], &place, 15.0, ACCENT, true, false)?;
+                let step = &GUIDE[self.view.index];
+                let title = wrap(step.title, width, 27.0);
+                for (line, content) in title.iter().enumerate() {
+                    paint.text(
+                        [left, top + 49.0 + line as f32 * 31.0],
+                        content,
+                        27.0,
+                        TEXT,
+                        true,
+                        false,
+                    )?;
+                }
+                let body_top = top + 56.0 + title.len() as f32 * 31.0;
+                let body = wrap(step.body, width, 18.0);
+                for (line, content) in body.iter().take(6).enumerate() {
+                    paint.text(
+                        [left, body_top + line as f32 * 22.0],
+                        content,
+                        18.0,
+                        SECONDARY,
+                        true,
+                        false,
+                    )?;
+                }
+                let progress_y = panel.bottom - 72.0;
+                let d = width / GUIDE.len() as f32;
+                for i in 0..GUIDE.len() {
+                    let a = left + i as f32 * d;
+                    paint.line([a, progress_y], [a + d - 5.0, progress_y], BORDER, 1.4);
+                    let progress = if i < self.guide_step {
+                        1.0
+                    } else if i == self.guide_step {
+                        (self.guide_seconds / GUIDE_STEP_TIME).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
+                    if progress > 0.0 {
+                        paint.line(
+                            [a, progress_y],
+                            [a + (d - 5.0) * progress, progress_y],
+                            ACCENT,
+                            1.6,
+                        );
+                    }
+                }
+            }
+            Page::Flight => {
+                paint.text([left, top + 22.0], "Flight", 29.0, TEXT, true, false)?;
+                paint.point([left + 3.0, top + 89.0], 2.4, ACCENT);
+                paint.text(
+                    [left + 16.0, top + 76.0],
+                    if status.journey_active {
+                        "Journey active"
+                    } else {
+                        "Manual flight"
+                    },
+                    17.0,
+                    ACCENT,
+                    true,
+                    false,
+                )?;
+                paint.text(
+                    [left, top + 109.0],
+                    &status.speed_label,
+                    17.0,
+                    TEXT,
+                    false,
+                    false,
+                )?;
+            }
+            Page::Keyboard => {
+                paint.text(
+                    [left, top + 22.0],
+                    "Keyboard shortcuts",
+                    28.0,
+                    TEXT,
+                    true,
+                    false,
+                )?;
+                let status_text = if let Some(notice) = status.notice.as_deref() {
+                    notice
+                } else if status.rebind.is_some() {
+                    "Press a new key. Esc cancels."
+                } else {
+                    "Select a command to change its key."
+                };
+                for (line, row) in wrap(status_text, width, 14.0)
+                    .into_iter()
+                    .take(2)
+                    .enumerate()
+                {
+                    paint.text(
+                        [left, top + 62.0 + line as f32 * 17.0],
+                        &row,
+                        14.0,
+                        ACCENT,
+                        false,
+                        false,
+                    )?;
+                }
+                if layout.visible_rows > 0 {
+                    let page = format!(
+                        "{}–{} of {}",
+                        self.view.index + 1,
+                        self.view.index + layout.visible_rows,
+                        status.bindings.len()
+                    );
+                    paint.text(
+                        [left, panel.bottom - 84.0],
+                        &page,
+                        13.0,
+                        SECONDARY,
+                        false,
+                        false,
+                    )?;
+                }
+            }
+            Page::About => {
+                paint.text(
+                    [left, top + 22.0],
+                    "About PixShell",
+                    28.0,
+                    TEXT,
+                    true,
+                    false,
+                )?;
+                paint.text(
+                    [left, top + 66.0],
+                    &status.release.label(),
+                    15.0,
+                    SECONDARY,
+                    false,
+                    false,
+                )?;
+                if let Some(notice) = status.notice.as_deref() {
+                    for (line, row) in wrap(notice, width, 14.0).into_iter().take(2).enumerate() {
+                        paint.text(
+                            [left, panel.bottom - 56.0 + line as f32 * 17.0],
+                            &row,
+                            14.0,
+                            ACCENT,
+                            false,
+                            false,
+                        )?;
+                    }
+                }
+            }
+            Page::Document(_) => {
+                let title = self
+                    .document
+                    .as_ref()
+                    .map_or("Information", |document| document.title.as_str());
+                for (line, row) in wrap(title, width, 26.0).into_iter().take(2).enumerate() {
+                    paint.text(
+                        [left, top + 22.0 + line as f32 * 27.0],
+                        &row,
+                        26.0,
+                        TEXT,
+                        true,
+                        false,
+                    )?;
+                }
+                for (index, line) in layout.document_lines.iter().enumerate() {
+                    paint.text(
+                        [left, top + 95.0 + index as f32 * 22.0],
+                        line,
+                        17.0,
+                        SECONDARY,
+                        false,
+                        false,
+                    )?;
+                }
+            }
+        }
+        for control in controls {
+            if matches!(
+                control.design,
+                ControlDesign::Radial | ControlDesign::Caption | ControlDesign::Rail
+            ) {
+                continue;
+            }
+            let rect = control.rect.scaled(1.0 / layout.scale);
+            let hot = self
+                .pointer
+                .is_some_and(|point| control.rect.contains(point))
+                || self.focused == Some(control.action);
+            let button_ink = if hot || control.design == ControlDesign::Primary {
+                ACCENT
+            } else {
+                TEXT
+            };
+            let rail = if hot { ACCENT } else { shade(BORDER, 0.72) };
+            paint.line(
+                [rect.left + 6.0, rect.bottom - 3.0],
+                [rect.right - 6.0, rect.bottom - 3.0],
+                rail,
+                0.89,
+            );
+            match control.action {
+                UiAction::Rebind(index) => {
+                    if let Some((name, key)) = status.bindings.get(index) {
+                        let selecting = status.rebind == Some(index);
+                        paint.text(
+                            [rect.left + 11.0, rect.top + 6.0],
+                            name,
+                            if rect.width() < 240.0 { 13.0 } else { 15.0 },
+                            button_ink,
+                            false,
+                            false,
+                        )?;
+                        paint.text(
+                            [rect.right - 48.0, rect.top + 7.0],
+                            if selecting { "…" } else { key },
+                            14.0,
+                            if selecting { ACCENT } else { SECONDARY },
+                            true,
+                            true,
+                        )?;
+                    }
+                }
+                UiAction::Open(link) => {
+                    let external =
+                        matches!(link, UiLink::Community | UiLink::Github | UiLink::Store);
+                    paint.text(
+                        [rect.left + 12.0, rect.top + 6.0],
+                        &control.label,
+                        15.0,
+                        button_ink,
+                        true,
+                        false,
+                    )?;
+                    let p = [rect.right - 14.0, rect.top + 15.0];
+                    if external {
+                        paint.line(
+                            [p[0] - 4.0, p[1] + 3.0],
+                            [p[0] + 4.0, p[1] - 4.0],
+                            ACCENT,
+                            0.9,
+                        );
+                        paint.line(
+                            [p[0] - 1.0, p[1] - 4.0],
+                            [p[0] + 4.0, p[1] - 4.0],
+                            ACCENT,
+                            0.9,
+                        );
+                        paint.line(
+                            [p[0] + 4.0, p[1] - 4.0],
+                            [p[0] + 4.0, p[1] + 1.0],
+                            ACCENT,
+                            0.9,
+                        );
+                    } else {
+                        paint.line([p[0] - 3.0, p[1] - 4.0], p, SECONDARY, 0.8);
+                        paint.line(p, [p[0] - 3.0, p[1] + 4.0], SECONDARY, 0.8);
+                    }
+                }
+                _ => paint.text(
+                    [rect.center()[0], rect.top + 6.0],
+                    &control.label,
+                    if rect.width() < 68.0 { 14.0 } else { 16.0 },
+                    button_ink,
+                    true,
+                    true,
+                )?,
+            }
+        }
+        interface_motion::collapse(paint.particles, page_start, dial, paint.scale, page_open);
+        Ok(())
+    }
+}
+
+fn document_pages(paragraphs: &[String], width: f32, rows: usize) -> Vec<Vec<String>> {
+    let mut pages = vec![Vec::new()];
+    for paragraph in paragraphs {
+        let lines = wrap(paragraph, width, 17.0);
+        for chunk in lines.chunks(rows) {
+            let page = pages.last_mut().expect("There is always a document page");
+            if page.is_empty() {
+                page.extend_from_slice(chunk);
+            } else if page.len() + 1 + chunk.len() <= rows {
+                page.push(String::new());
+                page.extend_from_slice(chunk);
+            } else {
+                pages.push(chunk.to_vec());
+            }
+        }
+    }
+    pages
+}
+
+fn wrap(text: &str, width: f32, em: f32) -> Vec<String> {
+    let target = (width / (em * 0.51)).max(12.0) as usize;
+    let mut lines = vec![String::new()];
+    for word in text.split_whitespace() {
+        let row = lines.last_mut().expect("Paragraph has a line");
+        if row.is_empty() || row.chars().count() + word.chars().count() < target {
+            if !row.is_empty() {
+                row.push(' ');
+            }
+            row.push_str(word);
+        } else {
+            lines.push(word.to_string());
+        }
+    }
+    lines
+}
+
+fn shade(color: [f32; 3], brightness: f32) -> [f32; 3] {
+    color.map(|channel| channel * brightness)
+}
+
+struct Paint<'a> {
+    particles: &'a mut Vec<ProjectedStar>,
+    font: &'a mut ParticleFont,
+    scale: f32,
+    alpha: f32,
+}
+
+impl Paint<'_> {
+    fn corners(&mut self, rect: UiRect, length: f32, color: [f32; 3]) {
+        for (x, sx) in [(rect.left, 1.0), (rect.right, -1.0)] {
+            for (y, sy) in [(rect.top, 1.0), (rect.bottom, -1.0)] {
+                self.line([x + sx * 2.0, y], [x + sx * length, y], color, 1.0);
+                self.line([x, y + sy * 2.0], [x, y + sy * length], color, 1.0);
+            }
+        }
+    }
+
+    fn point(&mut self, center: [f32; 2], radius: f32, color: [f32; 3]) {
+        self.particles.push(ProjectedStar::gaussian(
+            center.map(|value| value * self.scale),
+            [radius * 0.65 * self.scale; 2],
+            shade(color, self.alpha),
+        ));
+    }
+
+    fn line(&mut self, start: [f32; 2], end: [f32; 2], color: [f32; 3], radius: f32) {
+        let delta = [end[0] - start[0], end[1] - start[1]];
+        let steps = ((delta[0].hypot(delta[1]) / (radius * 2.5)).ceil() as usize).max(1);
+        for sample in 0..=steps {
+            let t = sample as f32 / steps as f32;
+            self.point(
+                [start[0] + delta[0] * t, start[1] + delta[1] * t],
+                radius,
+                color,
+            );
+        }
+    }
+
+    fn arc(
+        &mut self,
+        center: [f32; 2],
+        radius: f32,
+        start: f32,
+        sweep: f32,
+        size: f32,
+        color: [f32; 3],
+    ) {
+        let steps = ((radius * sweep.abs() / (size * 2.4)).ceil() as usize).max(1);
+        for index in 0..steps {
+            let angle = start + sweep * index as f32 / steps as f32;
+            self.point(
+                [
+                    center[0] + radius * angle.cos(),
+                    center[1] + radius * angle.sin(),
+                ],
+                size,
+                color,
+            );
+        }
+    }
+
+    fn text(
+        &mut self,
+        position: [f32; 2],
+        text: &str,
+        height: f32,
+        color: [f32; 3],
+        strong: bool,
+        centered: bool,
+    ) -> Result<()> {
+        if text.is_empty() || self.alpha <= 0.01 {
+            return Ok(());
+        }
+        let em = (height * self.scale).round().max(1.0) as u16;
+        let (samples, width) = self.font.samples(text, em, strong)?;
+        let x = (position[0] * self.scale - if centered { width * 0.5 } else { 0.0 }).round();
+        let y = (position[1] * self.scale).round();
+        let ink = shade(color, self.alpha);
+        let radius = if em < 17 { 0.42 } else { 0.46 };
+        self.particles
+            .extend(samples.iter().map(|&(dx, dy, coverage)| {
+                ProjectedStar::gaussian([x + dx, y + dy], [radius; 2], shade(ink, coverage))
+            }));
+        Ok(())
+    }
+
+    fn logo(&mut self, center: [f32; 2], radius: f32, color: [f32; 3]) {
+        self.arc(center, radius * 0.61, 0.0, TAU, 0.82, shade(color, 0.55));
+        for i in 0..18 {
+            let angle = TAU * i as f32 / 18.0;
+            let sx = radius * angle.cos();
+            let sy = radius * 0.39 * angle.sin();
+            self.point(
+                [
+                    center[0] + 0.8 * sx + 0.6 * sy,
+                    center[1] - 0.6 * sx + 0.8 * sy,
+                ],
+                if i == 2 { 2.1 } else { 1.04 },
+                color,
+            );
+        }
+        self.point(center, 2.0, TEXT);
+    }
+
+    fn caption_icon(
+        &mut self,
+        center: [f32; 2],
+        action: UiAction,
+        hovered: bool,
+        focused: bool,
+        toggled: bool,
+    ) {
+        let [x, y] = center;
+        let ink = if action == UiAction::Close && hovered {
+            [1.0, 0.21, 0.23]
+        } else if hovered || focused {
+            ACCENT
+        } else {
+            TEXT
+        };
+        if hovered || focused {
+            self.corners(UiRect::new(x - 15.0, y - 14.0, 30.0, 28.0), 6.0, ink);
+        }
+        if focused {
+            self.arc(center, 15.0, 0.0, TAU, 0.85, ACCENT);
+        }
+        match action {
+            UiAction::ToggleControls => {
+                for dy in [-6.0, 0.0, 6.0] {
+                    self.line([x - 7.0, y + dy], [x + 7.0, y + dy], ink, 0.92);
+                }
+                if !toggled {
+                    self.line([x - 7.0, y + 8.0], [x + 7.0, y - 8.0], ACCENT, 0.92);
+                }
+            }
+            UiAction::Minimize => self.line([x - 6.0, y + 3.0], [x + 6.0, y + 3.0], ink, 1.0),
+            UiAction::ToggleMaximize => {
+                self.square([x - 6.0, y - 6.0], [x + 6.0, y + 6.0], ink);
+                if toggled {
+                    self.line([x - 2.0, y - 9.0], [x + 9.0, y - 9.0], ink, 0.9);
+                    self.line([x + 9.0, y - 9.0], [x + 9.0, y + 2.0], ink, 0.9);
+                }
+            }
+            UiAction::Close => {
+                self.line([x - 5.0, y - 5.0], [x + 5.0, y + 5.0], ink, 1.0);
+                self.line([x + 5.0, y - 5.0], [x - 5.0, y + 5.0], ink, 1.0);
+            }
+            _ => {}
+        }
+    }
+
+    fn square(&mut self, start: [f32; 2], end: [f32; 2], color: [f32; 3]) {
+        let points = [start, [end[0], start[1]], end, [start[0], end[1]], start];
+        for side in points.windows(2) {
+            self.line(side[0], side[1], color, 0.91);
+        }
+    }
+
+    fn nav_icon(&mut self, center: [f32; 2], action: UiAction, color: [f32; 3]) {
+        let [x, y] = center;
+        match action {
+            UiAction::Guide => {
+                self.arc(center, 7.1, 0.0, TAU, 0.92, color);
+                self.line([x - 4.0, y + 4.0], [x + 4.0, y - 4.0], color, 1.1);
+                self.point([x + 3.0, y - 3.0], 1.7, TEXT);
+            }
+            UiAction::Flight => {
+                let path = [
+                    [x - 6.0, y + 5.0],
+                    [x + 7.0, y - 6.0],
+                    [x + 3.0, y + 8.0],
+                    [x, y + 2.0],
+                    [x - 6.0, y + 5.0],
+                ];
+                for edge in path.windows(2) {
+                    self.line(edge[0], edge[1], color, 0.9);
+                }
+            }
+            UiAction::Keyboard => {
+                self.square([x - 8.0, y - 5.0], [x + 8.0, y + 5.0], color);
+                for i in -1..=1 {
+                    self.point([x + i as f32 * 4.0, y - 1.7], 1.0, color);
+                }
+                self.line([x - 3.0, y + 2.0], [x + 3.0, y + 2.0], color, 0.9);
+            }
+            UiAction::About => {
+                self.arc(center, 7.2, 0.0, TAU, 0.93, color);
+                self.point([x, y - 3.0], 1.28, color);
+                self.line([x, y], [x, y + 4.0], color, 0.95);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn particle_controls_are_focusable_and_caption_buttons_exclude_drag() {
+        let mut interface = Interface::new();
+        let layout = interface.layout(1040, 690, 96, &UiStatus::default());
+        assert!(layout.is_title_drag([220.0, 22.0]));
+        assert_eq!(layout.action_at([1020.0, 22.0]), Some(UiAction::Close));
+        assert!(!layout.is_title_drag([1020.0, 22.0]));
+        interface.focus_next(&layout, false);
+        assert_eq!(
+            interface.focused_action(&layout),
+            Some(UiAction::ToggleMenu)
+        );
+        interface.focus_next(&layout, true);
+        assert_eq!(interface.focused_action(&layout), Some(UiAction::Close));
+    }
+
+    #[test]
+    fn guide_starts_pauses_and_replays_independently_of_flight() {
+        let mut ui = Interface::new();
+        assert!(ui.guide_playing);
+        for _ in 0..111 {
+            ui.tick(0.1);
+        }
+        assert_eq!(ui.guide_step, 1);
+        ui.activate(UiAction::PauseGuide);
+        let clock = ui.guide_seconds;
+        for _ in 0..20 {
+            ui.tick(0.1);
+        }
+        assert_eq!(ui.guide_seconds, clock);
+        ui.activate(UiAction::SkipGuide);
+        assert!(ui.expanded);
+        assert_eq!(ui.transition.unwrap().target.page, Page::Flight);
+        ui.activate(UiAction::ReplayGuide);
+        assert!(ui.expanded && ui.guide_playing);
+        assert_eq!(ui.guide_step, 0);
+    }
+
+    #[test]
+    fn the_guide_wraps_automatically_and_on_manual_steps() {
+        let mut ui = Interface::new();
+        ui.activate(UiAction::PreviousGuide);
+        assert_eq!(ui.guide_step, GUIDE.len() - 1);
+        ui.activate(UiAction::NextGuide);
+        assert_eq!(ui.guide_step, 0);
+        ui.activate(UiAction::PreviousGuide);
+        for _ in 0..4 {
+            ui.tick(0.2);
+        }
+        ui.guide_seconds = GUIDE_STEP_TIME - 0.1;
+        ui.tick(0.125);
+        assert_eq!(ui.guide_step, 0);
+        assert_eq!(ui.view.index, GUIDE.len() - 1);
+        assert!(ui.guide_playing);
+        for _ in 0..2 {
+            ui.tick(0.2);
+        }
+        assert_eq!(ui.view.index, 0);
+        assert_eq!(ui.guide_seconds, 0.0);
+    }
+
+    fn finish_transition(ui: &mut Interface) {
+        for _ in 0..4 {
+            ui.tick(0.2);
+        }
+    }
+
+    #[test]
+    fn guide_document_and_shortcut_pages_keep_the_outgoing_view_until_the_center() {
+        let mut ui = Interface::new();
+        let mut status = UiStatus::default();
+        ui.activate(UiAction::NextGuide);
+        ui.tick(0.19);
+        assert_eq!(ui.view, View::new(Page::Guide, 0));
+        ui.tick(0.2);
+        assert_eq!(ui.view, View::new(Page::Guide, 1));
+        finish_transition(&mut ui);
+        ui.activate(UiAction::ReplayGuide);
+        assert_eq!(ui.view.index, 1);
+        finish_transition(&mut ui);
+        assert_eq!(ui.view, View::new(Page::Guide, 0));
+
+        ui.activate(UiAction::About);
+        finish_transition(&mut ui);
+        ui.activate(UiAction::Open(UiLink::Documentation));
+        assert_eq!(ui.view.page, Page::About);
+        finish_transition(&mut ui);
+        let layout = ui.layout(840, 620, 96, &status);
+        let first = layout.document_lines;
+        assert!(
+            layout
+                .controls
+                .iter()
+                .any(|control| control.action == UiAction::NextDocument)
+        );
+        ui.activate(UiAction::NextDocument);
+        ui.tick(0.19);
+        assert_eq!(ui.layout(840, 620, 96, &status).document_lines, first);
+        ui.tick(0.2);
+        assert_ne!(ui.layout(840, 620, 96, &status).document_lines, first);
+        finish_transition(&mut ui);
+        ui.activate(UiAction::PreviousDocument);
+        finish_transition(&mut ui);
+        assert_eq!(ui.view.index, 0);
+        ui.activate(UiAction::Back);
+        assert_eq!(ui.view.page, Page::Document(UiLink::Documentation));
+        finish_transition(&mut ui);
+        assert_eq!(ui.view.page, Page::About);
+
+        status.bindings = (0..21)
+            .map(|row| (format!("Action {row}"), "K".into()))
+            .collect();
+        ui.activate(UiAction::Keyboard);
+        finish_transition(&mut ui);
+        assert!(
+            ui.layout(840, 620, 96, &status)
+                .controls
+                .iter()
+                .any(|control| control.action == UiAction::Rebind(0))
+        );
+        ui.activate(UiAction::NextBindings);
+        ui.tick(0.19);
+        assert!(
+            ui.layout(840, 620, 96, &status)
+                .moving_controls
+                .iter()
+                .any(|control| control.action == UiAction::Rebind(0))
+        );
+        finish_transition(&mut ui);
+        assert_eq!(ui.view.index, ui.binding_rows);
+        ui.activate(UiAction::PreviousBindings);
+        finish_transition(&mut ui);
+        assert_eq!(ui.view.index, 0);
+    }
+
+    #[test]
+    fn rapid_retargeting_and_reversal_keep_the_rendered_radius() {
+        let mut ui = Interface::new();
+        ui.activate(UiAction::Flight);
+        ui.tick(0.12);
+        let openness = ui.transition.unwrap().openness;
+        ui.activate(UiAction::About);
+        assert_eq!(ui.transition.unwrap().openness, openness);
+        assert_eq!(ui.view.page, Page::Guide);
+        ui.activate(UiAction::Guide);
+        assert_eq!(ui.transition.unwrap().openness, openness);
+        assert!(!ui.transition.unwrap().collapsing);
+        finish_transition(&mut ui);
+        assert_eq!(ui.view.page, Page::Guide);
+
+        ui.activate(UiAction::Flight);
+        for _ in 0..2 {
+            ui.tick(0.2);
+        }
+        assert_eq!(ui.view.page, Page::Flight);
+        let openness = ui.transition.unwrap().openness;
+        ui.activate(UiAction::Keyboard);
+        assert_eq!(ui.transition.unwrap().openness, openness);
+        assert!(ui.transition.unwrap().collapsing);
+        finish_transition(&mut ui);
+        assert_eq!(ui.view.page, Page::Keyboard);
+    }
+
+    #[test]
+    fn queued_input_from_an_old_layout_can_still_retarget_but_cannot_invoke_its_panel() {
+        let mut ui = Interface::new();
+        let status = UiStatus::default();
+        let guide = ui.layout(840, 620, 96, &status);
+        ui.focus_control(&guide, Some(UiAction::NextGuide));
+        ui.activate(UiAction::About);
+        assert_eq!(ui.focused_action(&guide), None);
+        assert!(!ui.action_is_available(&guide, UiAction::NextGuide));
+        assert!(!ui.action_is_available(&guide, UiAction::ReplayGuide));
+        assert!(ui.action_is_available(&guide, UiAction::Flight));
+        assert!(ui.action_is_available(&guide, UiAction::ToggleControls));
+        ui.focus_next(&guide, false);
+        assert!(ui.focused_action(&guide).is_some());
+
+        ui.set_motion_enabled(false);
+        assert_eq!(ui.view.page, Page::About);
+        assert!(!ui.action_is_available(&guide, UiAction::NextGuide));
+        ui.activate(UiAction::ToggleMenu);
+        assert!(!ui.action_is_available(&guide, UiAction::Flight));
+        assert!(ui.action_is_available(&guide, UiAction::ToggleControls));
+    }
+
+    #[test]
+    fn external_destinations_restore_their_own_panel_and_fire_once() {
+        let mut ui = Interface::new();
+        ui.activate(UiAction::About);
+        finish_transition(&mut ui);
+        for (link, command) in [
+            (UiLink::Community, UiCommand::OpenCommunity),
+            (UiLink::Github, UiCommand::OpenGithub),
+            (UiLink::Store, UiCommand::OpenStore),
+        ] {
+            ui.activate(UiAction::Open(link));
+            ui.tick(0.2);
+            assert_eq!(ui.take_command(), None);
+            ui.tick(0.2);
+            assert_eq!(ui.take_command(), Some(command));
+            finish_transition(&mut ui);
+            assert_eq!(ui.take_command(), None);
+            assert_eq!(ui.view.page, Page::About);
+        }
+        ui.activate(UiAction::Open(UiLink::Privacy));
+        finish_transition(&mut ui);
+        ui.activate(UiAction::OpenWebPolicies);
+        assert_eq!(ui.take_command(), None);
+        finish_transition(&mut ui);
+        assert_eq!(ui.take_command(), Some(UiCommand::OpenWebPolicies));
+        assert_eq!(ui.view.page, Page::Document(UiLink::Privacy));
+    }
+
+    #[test]
+    fn about_keeps_community_and_existing_links_accessible_in_a_narrow_window() {
+        let mut ui = Interface::new();
+        let status = UiStatus::default();
+        ui.activate(UiAction::About);
+        finish_transition(&mut ui);
+
+        let layout = ui.layout(480, 540, 96, &status);
+        let links: Vec<_> = layout
+            .controls
+            .iter()
+            .filter(|control| matches!(control.action, UiAction::Open(_)))
+            .collect();
+        assert_eq!(links.len(), UiLink::ALL.len());
+        assert!(links.iter().all(|control| {
+            control.rect.bottom < 540.0
+                && ui.action_is_available(&layout, control.action)
+                && layout.action_at(control.rect.center()) == Some(control.action)
+        }));
+        let community = links
+            .iter()
+            .find(|control| control.action == UiAction::Open(UiLink::Community))
+            .unwrap();
+        assert_eq!(community.label, "Community");
+        assert!(layout.description.contains("community"));
+    }
+
+    #[test]
+    fn live_opens_after_the_native_menu_collapses_and_returns_to_the_same_page() {
+        let mut ui = Interface::new();
+        let status = UiStatus::default();
+        ui.activate(UiAction::About);
+        finish_transition(&mut ui);
+        ui.activate(UiAction::Open(UiLink::Website));
+        ui.tick(0.2);
+        assert_eq!(ui.take_command(), None);
+        assert!(!ui.layout(840, 620, 96, &status).moving_controls.is_empty());
+        finish_transition(&mut ui);
+        assert_eq!(ui.take_command(), Some(UiCommand::OpenLive));
+        assert_eq!(ui.opening, 0.0);
+        ui.return_from_live();
+        ui.tick(0.2);
+        assert!(ui.opening > 0.0 && ui.opening < 1.0);
+        finish_transition(&mut ui);
+        assert_eq!(ui.view.page, Page::About);
+        assert_eq!(ui.opening, 1.0);
+        assert!(
+            ui.layout(840, 620, 96, &status)
+                .controls
+                .iter()
+                .any(|control| control.action == UiAction::Open(UiLink::Website))
+        );
+    }
+
+    #[test]
+    fn reduced_motion_commits_navigation_and_dispatches_pending_links_once() {
+        let mut ui = Interface::new();
+        ui.activate(UiAction::About);
+        ui.tick(0.12);
+        ui.set_motion_enabled(false);
+        assert_eq!(ui.view.page, Page::About);
+        assert!(ui.transition.is_none());
+        ui.activate(UiAction::Open(UiLink::Github));
+        assert_eq!(ui.take_command(), Some(UiCommand::OpenGithub));
+        assert_eq!(ui.take_command(), None);
+        ui.activate(UiAction::Open(UiLink::Website));
+        ui.tick(0.0);
+        assert_eq!(ui.opening, 0.0);
+        assert_eq!(ui.take_command(), Some(UiCommand::OpenLive));
+        ui.return_from_live();
+        assert_eq!(ui.opening, 1.0);
+    }
+
+    #[test]
+    fn caption_controls_hide_and_restore_the_surface_and_keep_guide_state() {
+        let status = UiStatus::default();
+        let mut ui = Interface::new();
+        ui.activate(UiAction::NextGuide);
+        ui.activate(UiAction::PauseGuide);
+        let layout = ui.layout(1040, 690, 96, &status);
+        assert_eq!(
+            layout.action_at([870.0, 23.0]),
+            Some(UiAction::ToggleControls)
+        );
+        assert_eq!(
+            ui.activate(UiAction::ToggleControls),
+            Some(UiCommand::ToggleControls)
+        );
+        ui.activate(UiAction::ToggleMenu);
+        for _ in 0..3 {
+            ui.tick(0.2);
+        }
+        let layout = ui.layout(1040, 690, 96, &status);
+        assert!(layout.panel.is_none());
+        assert_eq!(layout.controls.len(), 4);
+        assert_eq!(layout.controls[0].label, "Show controls");
+        ui.activate(UiAction::ToggleMenu);
+        for _ in 0..3 {
+            ui.tick(0.2);
+        }
+        let layout = ui.layout(1040, 690, 96, &status);
+        assert!(layout.panel.is_some());
+        assert_eq!(ui.guide_step, 1);
+        assert!(!ui.guide_playing);
+    }
+
+    #[test]
+    fn live_content_fills_everything_below_the_control_bar() {
+        let mut interface = Interface::new();
+        let status = UiStatus {
+            live: true,
+            release: ReleaseStatus::Current,
+            live_controls_ready: true,
+            ..UiStatus::default()
+        };
+        let layout = interface.layout(1040, 690, 96, &status);
+        let bounds = layout
+            .live_bounds
+            .expect("Published web content has bounds");
+        assert_eq!(
+            [bounds.left, bounds.top, bounds.right, bounds.bottom],
+            [0.0, CAPTION + 1.0, 1040.0, 690.0]
+        );
+        assert_eq!(
+            layout.action_at([200.0, 20.0]),
+            Some(UiAction::ReturnNative)
+        );
+        assert_eq!(layout.controls.len(), 5);
+        assert!(!layout.contains_panel([246.0, 185.0]));
+    }
+
+    #[test]
+    fn unpublished_live_view_keeps_return_without_a_browser_target() {
+        let mut interface = Interface::new();
+        let status = UiStatus {
+            live: true,
+            live_failed: true,
+            ..UiStatus::default()
+        };
+        let layout = interface.layout(1040, 690, 96, &status);
+        assert!(layout.live_bounds.is_none());
+        assert!(layout.description.contains("not published yet"));
+        assert!(
+            layout
+                .controls
+                .iter()
+                .all(|control| control.action != UiAction::OpenWebsiteInBrowser)
+        );
+        assert_eq!(
+            interface.activate(UiAction::ReturnNative),
+            Some(UiCommand::ReturnNative)
+        );
+    }
+
+    #[test]
+    fn singularity_moves_the_existing_page_particles_toward_the_dial() {
+        let status = UiStatus::default();
+        let mut interface = Interface::new();
+        let layout = interface.layout(1040, 690, 96, &status);
+        let mut original = Vec::new();
+        interface.draw(&layout, &status, &mut original).unwrap();
+
+        interface.activate(UiAction::About);
+        interface.tick(0.17);
+        let moving_layout = interface.layout(1040, 690, 96, &status);
+        assert!(moving_layout.action_at([568.0, 347.0]).is_none());
+        let mut moving = Vec::new();
+        interface
+            .draw(&moving_layout, &status, &mut moving)
+            .unwrap();
+        assert_eq!(original.len(), moving.len());
+
+        let distance = |star: &ProjectedStar| {
+            (star.center[0] - layout.dial[0]).hypot(star.center[1] - layout.dial[1])
+        };
+        let original_last = original.last().unwrap();
+        let moving_last = moving.last().unwrap();
+        assert_eq!(original_last.radii, moving_last.radii);
+        assert!((0.46..0.54).contains(&(distance(moving_last) / distance(original_last))));
+    }
+
+    #[test]
+    fn document_pages_keep_paragraphs_together_when_they_fit() {
+        let pages = document_pages(
+            &[
+                "First paragraph ends.".into(),
+                "Second paragraph stays together.".into(),
+            ],
+            105.0,
+            4,
+        );
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].join(" "), "First paragraph ends.");
+        assert_eq!(pages[1].join(" "), "Second paragraph stays together.");
+    }
+}
