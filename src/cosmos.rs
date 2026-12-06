@@ -58,16 +58,21 @@ impl Expansion {
             return;
         }
         self.center = Some(center);
-        self.regions.retain(|key, galaxies| {
-            let nearby = key
-                .iter()
+        self.retain_regions(|key| {
+            key.iter()
                 .zip(center)
-                .all(|(&axis, origin)| axis.abs_diff(origin) <= NEIGHBOR_SPAN as u64);
-            if !nearby {
+                .all(|(&axis, origin)| axis.abs_diff(origin) <= NEIGHBOR_SPAN as u64)
+        });
+    }
+
+    fn retain_regions(&mut self, mut retain: impl FnMut(&RegionKey) -> bool) {
+        self.regions.retain(|key, galaxies| {
+            let keep = retain(key);
+            if !keep {
                 galaxies.clear();
                 self.spare.push(std::mem::take(galaxies));
             }
-            nearby
+            keep
         });
     }
 
@@ -217,15 +222,18 @@ impl Cosmos {
         let projection = CatalogProjection::new([width, height], view, motion);
         let mut expansion = self.expansion.lock().expect("universe cache lock poisoned");
         expansion.recenter(key);
+        let relative_corner = |region: RegionKey| {
+            std::array::from_fn(|axis| {
+                (region[axis] - key[axis]) as f64 * REGION_SIZE - local[axis]
+            })
+        };
 
         // Fixed global key order preserves particle order across camera boundaries.
         for region_x in first[0]..=last[0] {
             for region_y in first[1]..=last[1] {
                 for region_z in first[2]..=last[2] {
                     let region = [region_x, region_y, region_z];
-                    let corner = std::array::from_fn(|axis| {
-                        (region[axis] - key[axis]) as f64 * REGION_SIZE - local[axis]
-                    });
+                    let corner = relative_corner(region);
                     if projection.region_visible(corner) {
                         let galaxies = self
                             .preloaded_region(region)
@@ -234,6 +242,14 @@ impl Cosmos {
                     }
                 }
             }
+        }
+        let pressure = motion.cache_pressure();
+        if pressure > 0.0 {
+            // Trim unused storage. Visible, reusable, and generated regions
+            // keep their exact positions and full rendering at every level.
+            let span = NEIGHBOR_SPAN as usize * 2 + 1;
+            let limit = span + (((span * span - span) as f32) * (1.0 - pressure)).round() as usize;
+            expansion.spare.truncate(limit);
         }
     }
 }

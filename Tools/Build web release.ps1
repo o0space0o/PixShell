@@ -7,6 +7,7 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $webRoot = Join-Path $projectRoot 'Web'
 $engineManifest = Join-Path $webRoot 'Engine/Cargo.toml'
+$defaultField = Join-Path $projectRoot 'Assets/PixShell photographic deep field.deepfield.gz'
 $release = Get-Content -LiteralPath (Join-Path $webRoot 'release.json') -Raw | ConvertFrom-Json
 
 if ($release.product -cne 'PixShell Web' -or $release.version -notmatch '^\d+\.\d+\.\d+$') {
@@ -41,6 +42,9 @@ foreach ($asset in (@('index.html') + $siteAssets + $runtimeAssets)) {
     if (-not (Test-Path -LiteralPath (Join-Path $webRoot $asset) -PathType Leaf)) {
         throw "Missing release asset $asset."
     }
+}
+if (-not (Test-Path -LiteralPath $defaultField -PathType Leaf)) {
+    throw "Missing the default PixShell Deep Field archive at $defaultField."
 }
 
 function New-DirectPanelEntry {
@@ -92,7 +96,7 @@ $runtimeFiles = @($runtimeAssets | ForEach-Object { Join-Path $webRoot $_ }) + @
 
 # Keep the stylesheet, modules, worker and WASM from the same build.
 # All entry pages use a new directory whenever any runtime file changes.
-$assetHashes = (Get-FileHash -LiteralPath $runtimeFiles -Algorithm SHA256).Hash -join ''
+$assetHashes = (Get-FileHash -LiteralPath ($runtimeFiles + $defaultField) -Algorithm SHA256).Hash -join ''
 $sha = [System.Security.Cryptography.SHA256]::Create()
 try {
     $assetHash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($assetHashes))).Replace('-', '').ToLowerInvariant()
@@ -116,6 +120,7 @@ foreach ($asset in $siteAssets) {
     }
 }
 Copy-Item -LiteralPath $runtimeFiles -Destination $runtimeDirectory
+Copy-Item -LiteralPath $defaultField -Destination (Join-Path $runtimeDirectory 'default-deep-field.gz')
 foreach ($page in $pages.GetEnumerator()) {
     $markup = $page.Value
     foreach ($entryAsset in @('Style.css', 'Studio style.css', 'App.js')) {

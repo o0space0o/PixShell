@@ -272,7 +272,40 @@ fn inspector_controls(layout: &mut UiLayout, inspector: UiRect, status: &Status)
                     "Generate variants",
                     true,
                 );
+                control(
+                    layout,
+                    UiRect::new(x, y + 226.0, w, CONTROL_HEIGHT),
+                    Action::OpenPlan,
+                    "Open plan",
+                    false,
+                );
             }
+        }
+        Tab::Catalog => {
+            row(
+                layout,
+                x,
+                y + 158.0,
+                w,
+                &[
+                    (Action::CatalogBack, "‹ Type", false),
+                    (Action::CatalogNext, "Type ›", false),
+                ],
+            );
+            control(
+                layout,
+                UiRect::new(x, y + 192.0, w, CONTROL_HEIGHT),
+                Action::AddCatalogType,
+                "Add formation",
+                true,
+            );
+            control(
+                layout,
+                UiRect::new(x, y + 226.0, w, CONTROL_HEIGHT),
+                Action::LoadFirstFlight,
+                "Load first 40",
+                false,
+            );
         }
         Tab::Universe => control(
             layout,

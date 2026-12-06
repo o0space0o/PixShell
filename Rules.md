@@ -1084,11 +1084,11 @@ The online version must be an officially maintained production release.
 
 
 
-Provide a paid Microsoft Store edition to allow users to financially support PixShell development.
+Provide PixShell free of charge in the Microsoft Store.
 
 
 
-The paid edition must clearly communicate its purpose and relationship to the free online edition.
+The Store listing must clearly identify the Windows app and link to the official web edition.
 
 
 

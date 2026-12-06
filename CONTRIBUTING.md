@@ -10,6 +10,6 @@ Ask questions, share a flight, or discuss a larger feature in [GitHub Discussion
 
 Fork the project, create a branch, and open a pull request against `main`. Describe the behavior you changed and the checks you ran. Follow the [build instructions](README.md#build-and-run) and the [engineering requirements](Rules.md). For visual changes, include a screenshot or brief recording when it helps reviewers see the result.
 
-The [verification section](README.md#verification) lists checks for Windows builds. Use the [web build instructions](README.md#browser-edition) when you change the browser edition. Describe any hardware checks you could run and identify the configurations you tested.
+The [verification section](README.md#verification) lists checks for Windows builds. Use the [web build instructions](README.md#build-the-browser-edition) when you change the browser edition. Describe any hardware checks you could run and identify the configurations you tested.
 
 Contribute work you have permission to share. By submitting original work for inclusion, you offer it under the repository’s [MIT License](LICENSE). Preserve the notices for any third-party code or assets you include.

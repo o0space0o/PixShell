@@ -4,7 +4,8 @@ use std::fmt;
 
 use crate::format::MAX_FORMATIONS;
 use crate::{
-    Family, MAX_STAR_RADIUS_LIGHT_YEARS, MIN_STAR_RADIUS_LIGHT_YEARS, ModelError, Profile, Recipe,
+    Appearance, Family, MAX_CLOUD_RADIUS_LIGHT_YEARS, MAX_STAR_RADIUS_LIGHT_YEARS,
+    MIN_CLOUD_RADIUS_LIGHT_YEARS, MIN_STAR_RADIUS_LIGHT_YEARS, ModelError, Profile, Recipe,
     SOLAR_RADIUS_LIGHT_YEARS, Winding,
 };
 
@@ -77,10 +78,10 @@ impl Batch {
             (appearance.arm_light, appearance.young_color),
             (appearance.gas_light, appearance.gas_color),
         ];
-        let channels = if template.profile.is_some() {
-            &emission[..1]
-        } else {
-            &emission[..]
+        let channels = match template.family {
+            Family::Elliptical | Family::GlobularCluster | Family::Star => &emission[..1],
+            Family::Spiral | Family::BarredSpiral => &emission[..],
+            Family::Cloud => &emission[1..],
         };
         if !channels
             .iter()
@@ -125,7 +126,12 @@ impl Batch {
         if self.shape > 0.0 {
             if recipe.family != Family::Star {
                 recipe.scale_light_years *= (self.shape * (unit(0x3011) - 0.5) * 1.65).exp();
-                recipe.scale_light_years = recipe.scale_light_years.clamp(1.0, 10_000_000.0);
+                let [min, max] = if recipe.family == Family::Cloud {
+                    [MIN_CLOUD_RADIUS_LIGHT_YEARS, MAX_CLOUD_RADIUS_LIGHT_YEARS]
+                } else {
+                    [1.0, 10_000_000.0]
+                };
+                recipe.scale_light_years = recipe.scale_light_years.clamp(min, max);
             }
             match &mut recipe.profile {
                 Some(Profile::Elliptical {
@@ -193,6 +199,18 @@ impl Batch {
                     };
                     *activity = shape(*activity, activity_range, 0x3035);
                 }
+                Some(Profile::Cloud {
+                    axis_ratio,
+                    cavity,
+                    thickness,
+                    structure,
+                    ..
+                }) => {
+                    *axis_ratio = shape(*axis_ratio, [0.26, 0.98], 0x30a0);
+                    *cavity = shape(*cavity, [0.33, 0.73], 0x30a1);
+                    *thickness = shape(*thickness, [0.057, 0.22], 0x30a2);
+                    *structure = shape(*structure, [0.22, 0.91], 0x30a3);
+                }
                 None => {
                     let disk = &mut recipe.shape;
                     let min_arms = if recipe.family == Family::BarredSpiral {
@@ -220,14 +238,10 @@ impl Batch {
 
         if self.light > 0.0 {
             let look = &mut recipe.appearance;
-            if recipe.family != Family::Star {
-                look.stellar_color[1] = light(look.stellar_color[1], [0.62, 0.89], 0x3050);
-                look.stellar_color[2] = light(look.stellar_color[2], [0.48, 0.80], 0x3051);
-                look.young_color[0] = light(look.young_color[0], [0.36, 0.79], 0x3052);
-                look.young_color[1] = light(look.young_color[1], [0.56, 0.85], 0x3053);
-                look.gas_color[1] = light(look.gas_color[1], [0.16, 0.50], 0x3054);
-                look.gas_color[2] = light(look.gas_color[2], [0.29, 0.66], 0x3055);
-            }
+            let lane = (unit(0x3060) * 100.0) as u32;
+            let tone = target([0.0, 0.16], 0x3061);
+            let color_spread = self.light * (0.65 + 0.35 * self.light);
+            vary_palette(look, recipe.family, lane, tone, color_spread);
             // A disabled material stays disabled across variants.
             look.stellar_light *= light(1.0, [0.63, 1.44], 0x3056);
             look.arm_light *= light(1.0, [0.54, 1.54], 0x3057);
@@ -250,6 +264,80 @@ impl Batch {
             track.phase_radians = motion(track.phase_radians, [0.0, std::f32::consts::TAU], 0x3093);
         }
     }
+}
+
+fn vary_palette(look: &mut Appearance, family: Family, lane: u32, tone: f32, spread: f32) {
+    let soften = |color, neutral| mix_color(color, neutral, tone);
+    let core_neutral = [0.94, 0.89, 0.80];
+    match family {
+        Family::Spiral | Family::BarredSpiral => {
+            // Select a whole palette so each variant pairs complementary
+            // populations and emission colors. Hydrogen dominates the sample.
+            let [core, young, gas] = match lane {
+                0..=23 => [[0.98, 0.76, 0.49], [0.37, 0.59, 0.99], [0.98, 0.24, 0.43]],
+                24..=40 => [[0.97, 0.89, 0.73], [0.91, 0.95, 0.98], [0.94, 0.36, 0.29]],
+                41..=56 => [[1.0, 0.61, 0.33], [0.73, 0.83, 0.98], [0.92, 0.28, 0.26]],
+                57..=70 => [[0.96, 0.83, 0.62], [0.51, 0.62, 0.96], [0.95, 0.40, 0.62]],
+                71..=82 => [[0.94, 0.87, 0.78], [0.62, 0.78, 0.98], [0.92, 0.51, 0.39]],
+                // Narrow-band studies can show oxygen-rich regions in cyan
+                // or teal. Violet is a composite emphasis on selected knots.
+                83..=91 => [[0.97, 0.83, 0.64], [0.53, 0.67, 0.97], [0.31, 0.81, 0.69]],
+                92..=96 => [[0.99, 0.70, 0.45], [0.83, 0.90, 0.98], [0.38, 0.72, 0.89]],
+                _ => [[0.96, 0.87, 0.71], [0.41, 0.63, 0.97], [0.72, 0.41, 0.86]],
+            };
+            tint_emission(
+                &mut look.stellar_color,
+                look.stellar_light,
+                soften(core, core_neutral),
+                spread,
+            );
+            tint_emission(
+                &mut look.young_color,
+                look.arm_light,
+                soften(young, [0.87, 0.91, 0.97]),
+                spread,
+            );
+            tint_emission(
+                &mut look.gas_color,
+                look.gas_light,
+                soften(gas, [0.85, 0.83, 0.86]),
+                spread,
+            );
+        }
+        Family::Elliptical | Family::GlobularCluster => {
+            // The cluster model already assigns thermal colors to individual
+            // stars. Its population tint stays close to a neutral white.
+            let core = match (family, lane / 25) {
+                (Family::Elliptical, 0) => [0.95, 0.89, 0.78],
+                (Family::Elliptical, 1) => [0.99, 0.78, 0.54],
+                (Family::Elliptical, 2) => [0.96, 0.91, 0.83],
+                (Family::Elliptical, _) => [1.0, 0.68, 0.43],
+                (_, 0) => [0.96, 0.94, 0.90],
+                (_, 1) => [0.99, 0.91, 0.81],
+                (_, 2) => [0.95, 0.96, 0.99],
+                _ => [1.0, 0.86, 0.73],
+            };
+            tint_emission(
+                &mut look.stellar_color,
+                look.stellar_light,
+                soften(core, core_neutral),
+                spread,
+            );
+        }
+        // Cloud color belongs to the source type. Light spread can still vary emission strength.
+        // A photosphere's spectrum follows its temperature.
+        Family::Cloud | Family::Star => {}
+    }
+}
+
+fn tint_emission(color: &mut [f32; 3], intensity: f32, target: [f32; 3], spread: f32) {
+    if intensity > 0.0 && *color != [0.0; 3] {
+        *color = mix_color(*color, target, spread);
+    }
+}
+
+fn mix_color(first: [f32; 3], second: [f32; 3], fraction: f32) -> [f32; 3] {
+    std::array::from_fn(|channel| lerp(first[channel], second[channel], fraction))
 }
 
 fn lerp(first: f32, second: f32, fraction: f32) -> f32 {
@@ -355,6 +443,108 @@ mod tests {
             assert_eq!(item.appearance, recipe.appearance);
             assert_eq!(item.scale_light_years, recipe.scale_light_years);
             assert_eq!(item.motion, recipe.motion);
+        }
+    }
+
+    #[test]
+    fn full_light_spread_repeats_distinct_optical_palettes() {
+        let wide = Batch {
+            seed: 319,
+            count: 256,
+            shape: 0.0,
+            light: 1.0,
+            motion: 0.0,
+        };
+        let subtle = Batch { light: 0.2, ..wide };
+        for recipe in [
+            Recipe::spiral("color-spiral", 71),
+            Recipe::barred_spiral("color-bar", 127),
+        ] {
+            let variants = wide.generate(&recipe).unwrap();
+            assert_eq!(variants, wide.generate(&recipe).unwrap());
+            let color_roles =
+                |look: &Appearance| [look.stellar_color, look.young_color, look.gas_color];
+            let authored = color_roles(&recipe.appearance);
+            for (full, weak) in variants.iter().zip(subtle.generate(&recipe).unwrap()) {
+                assert_eq!(full.seed, weak.seed);
+                for ((original, end), near) in authored
+                    .into_iter()
+                    .flatten()
+                    .zip(color_roles(&full.appearance).into_iter().flatten())
+                    .zip(color_roles(&weak.appearance).into_iter().flatten())
+                {
+                    assert!((near - original).abs() <= 0.22 * (end - original).abs() + 1e-6);
+                }
+            }
+            let looks: Vec<_> = variants.iter().map(|recipe| &recipe.appearance).collect();
+            assert!(looks.iter().any(|look| look.stellar_color[1] < 0.70));
+            assert!(looks.iter().any(|look| look.stellar_color[1] > 0.84));
+            assert!(looks.iter().any(|look| look.young_color[0] < 0.46));
+            assert!(looks.iter().any(|look| look.young_color[0] > 0.86));
+            assert!(looks.iter().any(|look| {
+                let [red, green, blue] = look.gas_color;
+                red > green + 0.4 && blue > green + 0.1
+            }));
+            assert!(looks.iter().any(|look| {
+                let [red, green, blue] = look.gas_color;
+                green > red + 0.25 && green > blue + 0.06
+            }));
+            assert!(looks.iter().any(|look| {
+                let [red, green, blue] = look.gas_color;
+                blue > green + 0.1 && green > red + 0.2
+            }));
+            assert!(looks.iter().any(|look| {
+                let [red, green, blue] = look.gas_color;
+                red > green + 0.18 && blue > red + 0.10
+            }));
+        }
+    }
+
+    #[test]
+    fn palette_variation_preserves_dark_materials_and_thermal_roles() {
+        let batch = Batch {
+            seed: 182,
+            count: 24,
+            shape: 0.0,
+            light: 1.0,
+            motion: 0.0,
+        };
+        let mut spiral = Recipe::spiral("quiet-disk", 9);
+        spiral.appearance.arm_light = 0.0;
+        spiral.appearance.gas_color = [0.0; 3];
+        spiral.appearance.dust_density = 0.0;
+        for item in batch.generate(&spiral).unwrap() {
+            assert_eq!(item.appearance.young_color, spiral.appearance.young_color);
+            assert_eq!(item.appearance.arm_light, 0.0);
+            assert_eq!(item.appearance.gas_color, [0.0; 3]);
+            assert_eq!(item.appearance.dust_density, 0.0);
+        }
+        for recipe in [
+            Recipe::elliptical("old-stars", 3),
+            Recipe::globular_cluster("cluster-stars", 4),
+            Recipe::star("stellar-tint", 5),
+        ] {
+            let variants = batch.generate(&recipe).unwrap();
+            for item in &variants {
+                assert_eq!(item.profile, recipe.profile);
+                assert_eq!(item.appearance.young_color, recipe.appearance.young_color);
+                assert_eq!(item.appearance.gas_color, recipe.appearance.gas_color);
+                assert_eq!(item.appearance.gas_light, 0.0);
+                assert_eq!(item.appearance.arm_light, 0.0);
+            }
+            if recipe.family == Family::Star {
+                assert!(
+                    variants.iter().all(
+                        |item| item.appearance.stellar_color == recipe.appearance.stellar_color
+                    )
+                );
+            } else {
+                assert!(
+                    variants.iter().any(
+                        |item| item.appearance.stellar_color != recipe.appearance.stellar_color
+                    )
+                );
+            }
         }
     }
 

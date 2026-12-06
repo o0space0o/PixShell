@@ -1,7 +1,8 @@
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use super::{
-    Family, GENERATOR_REVISION, Profile, Recipe, SOLAR_RADIUS_LIGHT_YEARS, Sample, Winding, compile,
+    CloudShape, Family, GENERATOR_REVISION, Profile, Recipe, SOLAR_RADIUS_LIGHT_YEARS, Sample,
+    Winding, compile,
 };
 
 #[test]
@@ -268,11 +269,189 @@ fn analytic_motion_uses_absolute_time_and_optional_end_effects() {
 }
 
 #[test]
-fn elliptical_is_a_smooth_triaxial_stellar_population() {
+fn legacy_orbits_keep_the_previous_circular_track_and_file_shape() {
+    let mut recipe = Recipe::spiral("original-orbit", 44);
+    recipe.motion.orbit_radius_light_years = 320.0;
+    recipe.motion.orbit_period_seconds = 20.0;
+    recipe.motion.phase_radians = 0.3;
+    let library = super::DeepField::new("Historical orbital study", vec![recipe.clone()]).unwrap();
+    let bytes = library.to_bytes().unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let old_motion = serde_json::json!({
+        "rotation_radians_per_second": recipe.motion.rotation_radians_per_second,
+        "orbit_period_seconds": 20.0,
+        "orbit_radius_light_years": 320.0,
+        "phase_radians": recipe.motion.phase_radians,
+        "duration_seconds": 20.0,
+        "fade_in_seconds": 0.0,
+        "fade_out_seconds": 0.0,
+    });
+    let phase = f64::from(recipe.motion.phase_radians);
+    let (origin_y, origin_x) = phase.sin_cos();
+    let stored_motion = &document["formations"][0]["motion"];
+    assert_eq!(
+        stored_motion.as_object().unwrap().len(),
+        old_motion.as_object().unwrap().len()
+    );
+    for (field, value) in old_motion.as_object().unwrap() {
+        assert_eq!(
+            stored_motion[field].as_f64().unwrap() as f32,
+            value.as_f64().unwrap() as f32,
+            "{field}"
+        );
+    }
+    let restored = &super::DeepField::from_bytes(&bytes).unwrap().formations[0].motion;
+    assert_eq!(*restored, recipe.motion);
+    for seconds in [-28.5_f64, -2.0, 0.0, 3.125, 19.5, 20.0, 1_279_345.75] {
+        let theta = phase + seconds.rem_euclid(20.0) / 20.0 * std::f64::consts::TAU;
+        let (y, x) = theta.sin_cos();
+        assert_eq!(
+            restored.pose_at(seconds).orbit_offset_light_years,
+            [
+                ((x - origin_x) * 320.0) as f32,
+                ((y - origin_y) * 320.0) as f32,
+                0.0,
+            ]
+        );
+    }
+}
+
+#[test]
+fn inclined_ellipses_use_the_ascending_node_and_reverse_about_the_same_anchor() {
+    let mut recipe = Recipe::spiral("inclined-orbit", 45);
+    let motion = &mut recipe.motion;
+    motion.orbit_radius_light_years = 120.0;
+    motion.orbit_period_seconds = 20.0;
+    motion.orbit_axis_ratio = 0.25;
+    motion.orbit_inclination_radians = FRAC_PI_2;
+    motion.orbit_ascending_node_radians = FRAC_PI_2;
+    let forward = motion.clone();
+    motion.orbit_retrograde = true;
+    let backwards = motion.clone();
+    recipe.validate().unwrap();
+
+    for (seconds, expected) in [
+        (0.0, [0.0; 3]),
+        (5.0, [0.0, -120.0, 30.0]),
+        (10.0, [0.0, -240.0, 0.0]),
+        (15.0, [0.0, -120.0, -30.0]),
+        (20.0, [0.0; 3]),
+    ] {
+        let forward_pose = forward.pose_at(seconds);
+        for (coordinate, reference) in forward_pose
+            .orbit_offset_light_years
+            .into_iter()
+            .zip(expected)
+        {
+            assert!(
+                (coordinate - reference).abs() < 0.0001,
+                "at {seconds}s: {coordinate} vs {reference}"
+            );
+        }
+        assert_eq!(
+            backwards.pose_at(seconds).rotation_radians,
+            forward_pose.rotation_radians
+        );
+        let reverse = backwards.pose_at(seconds).orbit_offset_light_years;
+        let negative_time = forward.pose_at(-seconds).orbit_offset_light_years;
+        for (coordinate, reference) in reverse.into_iter().zip(negative_time) {
+            assert!((coordinate - reference).abs() < 0.0001);
+        }
+    }
+    assert_eq!(backwards.pose_at(0.0).orbit_offset_light_years, [0.0; 3]);
+    assert_eq!(
+        backwards.pose_at(-200_000.0).orbit_offset_light_years,
+        [0.0; 3]
+    );
+    assert!(
+        backwards
+            .pose_at(f64::MAX)
+            .orbit_offset_light_years
+            .iter()
+            .all(|coordinate| coordinate.is_finite())
+    );
+    let mut shifted = backwards;
+    shifted.phase_radians = 0.37;
+    assert_eq!(shifted.pose_at(20.0).orbit_offset_light_years, [0.0; 3]);
+    for near_closure in [20.0 - 0.00001, 20.0 + 0.00001] {
+        let offset = shifted.pose_at(near_closure).orbit_offset_light_years;
+        assert!(offset.iter().all(|coordinate| coordinate.abs() < 0.001));
+    }
+    let library = super::DeepField::new("Inclined orbital study", vec![recipe]).unwrap();
+    let bytes = library.to_bytes().unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let serialized = &document["formations"][0]["motion"];
+    assert_eq!(serialized["orbit_axis_ratio"], 0.25);
+    assert_eq!(
+        serialized["orbit_inclination_radians"].as_f64().unwrap() as f32,
+        FRAC_PI_2
+    );
+    assert_eq!(
+        serialized["orbit_ascending_node_radians"].as_f64().unwrap() as f32,
+        FRAC_PI_2
+    );
+    assert_eq!(serialized["orbit_retrograde"], true);
+    assert_eq!(super::DeepField::from_bytes(&bytes).unwrap(), library);
+}
+
+#[test]
+fn orbit_parameters_reject_coordinates_outside_supported_ranges() {
+    let mut recipe = Recipe::spiral("orbit-limits", 46);
+    recipe.motion.orbit_axis_ratio = 0.10;
+    recipe.motion.orbit_inclination_radians = PI;
+    recipe.motion.orbit_ascending_node_radians = -TAU;
+    recipe.validate().unwrap();
+    recipe.motion.orbit_ascending_node_radians = TAU;
+    recipe.validate().unwrap();
+
+    recipe.motion.orbit_axis_ratio = 0.09;
+    assert_eq!(
+        recipe.validate().unwrap_err().field,
+        "motion.orbit_axis_ratio"
+    );
+    recipe.motion.orbit_axis_ratio = 1.01;
+    assert_eq!(
+        recipe.validate().unwrap_err().field,
+        "motion.orbit_axis_ratio"
+    );
+    recipe.motion.orbit_axis_ratio = 1.0;
+    recipe.motion.orbit_inclination_radians = PI + 0.01;
+    assert_eq!(
+        recipe.validate().unwrap_err().field,
+        "motion.orbit_inclination_radians"
+    );
+    recipe.motion.orbit_inclination_radians = -0.01;
+    assert_eq!(
+        recipe.validate().unwrap_err().field,
+        "motion.orbit_inclination_radians"
+    );
+    recipe.motion.orbit_inclination_radians = 0.0;
+    recipe.motion.orbit_ascending_node_radians = f32::NAN;
+    assert_eq!(
+        recipe.validate().unwrap_err().field,
+        "motion.orbit_ascending_node_radians"
+    );
+    recipe.motion.orbit_ascending_node_radians = -TAU - 0.01;
+    assert_eq!(
+        recipe.validate().unwrap_err().field,
+        "motion.orbit_ascending_node_radians"
+    );
+}
+
+#[test]
+fn elliptical_resolves_a_neutral_nucleus_inside_a_warmer_triaxial_population() {
     let recipe = Recipe::elliptical("spheroid", 76);
     let model = compile(&recipe).unwrap();
     assert_eq!(model.arm_count(), 0);
-    assert_eq!(model.star_count(), 0);
+    assert!((57..=111).contains(&model.star_count()));
+    let nucleus = model.star(0).unwrap();
+    assert_eq!(nucleus.position, [0.0; 3]);
+    assert!(nucleus.kernel_sigma < 0.02);
+    assert!(
+        model.stars()[1..]
+            .iter()
+            .all(|star| star.position != [0.0; 3])
+    );
     assert!(model.arm_point(0, 0.4).is_none());
     let core = model.sample([0.0; 3]);
     let plane = model.sample([0.0, 0.20, 0.0]);
@@ -281,6 +460,7 @@ fn elliptical_is_a_smooth_triaxial_stellar_population() {
     assert!(core.stars[0] > plane.stars[0] * 4.0);
     assert!(plane.stars[0] > height.stars[0]);
     assert!(plane.stars[0] > outer.stars[0]);
+    assert!(nucleus.radiance[2] / nucleus.radiance[0] > outer.stars[2] / outer.stars[0]);
     for sample in [core, plane, height, outer] {
         assert_eq!(sample.gas, [0.0; 3]);
         assert_eq!(sample.dust, 0.0);
@@ -293,6 +473,35 @@ fn elliptical_is_a_smooth_triaxial_stellar_population() {
     let flatter = compile(&flatter).unwrap();
     assert!(flatter.sample([0.0, 0.0, 0.20]).stars[0] < height.stars[0]);
     assert_eq!(flatter.sample([0.0, 0.20, 0.0]), plane);
+}
+
+#[test]
+fn elliptical_dust_has_broken_inclined_support_and_preserves_earlier_revisions() {
+    let mut recipe = Recipe::elliptical("dusty-spheroid", 76);
+    recipe.appearance.dust_density = 8.0;
+    let model = compile(&recipe).unwrap();
+    let places = (-8..=8).flat_map(|x| {
+        (-5..=5).flat_map(move |y| {
+            (-4..=4).map(move |z| [x as f32 * 0.06, y as f32 * 0.06, z as f32 * 0.045])
+        })
+    });
+    let dust = places
+        .map(|point| model.sample(point).dust)
+        .collect::<Vec<_>>();
+    let shaded = dust.iter().filter(|&&value| value > 0.01).count();
+    assert!((5..dust.len() / 3).contains(&shaded));
+    assert_eq!(model.sample([0.0; 3]).dust, 0.0);
+    assert_eq!(model.sample([0.82, 0.0, 0.0]).dust, 0.0);
+
+    recipe.generator_revision = 3;
+    let old = compile(&recipe).unwrap();
+    assert_eq!(old.star_count(), 0);
+    assert_eq!(old.sample([0.26, 0.04, 0.0]).dust, 0.0);
+    recipe.appearance.dust_density = 0.0;
+    assert_eq!(
+        old.sample([0.26, 0.04, 0.0]),
+        compile(&recipe).unwrap().sample([0.26, 0.04, 0.0])
+    );
 }
 
 #[test]
@@ -320,7 +529,8 @@ fn globular_clusters_preserve_three_dimensional_stars_and_spectral_diversity() {
     }
     assert_eq!(model.star_count(), 640);
     assert!(model.star(model.star_count()).is_none());
-    assert!(core > model.star_count() / 2);
+    // The projected King profile leaves a resolved halo around this core.
+    assert!(core > model.star_count() * 2 / 5 && core < model.star_count() * 3 / 5);
     assert!(warm > 100 && cool > 8);
     let star = model.star(51).unwrap();
     let local = model.sample(star.position);
@@ -498,14 +708,211 @@ fn star_recipes_retain_their_physical_radius_seed_and_generator_revision() {
     assert_eq!(reopened, recipe);
     recipe.generator_revision = 1;
     assert_eq!(recipe.validate().unwrap_err().field, "generator_revision");
+    recipe.generator_revision = 2;
+    recipe.validate().unwrap();
     recipe.generator_revision = GENERATOR_REVISION;
     recipe.scale_light_years = 0.5;
     assert_eq!(recipe.validate().unwrap_err().field, "scale_light_years");
 
     let spiral = Recipe::spiral("legacy-model", 71);
     let encoded = serde_json::to_string(&spiral).unwrap();
-    let restored: Recipe =
-        serde_json::from_str(&encoded.replace("\"generator_revision\":2,", "")).unwrap();
+    let revision_field = format!("\"generator_revision\":{GENERATOR_REVISION},");
+    let restored: Recipe = serde_json::from_str(&encoded.replace(&revision_field, "")).unwrap();
     assert_eq!(restored.generator_revision, 1);
     restored.validate().unwrap();
+}
+
+fn cloud_recipe(shape: CloudShape, seed: u64, structure: f32) -> Recipe {
+    let mut recipe = Recipe::cloud("cloud-study", seed);
+    recipe.profile = Some(Profile::Cloud {
+        shape,
+        axis_ratio: 0.74,
+        cavity: 0.50,
+        thickness: 0.12,
+        structure,
+    });
+    recipe
+}
+
+#[test]
+fn cloud_profiles_keep_distinct_volume_geometry_and_round_trip() {
+    let mut fields: Vec<(CloudShape, Vec<f32>)> = Vec::new();
+    let mut recipes = Vec::new();
+    for (index, &shape) in CloudShape::ALL.iter().enumerate() {
+        let mut recipe = cloud_recipe(shape, u64::MAX - 3, 0.0);
+        recipe.id = format!("cloud-study-{index}");
+        let model = compile(&recipe).unwrap();
+        let mut field = Vec::new();
+        for z in -8..=8 {
+            for y in -8..=8 {
+                for x in -8..=8 {
+                    let point = [x, y, z].map(|coordinate| coordinate as f32 * 0.1);
+                    let sample = model.sample(point);
+                    assert_eq!(sample.stars, [0.0; 3]);
+                    assert!(
+                        sample
+                            .gas
+                            .iter()
+                            .chain([&sample.dust])
+                            .all(|value| { value.is_finite() && *value >= 0.0 })
+                    );
+                    field.push(sample.gas[0]);
+                }
+            }
+        }
+        assert!(
+            field.iter().filter(|&density| *density > 0.005).count() > 30,
+            "{shape:?}"
+        );
+        assert_eq!(model.star_count(), 0);
+        assert_eq!(model.sample([1.0, 0.0, 0.0]), Sample::default());
+        assert_eq!(model.sample([f32::NAN, 0.0, 0.0]), Sample::default());
+        for (other_shape, other) in &fields {
+            let product = field.iter().zip(other).map(|(a, b)| a * b).sum::<f32>();
+            let norm = |samples: &[f32]| samples.iter().map(|value| value * value).sum::<f32>();
+            let correlation = product / (norm(&field) * norm(other)).sqrt();
+            assert!(
+                correlation < 0.93,
+                "{shape:?}, {other_shape:?}: {correlation}"
+            );
+        }
+        fields.push((shape, field));
+        recipes.push(recipe);
+    }
+    let library = super::DeepField::new("Cloud studies", recipes).unwrap();
+    let reopened = super::DeepField::from_bytes(&library.to_bytes().unwrap()).unwrap();
+    assert_eq!(reopened, library);
+}
+
+#[test]
+fn cloud_shapes_preserve_cavities_axis_orientation_and_seeded_detail() {
+    let gas = |shape, point| {
+        let model = compile(&cloud_recipe(shape, 37, 0.0)).unwrap();
+        model.sample(point).gas[0]
+    };
+    assert_eq!(gas(CloudShape::Shell, [0.0; 3]), 0.0);
+    assert!(gas(CloudShape::Shell, [0.64, 0.0, 0.0]) > 1.0);
+    assert_eq!(gas(CloudShape::Torus, [0.0; 3]), 0.0);
+    assert!(gas(CloudShape::Torus, [0.46, 0.0, 0.0]) > 1.0);
+    assert_eq!(gas(CloudShape::Torus, [0.0, 0.0, 0.46]), 0.0);
+    assert!(gas(CloudShape::BowShock, [0.0, 0.42, 0.0]) > 1.0);
+    assert_eq!(gas(CloudShape::BowShock, [0.0, -0.42, 0.0]), 0.0);
+    assert!(
+        gas(CloudShape::FilledCenter, [0.0; 3])
+            > 3.0 * gas(CloudShape::FilledCenter, [0.4, 0.0, 0.0])
+    );
+
+    let recipe = cloud_recipe(CloudShape::NestedShell, 37, 0.88);
+    let first = compile(&recipe).unwrap();
+    let mut variation = recipe.clone();
+    variation.id = "renamed-cloud".to_owned();
+    let same = compile(&variation).unwrap();
+    variation.seed = 38;
+    let different = compile(&variation).unwrap();
+    let mut retained = 0;
+    let mut changed = 0;
+    for i in -28..=28 {
+        let point = [i as f32 * 0.03, 0.14, 0.11];
+        let reference = first.sample(point);
+        assert_eq!(reference, same.sample(point));
+        retained += usize::from(reference.dust > 0.0);
+        changed += usize::from(reference != different.sample(point));
+    }
+    assert!(retained > 10 && changed > 15);
+}
+
+#[test]
+fn cloudy_ejecta_have_translucent_outer_arcs_and_a_dusty_lobe_waist() {
+    use super::volume::{Channels, Ray, Volume};
+
+    let study = super::catalog::get("tycho-remnant").unwrap();
+    let nested = compile(&study.recipe(study.default_seed())).unwrap();
+    let volume = Volume::build(&nested, 96).unwrap();
+    let mut outer_light = [0.0; 48];
+    let mut inner_light = [0.0; 48];
+    for (index, (outer, inner)) in outer_light.iter_mut().zip(&mut inner_light).enumerate() {
+        let (sin, cos) = (index as f32 * TAU / 48.0).sin_cos();
+        let trace = |radius| {
+            volume.transport(
+                Ray {
+                    origin: [radius * cos, radius * sin, 1.3],
+                    direction: [0.0, 0.0, -1.0],
+                },
+                Channels::Composite,
+            )
+        };
+        for sample in 0..=7 {
+            let outer_ray = trace(0.69 + sample as f32 * 0.015);
+            assert!(outer_ray.transmission[0] > 0.60);
+            *outer = f32::max(*outer, outer_ray.radiance.iter().sum());
+            let inner_ray = trace(0.21 + sample as f32 * 0.023);
+            *inner = f32::max(*inner, inner_ray.radiance.iter().sum());
+        }
+    }
+    let mean = |window: &[f32]| window.iter().sum::<f32>() / window.len() as f32;
+    let ratio = mean(&outer_light) / mean(&inner_light);
+    assert!(
+        (0.07..0.66).contains(&ratio),
+        "outer-to-inner light: {ratio}"
+    );
+    let range = |values: &[f32]| {
+        let low = values.iter().copied().fold(f32::INFINITY, f32::min);
+        let high = values.iter().copied().fold(0.0_f32, f32::max);
+        high / low
+    };
+    assert!(range(&outer_light) > 2.0);
+
+    let lobes = compile(&cloud_recipe(CloudShape::Bipolar, 71, 0.0)).unwrap();
+    let equatorial = lobes.sample([0.15, 0.0, 0.0]);
+    let polar_flow = lobes.sample([0.15, 0.40, 0.0]);
+    assert!(equatorial.dust > polar_flow.dust * 2.0);
+    assert!(equatorial.gas[0] < polar_flow.gas[0]);
+}
+
+#[test]
+fn cloud_recipe_limits_preserve_thin_visible_volumes_and_white_dwarf_size() {
+    use super::volume::{View, Volume};
+
+    let mut cloud = cloud_recipe(CloudShape::Torus, 71, 0.0);
+    cloud.scale_light_years = super::MIN_CLOUD_RADIUS_LIGHT_YEARS;
+    let Some(Profile::Cloud {
+        axis_ratio,
+        cavity,
+        thickness,
+        structure,
+        ..
+    }) = &mut cloud.profile
+    else {
+        unreachable!();
+    };
+    *axis_ratio = 0.14;
+    *cavity = 0.08;
+    *thickness = 0.02;
+    *structure = 1.0;
+    let model = compile(&cloud).unwrap();
+    let volume = Volume::build(&model, 96).unwrap();
+    let mut rgba = vec![0; 128 * 96 * 4];
+    volume
+        .render_transparent(View::default(), [128, 96], &mut rgba)
+        .unwrap();
+    let lit = rgba.chunks_exact(4).filter(|pixel| pixel[3] > 4).count();
+    assert!(lit > 90, "thin cloud vanished after sampling: {lit} pixels");
+
+    let mut revision = cloud.clone();
+    revision.generator_revision = 1;
+    assert_eq!(revision.validate().unwrap_err().field, "generator_revision");
+    let mut missing = cloud.clone();
+    missing.profile = None;
+    assert_eq!(missing.validate().unwrap_err().field, "profile");
+    let mut invalid = cloud;
+    if let Some(Profile::Cloud { thickness, .. }) = &mut invalid.profile {
+        *thickness = f32::NAN;
+    }
+    assert_eq!(invalid.validate().unwrap_err().field, "profile.thickness");
+
+    let mut dwarf = Recipe::star("white-dwarf", 13);
+    dwarf.scale_light_years = 0.012 * SOLAR_RADIUS_LIGHT_YEARS;
+    assert!(dwarf.validate().is_ok());
+    dwarf.scale_light_years = 1.0e-10;
+    assert_eq!(dwarf.validate().unwrap_err().field, "scale_light_years");
 }

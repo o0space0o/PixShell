@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { gunzipSync } from "node:zlib";
 
 const wasmPath = process.argv[2] ?? new URL(
     "./target/wasm32-unknown-unknown/release/pixshell_web.wasm",
@@ -25,6 +26,19 @@ function digest(buffer) {
     return createHash("sha256").update(buffer).digest("hex");
 }
 
+function initializeField(bytes) {
+    const address = engine.pixshell_request_buffer(bytes.length) >>> 0;
+    assert.ok(address);
+    new Uint8Array(engine.memory.buffer, address, bytes.length).set(bytes);
+    const status = engine.pixshell_init_field(37, 4);
+    const answer = new Uint8Array(
+        engine.memory.buffer,
+        engine.pixshell_reply() >>> 0,
+        engine.pixshell_reply_length() >>> 0,
+    );
+    return {status, result: JSON.parse(new TextDecoder().decode(answer))};
+}
+
 function studio(command, payload) {
     const bytes = new TextEncoder().encode(JSON.stringify(payload ?? null));
     const address = engine.pixshell_request_buffer(bytes.length) >>> 0;
@@ -44,7 +58,8 @@ function studio(command, payload) {
 assert.equal(engine.pixshell_pixels(), 0);
 assert.equal(engine.pixshell_init(37, 4), 1);
 assert.equal(engine.pixshell_journey_active(), 1);
-assert.equal(engine.pixshell_speed_gear(), 5);
+assert.equal(engine.pixshell_speed_step(), 0);
+assert.equal(studio(11).travelOptimization, 0);
 assert.equal(engine.pixshell_resize(width, height), 1);
 assert.equal(engine.pixshell_resize(0, 100), 0);
 assert.equal(engine.pixshell_resize(5120, 5120), 0);
@@ -71,11 +86,15 @@ assert.ok(dark > width * height / 2, "deep field should have a dark background")
 const launchDigest = digest(launch);
 
 engine.pixshell_command(2);
-assert.equal(engine.pixshell_speed_gear(), 6);
-for (let step = 0; step < 4; step += 1) engine.pixshell_command(2);
-assert.equal(engine.pixshell_speed_gear(), 8);
-for (let step = 0; step < 3; step += 1) engine.pixshell_command(1);
-assert.equal(engine.pixshell_speed_gear(), 5);
+assert.equal(engine.pixshell_speed_step(), 1);
+for (let step = 0; step < 15; step += 1) engine.pixshell_command(2);
+assert.equal(engine.pixshell_speed_step(), 16);
+assert.match(studio(11).speedLabel, /^\d.* ly\/s$/);
+for (let step = 0; step < 32; step += 1) engine.pixshell_command(1);
+assert.equal(engine.pixshell_speed_step(), -16);
+assert.match(studio(11).speedLabel, /^\d.* ly\/s$/);
+for (let step = 0; step < 16; step += 1) engine.pixshell_command(2);
+assert.equal(engine.pixshell_speed_step(), 0);
 engine.pixshell_key(4, 1);
 engine.pixshell_key(4, 0);
 frame(1 / 60, 1 / 60);
@@ -125,6 +144,27 @@ assert.notEqual(digest(frame(0, 0)), originalFrame);
 studio(13);
 assert.equal(digest(frame(0, 0)), originalFrame);
 
+engine.pixshell_travel_optimization(63);
+assert.equal(studio(11).travelOptimization, 63);
+studio(5, {library, seed: "0000000000000047"});
+assert.equal(studio(11).travelOptimization, 63);
+assert.match(studio(11).speedLabel, /cruise/i);
+studio(6, {seed: "0000000000000047"});
+assert.equal(studio(11).travelOptimization, 63);
+engine.pixshell_travel_optimization(128);
+assert.equal(studio(11).travelOptimization, 100);
+engine.pixshell_travel_optimization(0);
+assert.equal(studio(11).travelOptimization, 0);
+
+engine.pixshell_init(37, 5);
+assert.equal(engine.pixshell_resize(width, height), 1);
+assert.equal(engine.pixshell_coordinate_limit_reached(), 0);
+for (let step = 0; step < 100; step += 1) engine.pixshell_command(2);
+frame(1 / 60, 1 / 60);
+assert.equal(engine.pixshell_coordinate_limit_reached(), 1);
+engine.pixshell_command(3);
+assert.equal(engine.pixshell_coordinate_limit_reached(), 0);
+
 console.log("Engine checks passed. %d lit pixels at 320 × 180.", filled);
 for (const [sampleWidth, sampleHeight] of [[960, 540], [1920, 1080], [3840, 2160], [5120, 1440]]) {
     const samples = [];
@@ -141,3 +181,17 @@ for (const [sampleWidth, sampleHeight] of [[960, 540], [1920, 1080], [3840, 2160
     console.log("%d × %d sample median %s ms, %s MiB of Wasm memory.",
         sampleWidth, sampleHeight, samples[6].toFixed(1), (engine.memory.buffer.byteLength / 1048576).toFixed(1));
 }
+
+const fieldArchive = new URL("../../Assets/PixShell photographic deep field.deepfield.gz", import.meta.url);
+const startupField = gunzipSync(await readFile(fieldArchive));
+assert.equal(initializeField(new Uint8Array([0])).status, 0);
+const defaultField = initializeField(startupField);
+assert.equal(defaultField.status, 1, String(defaultField.result));
+assert.equal(defaultField.result.count, 32_768);
+assert.equal(engine.pixshell_journey_active(), 1);
+assert.equal(engine.pixshell_field_ready(), 0);
+assert.equal(engine.pixshell_resize(width, height), 1);
+for (let draws = 0; draws < 30 && engine.pixshell_field_ready() === 0; draws += 1) frame(0, 0);
+assert.equal(engine.pixshell_field_ready(), 1);
+assert.notEqual(digest(frame(0, 0)), launchDigest);
+console.log("Loaded and rendered the bundled %s (%d formations).", defaultField.result.name, defaultField.result.count);

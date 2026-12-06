@@ -12,11 +12,12 @@ let presentedWidth;
 let presentedHeight;
 
 const DRAW_ERROR = "The universe stopped rendering.";
+const MAX_FIELD_BYTES = 64 * 1024 * 1024;
 const requests = new Map([
   ["presets", 0], ["validate", 1], ["validate-recipe", 2], ["variants", 3],
   ["preview", 4], ["use-field", 5], ["built-in-field", 6], ["new-universe", 6],
   ["capture-begin", 7], ["capture-step", 8], ["capture-end", 9], ["author", 10],
-  ["place", 12], ["clear-placement", 13],
+  ["place", 12], ["clear-placement", 13], ["catalog", 14],
 ]);
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -36,15 +37,16 @@ function resize(nextWidth, nextHeight) {
   return true;
 }
 
-function reportControls() {
+function reportControls(force = false) {
   const journey = engine.pixshell_journey_active() === 1;
-  const gear = engine.pixshell_speed_gear();
+  const speedStep = engine.pixshell_speed_step();
+  const coordinateLimitReached = engine.pixshell_coordinate_limit_reached() === 1;
   const route = engine.pixshell_route();
   const angle = engine.pixshell_angle();
   const seed = [engine.pixshell_seed_high(), engine.pixshell_seed_low()]
     .map(word => (word >>> 0).toString(16).padStart(8, "0")).join("");
-  const controls = {journey, gear, route, angle, seed};
-  if (!previousControls || Object.keys(controls).some(key => controls[key] !== previousControls[key])) {
+  const controls = {journey, speedStep, route, angle, seed, coordinateLimitReached};
+  if (force || !previousControls || Object.keys(controls).some(key => controls[key] !== previousControls[key])) {
     previousControls = controls;
     const labels = engineRequest(11, null);
     postMessage({type: "controls", ...controls, ...labels});
@@ -70,7 +72,7 @@ function draw({seconds, width: nextWidth, height: nextHeight, buffer}) {
   const newAddress = engine.pixshell_pixels() >>> 0;
   const newBuffer = engine.memory.buffer;
   const length = width * height * 4;
-  const frame = {type: "frame", width, height};
+  const frame = {type: "frame", width, height, fieldReady: engine.pixshell_field_ready() === 1};
   if (context) {
     if (!image || pixelAddress !== newAddress || frameBuffer !== newBuffer) {
       pixelAddress = newAddress;
@@ -102,20 +104,68 @@ async function initialize(message) {
       return;
     }
   }
-  const response = await fetch(new URL("./pixshell_web.wasm", import.meta.url));
-  if (!response.ok) throw new Error("The PixShell engine file could not be loaded.");
-  const {instance} = await WebAssembly.instantiate(await response.arrayBuffer(), {});
-  const loaded = instance.exports;
+  const [wasm, archive] = await Promise.all([
+    fetchStartupAsset("./pixshell_web.wasm", "The PixShell engine file could not be loaded."),
+    fetchStartupAsset("./default-deep-field.gz", "The default Deep Field could not be downloaded."),
+  ]);
+  const {instance} = await WebAssembly.instantiate(wasm, {});
+  engine = instance.exports;
+  await writeDefaultField(archive);
   const seed = currentSeed();
-  if (loaded.pixshell_init(parseInt(seed.slice(8), 16), parseInt(seed.slice(0, 8), 16)) !== 1) {
-    throw new Error("The browser did not initialize the universe.");
+  const ok = engine.pixshell_init_field(parseInt(seed.slice(8), 16), parseInt(seed.slice(0, 8), 16)) === 1;
+  const field = engineReply(ok);
+  if (message.reducedMotion && engine.pixshell_journey_active() === 1) {
+    engine.pixshell_command(0);
   }
-  if (message.reducedMotion && loaded.pixshell_journey_active() === 1) {
-    loaded.pixshell_command(0);
-  }
-  engine = loaded;
+  engine.pixshell_travel_optimization(message.travelOptimization ?? 0);
   reportControls();
-  postMessage({type: "initialized"});
+  postMessage({type: "initialized", field});
+}
+
+async function fetchStartupAsset(name, errorMessage) {
+  try {
+    const response = await fetch(new URL(name, import.meta.url));
+    if (response.ok) return await response.arrayBuffer();
+  } catch {
+    // Report the requested asset so the user knows which startup step failed.
+  }
+  throw new Error(errorMessage);
+}
+
+async function writeDefaultField(archive) {
+  if (typeof DecompressionStream !== "function") {
+    throw new Error("This browser cannot open the bundled Deep Field archive.");
+  }
+  const header = new DataView(archive);
+  if (archive.byteLength < 18 || header.getUint16(0) !== 0x1f8b) {
+    throw new Error("The default Deep Field archive is invalid.");
+  }
+  // The bundled archive has one gzip member. Its trailer gives the exact
+  // expanded size so chunks can go directly into the engine's request buffer.
+  const length = header.getUint32(archive.byteLength - 4, true);
+  if (!length || length > MAX_FIELD_BYTES) {
+    throw new Error("The default Deep Field archive exceeds the supported size.");
+  }
+  const address = engine.pixshell_request_buffer(length) >>> 0;
+  if (!address) throw new Error("There is not enough memory to load the default Deep Field.");
+  const output = new Uint8Array(engine.memory.buffer, address, length);
+  const reader = new Blob([archive]).stream().pipeThrough(new DecompressionStream("gzip")).getReader();
+  let written = 0;
+  try {
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      if (value.byteLength > length - written) throw new Error("Unexpected field size.");
+      output.set(value, written);
+      written += value.byteLength;
+    }
+    if (written !== length) throw new Error("Incomplete field.");
+  } catch {
+    await reader.cancel().catch(() => {});
+    throw new Error("The default Deep Field archive could not be decompressed.");
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 function studioRequest({id, command, payload}) {
@@ -136,7 +186,8 @@ function studioRequest({id, command, payload}) {
     }
     const operation = requests.get(command);
     if (operation === undefined) throw new Error("The requested Studio command is unsupported.");
-    if (command === "use-field" || command === "built-in-field" || command === "new-universe") {
+    const changesUniverse = command === "use-field" || command === "built-in-field" || command === "new-universe";
+    if (changesUniverse) {
       payload = {...payload, seed: payload?.seed ?? currentSeed()};
     }
     const result = engineRequest(operation, payload);
@@ -147,7 +198,7 @@ function studioRequest({id, command, payload}) {
       transfers.push(result.buffer);
     }
     postMessage({type: "studio-result", id, result}, transfers);
-    reportControls();
+    reportControls(changesUniverse);
   } catch (error) {
     postMessage({type: "studio-result", id, error: error instanceof Error ? error.message : "The Studio request did not complete."});
   }
@@ -158,7 +209,10 @@ function engineRequest(operation, payload) {
   const address = engine.pixshell_request_buffer(bytes.length) >>> 0;
   if (!address) throw new Error("The Studio request exceeds the available memory.");
   new Uint8Array(engine.memory.buffer, address, bytes.length).set(bytes);
-  const ok = engine.pixshell_request(operation) === 1;
+  return engineReply(engine.pixshell_request(operation) === 1);
+}
+
+function engineReply(ok) {
   const raw = new Uint8Array(
     engine.memory.buffer,
     engine.pixshell_reply() >>> 0,
@@ -198,6 +252,9 @@ addEventListener("message", async ({data}) => {
             engine.pixshell_travel_profile(data.profile === "route" ? 0 : 1, data.index);
             reportControls();
           }
+          break;
+        case "travel-optimization":
+          engine.pixshell_travel_optimization(data.level);
           break;
         case "park":
           engine.pixshell_park(data.active ? 1 : 0);

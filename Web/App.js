@@ -12,6 +12,8 @@ const journey = byId("journey");
 const slower = byId("slower");
 const faster = byId("faster");
 const reset = byId("reset");
+const travelSpeedReadout = byId("travel-speed-readout");
+const coordinateNotices = document.querySelectorAll("[data-coordinate-limit]");
 const startup = byId("startup");
 const motion = matchMedia("(prefers-reduced-motion: reduce)");
 const labels = attachParticleLabels(byId("particle-text"));
@@ -381,7 +383,7 @@ const tips = [
   ["Your navigation", "The circular menu opens Guide, Travel, Universe, Capture, Controls, Display, and About. Open Travel to start or stop the journey or return to your starting position."],
   ["Move in any direction", "Select the viewport for manual travel. Use W and S to move forward or backward, A and D to move sideways, and E and Q to rise or descend. Steering takes over the journey."],
   ["Look and roll", "Drag the viewport or use the default arrow keys to look. Z and C roll by default. On a touch screen, drag to look and hold the movement arrows to move."],
-  ["Choose your route", "Open Travel → Navigation to change your speed, route style, and camera angle. In manual travel, hold Shift for a boost, R for cruise, or both for long-range travel."],
+  ["Choose your route", "Open Travel → Navigation to choose how fast you move and where you look. Adjust travel optimization to spread formation selection work across frames. Hold Shift to boost manual travel, R for cruise, or both for long-range travel."],
   ["Pass through the field", "Distant stars fade smoothly as you pass their near limit. Galaxy formations fade before crossing the camera. Select Return home in Travel to reset your position."],
   ["Adjust your view", "Open Display for Interface scale and Render size. Interface scale changes the controls and text. Render size sets the universe resolution. Display also shows the physical viewport and drawn frame."],
   ["View space without controls", "Use the control icon in the title bar or the center of the circular menu to hide the interface while the journey continues. Restore it to resume the guide where you left it."],
@@ -682,6 +684,8 @@ if (/^https:\/\/apps\.microsoft\.com\/detail\/[a-z\d]{12}$/i.test(storeListing))
 const activeActions = new Map();
 const routeButton = byId("route-style");
 const angleButton = byId("camera-angle");
+const optimizationInput = byId("travel-optimization");
+const optimizationStorageKey = "pixshell.high-speed-optimization";
 const seedButton = byId("copy-field-seed");
 const qualityOptions = {
   balanced: {pixels: 960 * 540, axis: 1920, description: "Limits the frame to 518,400 pixels to improve animation speed."},
@@ -693,11 +697,23 @@ const qualityButtons = [...document.querySelectorAll("[data-quality]")];
 const qualityStorageStatus = byId("quality-storage-status");
 const sessionBudgetNotice = "This render budget applies for this session. Browser storage is unavailable.";
 let quality = "maximum";
+let travelOptimization = 0;
 try {
   const savedBudget = localStorage.getItem(renderBudgetKey);
   if (qualityButtons.some((button) => button.dataset.quality === savedBudget)) quality = savedBudget;
 } catch {
   qualityStorageStatus.textContent = sessionBudgetNotice;
+}
+try {
+  const saved = localStorage.getItem(optimizationStorageKey);
+  if (saved === "on") {
+    travelOptimization = 50;
+    localStorage.setItem(optimizationStorageKey, String(travelOptimization));
+  } else if (saved !== null && /^\d{1,3}$/.test(saved)) {
+    travelOptimization = Math.min(100, Number(saved));
+  }
+} catch {
+  // The default keeps full detail when a preference cannot be read.
 }
 
 function showQualitySelection() {
@@ -706,6 +722,8 @@ function showQualitySelection() {
 }
 
 showQualitySelection();
+optimizationInput.value = String(travelOptimization);
+showTravelOptimization();
 
 let worker;
 let engineReady = false;
@@ -724,10 +742,9 @@ let rejectedSize;
 let standardContext;
 let transferBuffer;
 let journeyActive = false;
-let gear = 5;
+let coordinateLimitReached = false;
 let route = 0;
 let angle = 0;
-let maxGear = 8;
 let routeCount = 5;
 let angleCount = 5;
 let speedLabel = "Cruise";
@@ -1104,7 +1121,7 @@ function rejectFrame({width, height}) {
   scheduleFrame();
 }
 
-function acceptFrame({width, height, buffer}) {
+function acceptFrame({width, height, buffer, fieldReady}) {
   if (buffer) {
     if (canvas.width !== width) canvas.width = width;
     if (canvas.height !== height) canvas.height = height;
@@ -1117,7 +1134,7 @@ function acceptFrame({width, height, buffer}) {
     reportSizes();
   }
   drawing = false;
-  if (!ready) {
+  if (!ready && fieldReady) {
     ready = true;
     pauseStartupClock();
     startup.hidden = true;
@@ -1160,23 +1177,33 @@ function monitorDisplay() {
 
 function updateControls() {
   journey.disabled = !ready;
-  slower.disabled = !ready || gear === 0;
-  faster.disabled = !ready || gear === maxGear;
+  slower.disabled = !ready;
+  faster.disabled = !ready;
   reset.disabled = !ready;
   routeButton.disabled = !ready;
   angleButton.disabled = !ready;
+  optimizationInput.disabled = !ready;
+  travelSpeedReadout.hidden = !ready;
+  for (const notice of coordinateNotices) notice.hidden = !ready || !coordinateLimitReached;
   for (const pad of document.querySelectorAll("[data-flight]")) pad.disabled = !ready;
   updateFieldControls();
   updateCapture(capture.status());
   if (!ready) return;
   state.textContent = journeyActive ? "Journey active" : "Manual travel";
   state.dataset.active = String(journeyActive);
+  travelSpeedReadout.textContent = speedLabel;
   byId("gear").textContent = speedLabel;
   byId("route-value").textContent = routeLabel;
   byId("angle-value").textContent = angleLabel;
   seedButton.hidden = !worldSeed;
   byId("travel-seed").textContent = worldSeed ?? "";
   journey.textContent = journeyActive ? "Stop journey" : "Start journey";
+}
+
+function showTravelOptimization() {
+  const percentage = optimizationInput.value + "%";
+  optimizationInput.setAttribute("aria-valuetext", percentage);
+  byId("travel-optimization-value").textContent = percentage;
 }
 
 function sendCommand(command) {
@@ -1248,6 +1275,20 @@ routeButton.addEventListener("click", () => {
 });
 angleButton.addEventListener("click", () => {
   if (ready) worker.postMessage({type: "travel-profile", profile: "angle", index: (angle + 1) % angleCount});
+});
+optimizationInput.addEventListener("input", showTravelOptimization);
+optimizationInput.addEventListener("change", () => {
+  if (!ready) return;
+  travelOptimization = optimizationInput.valueAsNumber;
+  showTravelOptimization();
+  worker.postMessage({type: "travel-optimization", level: travelOptimization});
+  const notice = byId("travel-notice");
+  try {
+    localStorage.setItem(optimizationStorageKey, String(travelOptimization));
+    notice.textContent = "";
+  } catch {
+    notice.textContent = "This setting applies for this session. Browser storage is unavailable.";
+  }
 });
 seedButton.addEventListener("click", async () => {
   const notice = byId("travel-notice");
@@ -1394,7 +1435,7 @@ function rendererFailure(message, allowStandard) {
 installNativeCaption();
 monitorDisplay();
 shell.dataset.rendererState = "starting";
-if (useStandard) byId("startup-title").textContent = "Generating the universe with Standard canvas";
+if (useStandard) byId("startup-title").textContent = "Loading the Deep Field with Standard canvas";
 try {
   if (typeof Worker !== "function" || typeof WebAssembly !== "object") {
     rendererFailure("PixShell requires WebAssembly and module workers.", false);
@@ -1415,6 +1456,7 @@ try {
       try {
         if (data.type === "error") rendererFailure(data.message, Boolean(data.allowStandard));
         else if (data.type === "initialized") {
+          setField(data.field);
           engineReady = true;
           scheduleFrame();
         } else if (data.type === "frame") acceptFrame(data);
@@ -1422,10 +1464,10 @@ try {
         else if (data.type === "studio-result") acceptEngineResult(data);
         else if (data.type === "controls") {
           journeyActive = data.journey;
-          gear = data.gear;
+          coordinateLimitReached = data.coordinateLimitReached;
           route = data.route;
           angle = data.angle;
-          ({speedLabel, routeLabel, angleLabel, maxGear} = data);
+          ({speedLabel, routeLabel, angleLabel} = data);
           routeCount = data.styleCount ?? routeCount;
           angleCount = data.angleCount ?? angleCount;
           worldSeed = data.seed;
@@ -1439,6 +1481,7 @@ try {
       type: "initialize",
       canvas: detached,
       reducedMotion: motion.matches,
+      travelOptimization,
     }, detached ? [detached] : []);
     scheduleStartupClock();
   }

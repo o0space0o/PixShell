@@ -2,11 +2,12 @@
 
 use std::f32::consts::TAU;
 
-use crate::Recipe;
 use crate::random::{mix_seed, signed_unit, unit};
+use crate::{Recipe, SOLAR_RADIUS_LIGHT_YEARS};
 
 const GRANULE_SEED: u64 = 0x7d7a_3ab9_5cf5_873f;
 const ACTIVITY_SEED: u64 = 0x31a0_81ef_7f0e_693d;
+const EVOLVED_CONVECTION_REVISION: u32 = 3;
 
 /// Deterministic radiance on the unit sphere. The outer boundary represents the
 /// visible photosphere. Its interior is optically thick in visible light.
@@ -15,11 +16,24 @@ pub struct Photosphere {
     quiet: [f32; 3],
     spot_tint: [f32; 3],
     limb_darkening: f32,
-    granulation: f32,
+    convection: Convection,
     activity: f32,
-    cell_frequency: f32,
     grain_seed: u32,
     spots: Vec<Spot>,
+}
+
+#[derive(Clone, Debug)]
+enum Convection {
+    Legacy {
+        strength: f32,
+        frequency: f32,
+    },
+    Photospheric {
+        strength: f32,
+        fine_frequency: f32,
+        evolved_fraction: f32,
+        evolved_frequency: f32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -52,11 +66,35 @@ impl Photosphere {
         let spot_tint = std::array::from_fn(|channel| {
             (cool_spectrum[channel] / quiet_spectrum[channel]).clamp(0.35, 1.05)
         });
-        // Hot radiative envelopes should not show the Sun's strong granular
-        // convection. Preserve only a weak fine-scale residual at high T.
-        let cool_envelope = 1.0 - ease(7_150.0, 10_400.0, temperature_kelvin);
-        let granulation = granulation * (0.038 + 0.962 * cool_envelope);
-        let activity = activity * (0.30 + 0.70 * cool_envelope);
+        let legacy = recipe.generator_revision < EVOLVED_CONVECTION_REVISION;
+        let fine_seed = unit(recipe.seed, GRANULE_SEED, 1);
+        let radius_solar = recipe.scale_light_years / SOLAR_RADIUS_LIGHT_YEARS;
+        let (convection, activity) = if legacy {
+            let cool_envelope = 1.0 - ease(7_150.0, 10_400.0, temperature_kelvin);
+            (
+                Convection::Legacy {
+                    strength: granulation * (0.038 + 0.962 * cool_envelope),
+                    frequency: 103.0 + 26.0 * fine_seed,
+                },
+                activity * (0.30 + 0.70 * cool_envelope),
+            )
+        } else {
+            // Radius and temperature distinguish these display regimes without
+            // inferring a luminosity class or mass from appearance alone.
+            let nondegenerate = ease(0.04, 0.065, radius_solar);
+            let cool_envelope = 1.0 - ease(7_100.0, 11_400.0, temperature_kelvin);
+            let cool_giant = 1.0 - ease(4_800.0, 6_700.0, temperature_kelvin);
+            let evolved_fraction = ease(0.95, 2.45, radius_solar.log10()) * cool_giant;
+            (
+                Convection::Photospheric {
+                    strength: granulation * cool_envelope * nondegenerate,
+                    fine_frequency: 248.0 + 48.0 * fine_seed,
+                    evolved_fraction,
+                    evolved_frequency: 1.95 + 0.68 * unit(recipe.seed, GRANULE_SEED, 2),
+                },
+                activity * cool_envelope * nondegenerate * (1.0 - 0.88 * evolved_fraction),
+            )
+        };
         let count = 3 + (unit(recipe.seed, ACTIVITY_SEED, 1) * 4.0) as usize;
         let spots = if activity == 0.0 {
             Vec::new()
@@ -85,9 +123,8 @@ impl Photosphere {
             quiet,
             spot_tint,
             limb_darkening,
-            granulation,
+            convection,
             activity,
-            cell_frequency: 103.0 + 26.0 * unit(recipe.seed, GRANULE_SEED, 1),
             grain_seed: salt as u32 ^ (salt >> 32) as u32,
             spots,
         }
@@ -102,6 +139,14 @@ impl Photosphere {
         1.0 - self.limb_darkening * (1.0 - cosine_to_view.clamp(0.0, 1.0))
     }
 
+    /// Disk-center reference radiance for an unresolved optical source.
+    pub fn reference_color(&self) -> [f32; 3] {
+        match self.convection {
+            Convection::Legacy { .. } => self.surface([0.0, 0.0, 1.0], 1.0),
+            Convection::Photospheric { .. } => self.quiet,
+        }
+    }
+
     /// Display-linear source RGB for a surface direction and viewing angle.
     /// Texture is attached to the rotating model in all three dimensions.
     pub fn surface(&self, normal: [f32; 3], cosine_to_view: f32) -> [f32; 3] {
@@ -113,30 +158,7 @@ impl Photosphere {
             return [0.0; 3];
         }
         let normal = normal.map(|component| component * length_squared.sqrt().recip());
-        let variation = if self.granulation > 0.0 {
-            let local = normal.map(|axis| self.cell_frequency * axis);
-            let warped = std::array::from_fn(|axis| {
-                let offset = 19.0 * axis as f32;
-                let texture = grain(
-                    local.map(|coordinate| coordinate * 1.07 + offset),
-                    self.grain_seed ^ 0x7d09_9fc5,
-                );
-                local[axis] + (texture - 0.5)
-            });
-            let cells = convection(warped, self.grain_seed);
-            let granules = grain(
-                normal.map(|axis| 327.0 * axis),
-                self.grain_seed ^ 0x61d0_49bb,
-            );
-            let groups = grain(
-                normal.map(|axis| 29.0 * axis),
-                self.grain_seed ^ 0xa73b_46f2,
-            );
-            1.0 + self.granulation
-                * (0.36 * (cells - 0.64) + 0.115 * (granules - 0.5) + 0.075 * (groups - 0.5))
-        } else {
-            1.0
-        };
+        let variation = self.convection.variation(normal, self.grain_seed);
         let deficit = self.activity
             * self
                 .spots
@@ -147,7 +169,7 @@ impl Photosphere {
         std::array::from_fn(|channel| {
             self.quiet[channel]
                 * limb
-                * variation
+                * variation[channel]
                 * (1.0 - deficit)
                 * (1.0 + deficit * (self.spot_tint[channel] - 1.0))
         })
@@ -196,6 +218,64 @@ impl Photosphere {
         let normal =
             std::array::from_fn(|axis| (closest[axis] + side * cosine * direction[axis]) as f32);
         Some(self.surface(normal, cosine as f32))
+    }
+}
+
+impl Convection {
+    fn variation(&self, normal: [f32; 3], seed: u32) -> [f32; 3] {
+        match *self {
+            Self::Legacy {
+                strength,
+                frequency,
+            } if strength > 0.0 => {
+                let cells = warped_cells(normal, frequency, seed);
+                let granules = grain(normal.map(|axis| 327.0 * axis), seed ^ 0x61d0_49bb);
+                let groups = grain(normal.map(|axis| 29.0 * axis), seed ^ 0xa73b_46f2);
+                [1.0 + strength
+                    * (0.36 * (cells - 0.64) + 0.115 * (granules - 0.5) + 0.075 * (groups - 0.5));
+                    3]
+            }
+            Self::Photospheric {
+                strength,
+                fine_frequency,
+                evolved_fraction,
+                evolved_frequency,
+            } if strength > 0.0 => {
+                let fine = warped_cells(normal, fine_frequency, seed);
+                let groups = grain(normal.map(|axis| 37.0 * axis), seed ^ 0xa73b_46f2);
+                let small_scale = (1.0 - 0.84 * evolved_fraction)
+                    * (0.205 * (fine - 0.64) + 0.026 * (groups - 0.5));
+                let large_scale = if evolved_fraction > 0.0 {
+                    // Infrared interferometry of pi¹ Gruis resolves granules
+                    // around one quarter of the diameter. Supergiants show
+                    // large brightness variations at millimeter wavelengths,
+                    // so retain an irregular low-order field under the cells.
+                    let local = normal.map(|axis| evolved_frequency * axis);
+                    let warped = std::array::from_fn(|axis| {
+                        let distortion = grain(
+                            local.map(|coordinate| coordinate * 0.73 + 12.5 * axis as f32),
+                            seed ^ 0xd3c7_70ab,
+                        );
+                        local[axis] + 0.82 * (distortion - 0.5)
+                    });
+                    let cells = grain(warped, seed ^ 0x24f7_3b9d);
+                    let envelope = grain(normal.map(|axis| 0.86 * axis), seed ^ 0xdc6e_9d2b);
+                    let texture = grain(warped.map(|axis| axis * 3.8), seed ^ 0x8bc4_e173);
+                    let hotspot = ease(0.47, 0.82, cells) * ease(0.33, 0.76, envelope);
+                    evolved_fraction
+                        * (1.29 * (cells - 0.50)
+                            + 0.47 * (envelope - 0.50)
+                            + 0.66 * hotspot
+                            + 0.27 * (0.5 + cells) * (texture - 0.50))
+                } else {
+                    0.0
+                };
+                [0.85, 1.0, 1.17].map(|sensitivity| {
+                    (1.0 + strength * (small_scale + sensitivity * large_scale)).max(0.18)
+                })
+            }
+            _ => [1.0; 3],
+        }
     }
 }
 
@@ -263,6 +343,19 @@ fn cell_hash([x, y, z]: [i32; 3], seed: u32) -> u32 {
     hash ^ (hash >> 16)
 }
 
+fn warped_cells(normal: [f32; 3], frequency: f32, seed: u32) -> f32 {
+    let local = normal.map(|axis| frequency * axis);
+    let warped = std::array::from_fn(|axis| {
+        let offset = 19.0 * axis as f32;
+        let texture = grain(
+            local.map(|coordinate| coordinate * 1.07 + offset),
+            seed ^ 0x7d09_9fc5,
+        );
+        local[axis] + (texture - 0.5)
+    });
+    convection(warped, seed)
+}
+
 fn convection(position: [f32; 3], seed: u32) -> f32 {
     let floor = position.map(|axis| axis.floor() as i32);
     let part: [f32; 3] = std::array::from_fn(|axis| position[axis] - floor[axis] as f32);
@@ -315,4 +408,72 @@ pub(super) fn spectral_rgb(temperature_kelvin: f32) -> [f32; 3] {
     });
     let maximum = radiance.into_iter().fold(0.0, f32::max);
     radiance.map(|value| value / maximum)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn photosphere(radius_solar: f32, temperature: f32, revision: u32) -> Photosphere {
+        let mut recipe = Recipe::star("convection-review", 0x7d09_fc48_c615_0287);
+        recipe.scale_light_years = radius_solar * SOLAR_RADIUS_LIGHT_YEARS;
+        recipe.generator_revision = revision;
+        Photosphere::new(&recipe, temperature, 0.62, 1.0, 0.0)
+    }
+
+    fn angular_difference(surface: &Photosphere, separation: f32) -> f32 {
+        let mut total = 0.0;
+        for index in 0..180 {
+            let angle = index as f32 * TAU / 180.0;
+            let (sin, cos) = angle.sin_cos();
+            let (next_sin, next_cos) = (angle + separation).sin_cos();
+            let first = surface.surface([cos, sin, 0.0], 1.0)[0];
+            let second = surface.surface([next_cos, next_sin, 0.0], 1.0)[0];
+            total += (first - second).abs();
+        }
+        total / 180.0
+    }
+
+    #[test]
+    fn evolved_surfaces_have_coherent_cells_on_larger_angular_scales() {
+        let giant = photosphere(320.0, 3_900.0, EVOLVED_CONVECTION_REVISION);
+        let dwarf = photosphere(0.55, 3_900.0, EVOLVED_CONVECTION_REVISION);
+        let near = 0.015;
+        let far = 0.46;
+        assert!(angular_difference(&giant, far) > 3.0 * angular_difference(&giant, near));
+        assert!(angular_difference(&giant, far) > 2.0 * angular_difference(&dwarf, far));
+        assert!(angular_difference(&dwarf, near) > 0.55 * angular_difference(&dwarf, far));
+        assert_eq!(giant.reference_color(), dwarf.reference_color());
+    }
+
+    #[test]
+    fn radiative_and_degenerate_photospheres_keep_a_quiet_disk() {
+        let mut recipe = Recipe::star("quiet-disk-review", 256);
+        for (radius_solar, temperature) in [(0.01, 5_000.0), (12.0, 18_000.0)] {
+            recipe.scale_light_years = radius_solar * SOLAR_RADIUS_LIGHT_YEARS;
+            let surface = Photosphere::new(&recipe, temperature, 0.61, 1.0, 1.0);
+            assert!(surface.spots.is_empty());
+            assert_eq!(angular_difference(&surface, 0.64), 0.0);
+            assert_eq!(
+                surface.surface([0.0, 0.0, 1.0], 1.0),
+                surface.reference_color()
+            );
+        }
+    }
+
+    #[test]
+    fn earlier_revisions_keep_the_same_fine_pattern_at_every_physical_scale() {
+        let giant = photosphere(320.0, 3_900.0, 2);
+        let dwarf = photosphere(0.55, 3_900.0, 2);
+        assert!(angular_difference(&dwarf, 0.47) > 0.02);
+        for index in 0..64 {
+            let angle = index as f32 * TAU / 64.0;
+            let (sin, cos) = angle.sin_cos();
+            assert_eq!(
+                giant.surface([cos, sin, 0.0], 1.0),
+                dwarf.surface([cos, sin, 0.0], 1.0)
+            );
+        }
+        assert_eq!(giant.reference_color(), giant.surface([0.0, 0.0, 1.0], 1.0));
+    }
 }

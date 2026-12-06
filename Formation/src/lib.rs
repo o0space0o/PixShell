@@ -10,10 +10,12 @@ use serde::{Deserialize, Serialize};
 
 pub mod author;
 pub mod batch;
+pub mod catalog;
 pub mod curated;
 pub mod format;
 pub mod volume;
 
+mod cloud;
 mod point_spread;
 mod populations;
 mod random;
@@ -27,11 +29,15 @@ pub use star::Photosphere;
 
 /// The IAU nominal solar radius in Julian light-years.
 pub const SOLAR_RADIUS_LIGHT_YEARS: f32 = 7.353_555e-8;
-pub const MIN_STAR_RADIUS_LIGHT_YEARS: f32 = 5.0e-9;
+pub const MIN_STAR_RADIUS_LIGHT_YEARS: f32 = 3.0e-10;
 pub const MAX_STAR_RADIUS_LIGHT_YEARS: f32 = 2.0e-4;
 pub const MIN_STAR_TEMPERATURE_KELVIN: f32 = 2_300.0;
 pub const MAX_STAR_TEMPERATURE_KELVIN: f32 = 45_000.0;
-pub const GENERATOR_REVISION: u32 = 2;
+pub const MIN_CLOUD_RADIUS_LIGHT_YEARS: f32 = 0.02;
+pub const MAX_CLOUD_RADIUS_LIGHT_YEARS: f32 = 4_000.0;
+pub const GENERATOR_REVISION: u32 = 4;
+pub const ELLIPTICAL_STRUCTURE_REVISION: u32 = 4;
+const FIRST_STAR_AND_CLOUD_REVISION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,6 +47,7 @@ pub enum Family {
     Elliptical,
     GlobularCluster,
     Star,
+    Cloud,
 }
 
 pub const SUPPORTED_FAMILIES: &[Family] = &[
@@ -49,7 +56,60 @@ pub const SUPPORTED_FAMILIES: &[Family] = &[
     Family::Elliptical,
     Family::GlobularCluster,
     Family::Star,
+    Family::Cloud,
 ];
+
+/// Large-scale geometry of a gas and dust volume.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudShape {
+    Diffuse,
+    Shell,
+    NestedShell,
+    Bipolar,
+    Quadrupolar,
+    Torus,
+    Barrel,
+    BowShock,
+    Filaments,
+    Pillars,
+    Jets,
+    FilledCenter,
+}
+
+impl CloudShape {
+    pub const ALL: &[Self] = &[
+        Self::Diffuse,
+        Self::Shell,
+        Self::NestedShell,
+        Self::Bipolar,
+        Self::Quadrupolar,
+        Self::Torus,
+        Self::Barrel,
+        Self::BowShock,
+        Self::Filaments,
+        Self::Pillars,
+        Self::Jets,
+        Self::FilledCenter,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Diffuse => "Diffuse cloud",
+            Self::Shell => "Shell",
+            Self::NestedShell => "Nested shells",
+            Self::Bipolar => "Bipolar lobes",
+            Self::Quadrupolar => "Quadrupolar lobes",
+            Self::Torus => "Torus",
+            Self::Barrel => "Open barrel",
+            Self::BowShock => "Bow shock",
+            Self::Filaments => "Filaments",
+            Self::Pillars => "Pillars",
+            Self::Jets => "Collimated jets",
+            Self::FilledCenter => "Filled center",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -76,9 +136,9 @@ pub struct Shape {
 pub struct Appearance {
     /// Older disk and bulge, in linear RGB.
     pub stellar_color: [f32; 3],
-    /// Young stars in the spiral ridges, in linear RGB.
+    /// Young spiral stars or the secondary ionized component of a cloud, in linear RGB.
     pub young_color: [f32; 3],
-    /// Emission gas in star-forming knots, in linear RGB.
+    /// Primary emission from star-forming gas or an ionized cloud, in linear RGB.
     pub gas_color: [f32; 3],
     pub stellar_light: f32,
     pub arm_light: f32,
@@ -86,7 +146,7 @@ pub struct Appearance {
     pub dust_density: f32,
 }
 
-/// Shape controls for spheroids, resolved stellar populations, and photospheres.
+/// Shape controls for volumetric clouds, spheroids, stellar populations, and photospheres.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Profile {
@@ -109,6 +169,18 @@ pub enum Profile {
         granulation: f32,
         activity: f32,
     },
+    Cloud {
+        /// Large-scale support of the gas and dust field.
+        shape: CloudShape,
+        /// Transverse flattening relative to the longest axis.
+        axis_ratio: f32,
+        /// Cavity, lobe spacing, or core scale within the selected morphology.
+        cavity: f32,
+        /// Characteristic width of the shell, ridge, or stream.
+        thickness: f32,
+        /// Seeded deformation and density contrast.
+        structure: f32,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -116,7 +188,23 @@ pub enum Profile {
 pub struct Motion {
     pub rotation_radians_per_second: f32,
     pub orbit_period_seconds: f32,
+    /// Semimajor radius of the formation's orbit, in light-years.
     pub orbit_radius_light_years: f32,
+    /// Semiminor radius divided by the semimajor radius.
+    #[serde(
+        default = "default_orbit_axis_ratio",
+        skip_serializing_if = "is_circular_orbit"
+    )]
+    pub orbit_axis_ratio: f32,
+    /// Tilt the orbital plane from local +Y toward local +Z, in radians.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub orbit_inclination_radians: f32,
+    /// Rotate the orbit's line of nodes from local +X toward local +Y, in radians.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub orbit_ascending_node_radians: f32,
+    /// Reverse orbital phase progression while preserving the authored starting position.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub orbit_retrograde: bool,
     pub phase_radians: f32,
     /// Length of the authored transition, on the same local track clock.
     pub duration_seconds: f32,
@@ -124,10 +212,26 @@ pub struct Motion {
     pub fade_out_seconds: f32,
 }
 
+fn default_orbit_axis_ratio() -> f32 {
+    1.0
+}
+
+fn is_circular_orbit(value: &f32) -> bool {
+    *value == default_orbit_axis_ratio()
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotionPose {
     pub rotation_radians: f32,
-    /// XY offset from the authored position, which is the position at time zero.
+    /// Local 3D offset from the authored position, which is the position at time zero.
     pub orbit_offset_light_years: [f32; 3],
     pub intensity: f32,
 }
@@ -139,30 +243,62 @@ impl Motion {
         let tau = std::f64::consts::TAU;
         let phase = f64::from(self.phase_radians);
         let spin = f64::from(self.rotation_radians_per_second);
-        let period = f64::from(self.orbit_period_seconds);
         let rotation = if spin == 0.0 {
             phase
         } else {
             phase + seconds.rem_euclid(tau / spin.abs()) * spin
         };
-        let orbit = phase + seconds.rem_euclid(period) / period * tau;
-        let (origin_y, origin_x) = phase.sin_cos();
-        let (orbit_y, orbit_x) = orbit.sin_cos();
-        let radius = f64::from(self.orbit_radius_light_years);
-        let intensity = fade_progress(seconds, self.fade_in_seconds)
+        MotionPose {
+            rotation_radians: rotation.rem_euclid(tau) as f32,
+            orbit_offset_light_years: self.orbit_offset(seconds, phase),
+            intensity: self.intensity_at(seconds),
+        }
+    }
+
+    /// Evaluate only the emission envelope for unresolved sources.
+    pub fn intensity_at(&self, seconds: f64) -> f32 {
+        let seconds = if seconds.is_finite() { seconds } else { 0.0 };
+        fade_progress(seconds, self.fade_in_seconds)
             * fade_progress(
                 f64::from(self.duration_seconds) - seconds,
                 self.fade_out_seconds,
-            );
-        MotionPose {
-            rotation_radians: rotation.rem_euclid(tau) as f32,
-            orbit_offset_light_years: [
-                ((orbit_x - origin_x) * radius) as f32,
-                ((orbit_y - origin_y) * radius) as f32,
-                0.0,
-            ],
-            intensity,
+            )
+    }
+
+    fn orbit_offset(&self, seconds: f64, phase: f64) -> [f32; 3] {
+        let radius = f64::from(self.orbit_radius_light_years);
+        if radius == 0.0 {
+            return [0.0; 3];
         }
+        let period = f64::from(self.orbit_period_seconds);
+        let elapsed = seconds.rem_euclid(period);
+        if elapsed == 0.0 {
+            return [0.0; 3];
+        }
+        let arc = elapsed / period * std::f64::consts::TAU;
+        let orbit = if self.orbit_retrograde {
+            phase - arc
+        } else {
+            phase + arc
+        };
+        let (origin_y, origin_x) = phase.sin_cos();
+        let (orbit_y, orbit_x) = orbit.sin_cos();
+        let x = (orbit_x - origin_x) * radius;
+        let y = (orbit_y - origin_y) * radius * f64::from(self.orbit_axis_ratio);
+        if self.orbit_inclination_radians == 0.0 && self.orbit_ascending_node_radians == 0.0 {
+            return [x as f32, y as f32, 0.0];
+        }
+
+        // Tip the ellipse around its line of nodes, then orient that line in
+        // the formation's reference plane. Both positions use the same basis.
+        let (tilt_sin, tilt_cos) = f64::from(self.orbit_inclination_radians).sin_cos();
+        let (node_sin, node_cos) = f64::from(self.orbit_ascending_node_radians).sin_cos();
+        let planar_y = y * tilt_cos;
+        [
+            (x * node_cos - planar_y * node_sin) as f32,
+            (x * node_sin + planar_y * node_cos) as f32,
+            (y * tilt_sin) as f32,
+        ]
     }
 }
 
@@ -240,6 +376,10 @@ impl Recipe {
                 rotation_radians_per_second: std::f32::consts::TAU / 120.0,
                 orbit_period_seconds: 90.0,
                 orbit_radius_light_years: 0.0,
+                orbit_axis_ratio: default_orbit_axis_ratio(),
+                orbit_inclination_radians: 0.0,
+                orbit_ascending_node_radians: 0.0,
+                orbit_retrograde: false,
                 phase_radians: 0.0,
                 duration_seconds: 20.0,
                 fade_in_seconds: 0.0,
@@ -261,7 +401,7 @@ impl Recipe {
         recipe
     }
 
-    /// An older stellar population with a smooth triaxial light profile.
+    /// An older triaxial stellar population with a compact nucleus.
     pub fn elliptical(id: impl Into<String>, seed: u64) -> Self {
         let mut recipe = Self::spiral(id, seed);
         recipe.family = Family::Elliptical;
@@ -322,9 +462,32 @@ impl Recipe {
         recipe
     }
 
+    /// An ionized gas and dust volume with separately editable shape and light.
+    pub fn cloud(id: impl Into<String>, seed: u64) -> Self {
+        let mut recipe = Self::spiral(id, seed);
+        recipe.family = Family::Cloud;
+        recipe.scale_light_years = 12.0;
+        recipe.profile = Some(Profile::Cloud {
+            shape: CloudShape::Diffuse,
+            axis_ratio: 0.72,
+            cavity: 0.50,
+            thickness: 0.11,
+            structure: 0.66,
+        });
+        recipe.appearance.young_color = [0.26, 0.70, 1.0];
+        recipe.appearance.gas_color = [1.0, 0.21, 0.35];
+        recipe.appearance.stellar_light = 0.0;
+        recipe.appearance.arm_light = 2.9;
+        recipe.appearance.gas_light = 4.8;
+        recipe.appearance.dust_density = 1.8;
+        recipe.motion.rotation_radians_per_second *= 0.65;
+        recipe
+    }
+
     pub fn validate(&self) -> Result<(), ModelError> {
         if !(legacy_generator_revision()..=GENERATOR_REVISION).contains(&self.generator_revision)
-            || (self.family == Family::Star && self.generator_revision < GENERATOR_REVISION)
+            || (matches!(self.family, Family::Star | Family::Cloud)
+                && self.generator_revision < FIRST_STAR_AND_CLOUD_REVISION)
         {
             return Err(ModelError::new(
                 "generator_revision",
@@ -348,10 +511,10 @@ impl Recipe {
         let shape = &self.shape;
         let appearance = &self.appearance;
         let motion = &self.motion;
-        let [min_radius, max_radius] = if self.family == Family::Star {
-            [MIN_STAR_RADIUS_LIGHT_YEARS, MAX_STAR_RADIUS_LIGHT_YEARS]
-        } else {
-            [1.0, 10_000_000.0]
+        let [min_radius, max_radius] = match self.family {
+            Family::Star => [MIN_STAR_RADIUS_LIGHT_YEARS, MAX_STAR_RADIUS_LIGHT_YEARS],
+            Family::Cloud => [MIN_CLOUD_RADIUS_LIGHT_YEARS, MAX_CLOUD_RADIUS_LIGHT_YEARS],
+            _ => [1.0, 10_000_000.0],
         };
         for (field, value, min, max) in [
             (
@@ -397,6 +560,24 @@ impl Recipe {
                 motion.orbit_radius_light_years,
                 0.0,
                 10_000_000.0,
+            ),
+            (
+                "motion.orbit_axis_ratio",
+                motion.orbit_axis_ratio,
+                0.10,
+                1.0,
+            ),
+            (
+                "motion.orbit_inclination_radians",
+                motion.orbit_inclination_radians,
+                0.0,
+                std::f32::consts::PI,
+            ),
+            (
+                "motion.orbit_ascending_node_radians",
+                motion.orbit_ascending_node_radians,
+                -std::f32::consts::TAU,
+                std::f32::consts::TAU,
             ),
             (
                 "motion.phase_radians",
@@ -547,6 +728,30 @@ impl Recipe {
                     }
                 }
             }
+            (
+                Family::Cloud,
+                Some(Profile::Cloud {
+                    axis_ratio,
+                    cavity,
+                    thickness,
+                    structure,
+                    ..
+                }),
+            ) => {
+                for (field, value, min, max) in [
+                    ("profile.axis_ratio", *axis_ratio, 0.14, 1.0),
+                    ("profile.cavity", *cavity, 0.08, 0.90),
+                    ("profile.thickness", *thickness, 0.02, 0.35),
+                    ("profile.structure", *structure, 0.0, 1.0),
+                ] {
+                    if !(min..=max).contains(&value) {
+                        return Err(ModelError::new(
+                            field,
+                            "value is outside its finite supported range",
+                        ));
+                    }
+                }
+            }
             _ => {
                 return Err(ModelError::new(
                     "profile",
@@ -625,6 +830,7 @@ enum Model {
     Elliptical(populations::Elliptical),
     Cluster(populations::Cluster),
     Star(Photosphere),
+    Cloud(cloud::Cloud),
 }
 
 pub fn compile(recipe: &Recipe) -> Result<Formation, ModelError> {
@@ -669,6 +875,15 @@ pub fn compile(recipe: &Recipe) -> Result<Formation, ModelError> {
             granulation,
             activity,
         )),
+        Some(Profile::Cloud {
+            shape,
+            axis_ratio,
+            cavity,
+            thickness,
+            structure,
+        }) => Model::Cloud(cloud::Cloud::new(
+            recipe, shape, axis_ratio, cavity, thickness, structure,
+        )),
     };
     Ok(Formation {
         recipe: recipe.clone(),
@@ -710,6 +925,7 @@ impl Formation {
     pub fn stars(&self) -> &[StarPoint] {
         match &self.model {
             Model::Spiral(spiral) => spiral.stars(),
+            Model::Elliptical(galaxy) => galaxy.stars(),
             Model::Cluster(cluster) => cluster.stars(),
             _ => &[],
         }
@@ -742,6 +958,7 @@ impl Formation {
                 Model::Elliptical(galaxy) => galaxy.sample(local),
                 Model::Cluster(cluster) => cluster.sample(local),
                 Model::Star(_) => Sample::default(),
+                Model::Cloud(cloud) => cloud.sample(local),
             };
         }
         Sample::default()

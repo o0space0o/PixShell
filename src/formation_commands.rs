@@ -11,14 +11,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) use pixshell_formation::volume::formation_guides;
 use pixshell_formation::volume::{Channels, View, Volume};
 use pixshell_formation::{
-    DeepField, Recipe, SUPPORTED_FAMILIES, author::Plan, batch::Batch, compile, curated,
+    CloudShape, DeepField, Family, Recipe, SUPPORTED_FAMILIES, Winding,
+    author::{AuthoredField, Plan, variation_fields},
+    batch::Batch,
+    catalog, compile, curated,
+    format::{GENERATOR_VERSION, MAX_FILE_BYTES, MAX_FORMATIONS, SCHEMA_VERSION},
 };
-use serde_json::json;
+use serde_json::{Map, Value, json};
 
 const HELP: &str = "Formation studio commands\n\
     pixshell --formations families\n\
+    pixshell --formations catalog\n\
+    pixshell --formations catalog-library OUTPUT.deepfield [first-flight]\n\
+    pixshell --formations describe [FAMILY]\n\
     pixshell --formations presets\n\
     pixshell --formations plan-example\n\
+    pixshell --formations validate-plan PLAN.json\n\
     pixshell --formations author PLAN.json OUTPUT.deepfield\n\
     pixshell --formations review INPUT.deepfield NEW_FOLDER [FORMATION_ID ...]\n\
     pixshell --formations library OUTPUT.deepfield\n\
@@ -38,6 +46,26 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
             serde_json::to_writer_pretty(&mut output, SUPPORTED_FAMILIES)?;
             writeln!(output)?;
         }
+        Some("catalog") if args.len() == 1 => {
+            serde_json::to_writer_pretty(&mut output, catalog::entries())?;
+            writeln!(output)?;
+        }
+        Some("catalog-library")
+            if args.len() == 2 || (args.len() == 3 && args[2] == "first-flight") =>
+        {
+            let destination = Path::new(&args[1]);
+            if destination.try_exists()? {
+                return Err(
+                    "Choose a new Deep Field filename to preserve the existing library.".into(),
+                );
+            }
+            catalog::library(args.len() == 3)?.save(destination)?;
+        }
+        Some("describe") if matches!(args.len(), 1 | 2) => {
+            let family = args.get(1).map(formation_family).transpose()?;
+            serde_json::to_writer_pretty(&mut output, &describe(family)?)?;
+            writeln!(output)?;
+        }
         Some("presets") if args.len() == 1 => {
             let library = curated::library()?;
             let presets: Vec<_> = library
@@ -54,6 +82,11 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
         }
         Some("plan-example") if args.len() == 1 => {
             serde_json::to_writer_pretty(&mut output, &plan_example())?;
+            writeln!(output)?;
+        }
+        Some("validate-plan") if args.len() == 2 => {
+            let authored = Plan::load(&args[1])?.generate()?;
+            serde_json::to_writer_pretty(&mut output, &validate_authored_plan(&authored)?)?;
             writeln!(output)?;
         }
         Some("author") if args.len() == 3 => {
@@ -119,7 +152,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
             writeln!(output)?;
         }
         Some("generate") if args.len() == 5 => {
-            let family = serde_json::from_value(json!(string(&args[1])?))?;
+            let family = formation_family(&args[1])?;
             let library = curated::library()?;
             let mut preset = library
                 .formations
@@ -182,7 +215,174 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn plan_example() -> serde_json::Value {
+fn formation_family(arg: &OsString) -> Result<Family, Box<dyn Error>> {
+    let value = string(arg)?;
+    serde_json::from_value(json!(value)).map_err(|_| {
+        format!("Unknown formation family {value}. Run pixshell --formations families.").into()
+    })
+}
+
+fn describe(selected: Option<Family>) -> Result<Value, Box<dyn Error>> {
+    let catalog = curated::library()?;
+    let mut families = Vec::new();
+    for &family in SUPPORTED_FAMILIES {
+        if selected.is_some_and(|selected| selected != family) {
+            continue;
+        }
+        let presets: Vec<_> = catalog
+            .formations
+            .iter()
+            .filter(|recipe| recipe.family == family)
+            .collect();
+        let template = presets
+            .first()
+            .ok_or("No preset is registered for this formation family.")?;
+        let editable = variation_fields(template)?;
+        let mut recipe = serde_json::to_value(template)?;
+        recipe["motion"] = editable["motion"].clone();
+        let geometry = if template.profile.is_some() {
+            "profile"
+        } else {
+            "shape"
+        };
+        let mut fields = Map::new();
+        if let Some(keys) = editable.as_object() {
+            for (key, value) in keys {
+                describe_field(key, value, &mut fields);
+            }
+        }
+        families.push(json!({
+            "family": family,
+            "geometry": geometry,
+            "profile_kind": recipe["profile"]["kind"],
+            "presets": presets.iter().map(|recipe| recipe.id.as_str()).collect::<Vec<_>>(),
+            "fields": fields,
+            "source": {"recipe": recipe}
+        }));
+    }
+
+    Ok(json!({
+        "version": 1,
+        "supported_families": SUPPORTED_FAMILIES,
+        "seed": {
+            "type": "string", "encoding": "hexadecimal", "case": "lowercase", "digits": 16,
+            "example": "601fc147f1b26620"
+        },
+        "deep_field_limits": {
+            "schema_version": SCHEMA_VERSION, "generator_version": GENERATOR_VERSION,
+            "max_formations": MAX_FORMATIONS, "max_file_bytes": MAX_FILE_BYTES
+        },
+        "plan": {
+            "example_command": "pixshell --formations plan-example",
+            "validation_command": "pixshell --formations validate-plan PLAN.json",
+            "group_source": "Choose source.preset, source.catalog, or a full source.recipe.",
+            "identity": "The plan assigns each recipe's ID and seed. Its family and profile kind come from the source.",
+            "overrides": "Apply nested recipe edits before generating variants.",
+            "variation_paths": "Choose a numeric range or explicit choices for each dot-separated path. Use either a whole RGB value or its separate channels in the same group.",
+            "variations": {
+                "motion.rotation_radians_per_second": {"range": [-0.08, 0.08]},
+                "motion.orbit_period_seconds": {"range": [60.0, 360.0], "scale": "logarithmic"},
+                "motion.orbit_retrograde": {"choices": [false, true]},
+                "appearance.stellar_color": {"choices": [[1.0, 0.7, 0.4], [0.45, 0.75, 1.0]]}
+            },
+            "constraints": [
+                "The start and end fades must fit within the transition duration.",
+                "An elliptical formation's thickness cannot exceed its axis ratio.",
+                "Use validate-plan to check values and their combinations against the formation model."
+            ]
+        },
+        "families": families
+    }))
+}
+
+fn describe_field(path: &str, value: &Value, fields: &mut Map<String, Value>) {
+    if let Some(children) = value.as_object() {
+        for (key, value) in children {
+            if key != "kind" {
+                describe_field(&format!("{path}.{key}"), value, fields);
+            }
+        }
+        return;
+    }
+    let kind = match value {
+        Value::Array(_) => "linear_rgb",
+        Value::Bool(_) => "boolean",
+        Value::String(_) => "choice",
+        Value::Number(number) if number.is_i64() || number.is_u64() => "integer",
+        Value::Number(_) => "number",
+        _ => return,
+    };
+    let mut field = json!({"type": kind, "default": value});
+    let unit = if path.ends_with("_radians_per_second") {
+        "radians per second"
+    } else if path.ends_with("_radians") {
+        "radians"
+    } else if path.ends_with("_seconds") {
+        "seconds"
+    } else if path.ends_with("_degrees") {
+        "degrees"
+    } else if path.ends_with("_kelvin") {
+        "kelvin"
+    } else if path.ends_with("_light_years") {
+        "light-years"
+    } else if path.ends_with("_color") {
+        "linear RGB"
+    } else {
+        ""
+    };
+    if !unit.is_empty() {
+        field["unit"] = json!(unit);
+    }
+    if path == "shape.winding" {
+        field["choices"] = json!([Winding::Logarithmic, Winding::VariablePitch]);
+    }
+    if path == "profile.shape" {
+        field["choices"] = json!(CloudShape::ALL);
+    }
+    if path == "scale_light_years" {
+        field["description"] = json!("Physical radius of the formation.");
+    }
+    if let Some(components) = value.as_array() {
+        field["components"] = json!(["red", "green", "blue"]);
+        for (index, default) in components.iter().enumerate() {
+            fields.insert(
+                format!("{path}.{index}"),
+                json!({
+                    "type": "number", "unit": "linear RGB channel", "default": default
+                }),
+            );
+        }
+    }
+    fields.insert(path.into(), field);
+}
+
+fn validate_authored_plan(authored: &AuthoredField) -> Result<Value, Box<dyn Error>> {
+    // Check the serialized byte limit exactly as the eventual export does.
+    let serialized_bytes = authored.field.to_bytes()?.len();
+    let families: Vec<_> = SUPPORTED_FAMILIES
+        .iter()
+        .filter_map(|family| {
+            let count: usize = authored
+                .groups
+                .iter()
+                .filter(|group| &group.family == family)
+                .map(|group| group.count)
+                .sum();
+            (count > 0).then(|| json!({"family": family, "count": count}))
+        })
+        .collect();
+    Ok(json!({
+        "version": 1,
+        "valid": true,
+        "name": authored.field.name,
+        "formation_count": authored.field.formations.len(),
+        "serialized_bytes": serialized_bytes,
+        "families": families,
+        "groups": authored.groups
+    }))
+}
+
+fn plan_example() -> Value {
     json!({
         "version": 1,
         "name": "Deep field formation survey",
@@ -196,7 +396,15 @@ fn plan_example() -> serde_json::Value {
                     "motion": {"rotation_radians_per_second": 0.04, "fade_in_seconds": 1.5}
                 },
                 "spread": {"shape": 0.36, "light": 0.22, "motion": 0.0},
-                "ranges": {"arms": [2, 5], "pitch_degrees": [12.0, 35.0], "arm_width": [0.03, 0.09], "dust_density": [15.0, 34.0]}
+                "ranges": {"arms": [2, 5], "pitch_degrees": [12.0, 35.0], "arm_width": [0.03, 0.09], "dust_density": [15.0, 34.0]},
+                "variations": {
+                    "shape.winding": {"choices": ["logarithmic", "variable_pitch"]},
+                    "appearance.gas_color": {"choices": [[1.0, 0.18, 0.36], [0.16, 0.72, 1.0], [0.65, 0.21, 1.0]]},
+                    "motion.orbit_radius_light_years": {"range": [0.0, 1100.0]},
+                    "motion.orbit_period_seconds": {"range": [60.0, 360.0], "scale": "logarithmic"},
+                    "motion.orbit_axis_ratio": {"range": [0.35, 1.0]},
+                    "motion.orbit_retrograde": {"choices": [false, true]}
+                }
             },
             {
                 "id": "gold-barred-spiral", "count": 96, "source": {"preset": "barred-spiral-study"},
@@ -224,6 +432,14 @@ fn plan_example() -> serde_json::Value {
             {
                 "id": "hot-blue-star", "count": 192, "source": {"preset": "hot-blue-photosphere"},
                 "ranges": {"temperature_kelvin": [10000.0, 32000.0], "scale_light_years": [1.5e-7, 9.0e-7]}
+            },
+            {
+                "id": "layered-planetary-shell", "count": 16, "source": {"catalog": "helix-nebula"},
+                "spread": {"shape": 0.16, "light": 0.12, "motion": 0.0},
+                "variations": {
+                    "profile.thickness": {"range": [0.07, 0.15]},
+                    "profile.structure": {"range": [0.40, 0.78]}
+                }
             }
         ]
     })
@@ -527,6 +743,85 @@ fn create(path: &Path) -> std::io::Result<BufWriter<File>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn description_uses_valid_recipe_templates_and_the_appropriate_controls() {
+        let all = describe(None).unwrap();
+        assert_eq!(
+            all["families"].as_array().unwrap().len(),
+            SUPPORTED_FAMILIES.len()
+        );
+        for &family in SUPPORTED_FAMILIES {
+            let description = describe(Some(family)).unwrap();
+            let families = description["families"].as_array().unwrap();
+            assert_eq!(families.len(), 1);
+            let entry = &families[0];
+            let recipe: Recipe = serde_json::from_value(entry["source"]["recipe"].clone()).unwrap();
+            recipe.validate().unwrap();
+            assert_eq!(recipe.family, family);
+            let fields = entry["fields"].as_object().unwrap();
+            assert!(!fields.contains_key("profile.kind"));
+            assert!(!fields.contains_key("id"));
+            assert_eq!(
+                fields.contains_key("appearance.stellar_color"),
+                family != Family::Cloud
+            );
+            assert_eq!(
+                fields.contains_key("appearance.stellar_color.0"),
+                family != Family::Cloud
+            );
+            assert_eq!(fields.contains_key("shape.arms"), recipe.profile.is_none());
+            assert_eq!(
+                fields.contains_key("appearance.gas_color"),
+                recipe.profile.is_none() || family == Family::Cloud
+            );
+            assert_eq!(entry["fields"]["motion.orbit_retrograde"]["default"], false);
+            assert_eq!(
+                entry["source"]["recipe"]["motion"]["orbit_retrograde"],
+                false
+            );
+            assert_eq!(
+                entry["fields"]["motion.orbit_inclination_radians"]["unit"],
+                "radians"
+            );
+        }
+    }
+
+    #[test]
+    fn example_plan_validates_with_typed_variations_and_reports_exact_export_size() {
+        let authored = Plan::from_bytes(&serde_json::to_vec(&plan_example()).unwrap())
+            .unwrap()
+            .generate()
+            .unwrap();
+        let report = validate_authored_plan(&authored).unwrap();
+        assert_eq!(report["valid"], true);
+        assert_eq!(report["formation_count"], 1008);
+        assert_eq!(
+            report["serialized_bytes"],
+            authored.field.to_bytes().unwrap().len()
+        );
+        assert_eq!(
+            report["families"].as_array().unwrap().len(),
+            SUPPORTED_FAMILIES.len()
+        );
+        assert_eq!(
+            report["families"][0],
+            json!({"family": "spiral", "count": 160})
+        );
+        let first = &authored.field.formations[..160];
+        assert!(first.iter().any(|recipe| recipe.motion.orbit_retrograde));
+        assert!(first.iter().any(|recipe| !recipe.motion.orbit_retrograde));
+        assert!(
+            first
+                .iter()
+                .any(|recipe| recipe.shape.winding == Winding::Logarithmic)
+        );
+        assert!(
+            first
+                .iter()
+                .any(|recipe| recipe.shape.winding == Winding::VariablePitch)
+        );
+    }
 
     #[test]
     fn generated_review_reopens_the_studio_with_the_authored_formation() {

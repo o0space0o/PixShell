@@ -95,6 +95,11 @@ export async function readStudioFiles(files) {
   };
 }
 
+export async function readFormationPlan(file) {
+  if (file.size > limit) throw new Error("Choose a formation plan no larger than 64 MiB.");
+  return JSON.parse(await file.text());
+}
+
 export function readInspection(metadata, library) {
   if (!metadata) return null;
   const [recipe] = library.formations;

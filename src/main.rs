@@ -210,10 +210,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let seed = universe_seed.unwrap_or_else(sky::universe_seed);
     let mut studio = formation_studio::Studio::for_universe(seed);
-    let open_studio = matches!(startup, Startup::Studio(_));
+    let start_panel = match &startup {
+        Startup::Guide => None,
+        Startup::Studio(_) => Some(interface::UiAction::OpenStudio),
+        Startup::Field(_) => Some(interface::UiAction::Flight),
+    };
     let mut initial_field = None;
     let loaded = match startup {
-        Startup::Guide => Ok(()),
+        Startup::Guide => deep_field::opening_library().map(|field| initial_field = Some(field)),
         Startup::Studio(path) => studio.open_path(path),
         Startup::Field(path) => studio
             .open_library(path)
@@ -228,7 +232,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         start_journey,
         seed,
         studio,
-        open_studio,
+        start_panel,
         initial_field,
     )
     .map_err(|error| {

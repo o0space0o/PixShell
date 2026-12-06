@@ -37,10 +37,11 @@ use crate::camera::Camera;
 use crate::capture;
 use crate::deep_field;
 use crate::formation_field::FormationField;
+use crate::formation_projection::field_layers;
 use crate::formation_studio;
 use crate::interface::{
     CaptionHit, Interface, InterfaceScale, MIN_WINDOW_DIP, UiAction, UiCommand, UiLayout, UiRect,
-    UiStatus, caption_hit_after_resize,
+    UiStatus, caption_hit_after_resize, load_travel_optimization, save_travel_optimization,
 };
 use crate::journey::Journey;
 use crate::motion::Motion;
@@ -80,7 +81,7 @@ pub fn run(
     start_journey: bool,
     seed: u64,
     mut studio: formation_studio::Studio,
-    open_studio: bool,
+    start_panel: Option<UiAction>,
     initial_field: Option<Arc<pixshell_formation::DeepField>>,
 ) -> Result<()> {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
@@ -106,13 +107,9 @@ pub fn run(
         journey.toggle(&camera);
     }
     let mut interface = Interface::new();
-    if open_studio || custom_field.is_some() {
+    if let Some(panel) = start_panel {
         interface.set_motion_enabled(false);
-        interface.activate(if open_studio {
-            UiAction::OpenStudio
-        } else {
-            UiAction::Flight
-        });
+        interface.activate(panel);
     }
     interface.set_motion_enabled(client_area_animations_enabled());
     let mut release = ReleaseCheck::start();
@@ -124,6 +121,13 @@ pub fn run(
     match InterfaceScale::load() {
         Ok(scale) => status.interface_scale = scale,
         Err(_) => status.notice = Some("Using the default interface scale.".into()),
+    }
+    match load_travel_optimization() {
+        Ok(level) => status.travel_optimization = level,
+        Err(_) => {
+            status.travel_settings_notice =
+                Some("Travel optimization is 0%. Saved settings could not be read.")
+        }
     }
     match Bindings::load() {
         Ok(bindings) => {
@@ -324,9 +328,7 @@ pub fn run(
                 field.reset(&camera);
             }
             let loading_field = custom_field.as_ref().is_some_and(|field| !field.ready());
-            let speed_scale = custom_field
-                .as_ref()
-                .map(|field| field.speed_scale(&camera));
+            let speed_scale = custom_field.as_ref().map(FormationField::speed_scale);
             if has_frame && !studio_visible && !loading_field {
                 native_seconds += seconds;
             }
@@ -359,6 +361,7 @@ pub fn run(
             if let Some(field) = &mut custom_field
                 && !status.live
             {
+                field.set_travel_optimization(status.travel_optimization);
                 // Studio retains the current field pose while its own timeline continues.
                 field.update(
                     &camera,
@@ -384,6 +387,7 @@ pub fn run(
                 .as_ref()
                 .map(|field| format!("{:016x}", field.seed()));
             status.journey_active = journey.is_active();
+            status.travel_coordinate_limit = camera.coordinate_limit_reached();
             status.speed_label = if custom_field.is_some() || !journey.is_active() {
                 journey.relative_speed_label()
             } else {
@@ -440,7 +444,8 @@ pub fn run(
                 }
                 continue;
             }
-            let native_motion = Motion::new(native_seconds);
+            let native_motion =
+                Motion::for_travel(native_seconds, &camera, status.travel_optimization);
             if status.live && custom_field.is_some() {
                 stars.clear();
             } else if status.live {
@@ -583,6 +588,7 @@ pub fn run(
                     field: custom_field.as_ref().map(FormationField::capture_copy),
                     placement: deep_field.capture_placement(),
                     clock: native_seconds,
+                    travel_optimization: status.travel_optimization,
                     viewport: capture::Viewport { size, controls },
                     scene,
                 });
@@ -601,30 +607,6 @@ pub fn run(
         has_frame = true;
     }
     Ok(())
-}
-
-pub(crate) fn field_layers<'a>(
-    mut previews: Vec<(deep_field::Preview<'a>, f32)>,
-    distant: &[ProjectedStar],
-    stars: &mut Vec<ProjectedStar>,
-) -> Vec<deep_field::FieldLayer<'a>> {
-    previews.sort_by(|first, second| second.1.total_cmp(&first.1));
-    let mut next = 0;
-    let mut layers = Vec::with_capacity(previews.len());
-    for (preview, depth) in previews {
-        let boundary = next + distant[next..].partition_point(|object| object.depth >= depth);
-        stars.extend_from_slice(&distant[next..boundary]);
-        let start = stars.len();
-        preview.append_stars(stars);
-        layers.push(deep_field::FieldLayer {
-            preview,
-            start,
-            end: stars.len(),
-        });
-        next = boundary;
-    }
-    stars.extend_from_slice(&distant[next..]);
-    layers
 }
 
 fn open_formation_field(
@@ -1056,6 +1038,15 @@ impl Window {
             }
         }
         status.rebind = self.state.rebind.get();
+        status.travel_optimization_preview = self
+            .state
+            .pointer
+            .get()
+            .and_then(|[x, _]| self.state.travel_optimization_drag(x))
+            .and_then(|action| match action {
+                UiAction::SetTravelOptimization(level) => Some(level),
+                _ => None,
+            });
     }
 
     fn perform_command(
@@ -1102,6 +1093,13 @@ impl Window {
                 .journey_settings
                 .borrow_mut()
                 .push(JourneySetting::Faster),
+            UiCommand::SetTravelOptimization(level) => {
+                status.travel_optimization = level.min(100);
+                status.travel_settings_notice =
+                    save_travel_optimization(status.travel_optimization)
+                        .err()
+                        .map(|_| "Travel optimization applies to this session only.");
+            }
             UiCommand::CycleRoute => self
                 .state
                 .journey_settings
@@ -1526,6 +1524,18 @@ impl WindowState {
             .and_then(|layout| layout.action_at(position))
     }
 
+    fn travel_optimization_drag(&self, x: f32) -> Option<UiAction> {
+        if !self.layout_current.get()
+            || !matches!(self.click.get(), Some(UiAction::SetTravelOptimization(_)))
+        {
+            return None;
+        }
+        self.layout
+            .borrow()
+            .as_ref()
+            .and_then(|layout| layout.travel_optimization_at(x))
+    }
+
     fn update_pointer(&self, hwnd: HWND, point: POINT, space: PointerSpace) {
         self.pointer.set(Some([point.x as f32, point.y as f32]));
         if self.mouse_tracking.get() != Some(space) {
@@ -1549,7 +1559,10 @@ impl WindowState {
         if self.mouse_tracking.get() == Some(space) {
             self.pointer.set(None);
             self.mouse_tracking.set(None);
-            if self.click.get() != Some(UiAction::ToggleMaximize) {
+            if !matches!(
+                self.click.get(),
+                Some(UiAction::ToggleMaximize | UiAction::SetTravelOptimization(_))
+            ) {
                 self.click.set(None);
             }
         }
@@ -1905,6 +1918,9 @@ unsafe extern "system" fn window_proc(
             }
             WM_MOUSEMOVE => {
                 state.update_pointer(hwnd, mouse_point(lparam), PointerSpace::Client);
+                if matches!(state.click.get(), Some(UiAction::SetTravelOptimization(_))) {
+                    state.redraw.set(true);
+                }
             }
             WM_NCMOUSEMOVE => {
                 let mut point = mouse_point(lparam);
@@ -1923,19 +1939,30 @@ unsafe extern "system" fn window_proc(
             }
             WM_LBUTTONDOWN => {
                 let point = mouse_point(lparam);
-                state
-                    .click
-                    .set(state.action_at([point.x as f32, point.y as f32]));
+                let action = state.action_at([point.x as f32, point.y as f32]);
+                if matches!(action, Some(UiAction::SetTravelOptimization(_))) {
+                    unsafe { SetCapture(hwnd) };
+                    state.update_pointer(hwnd, point, PointerSpace::Client);
+                    state.redraw.set(true);
+                }
+                state.click.set(action);
                 return LRESULT(0);
             }
             WM_LBUTTONUP => {
                 let point = mouse_point(lparam);
                 let action = state.action_at([point.x as f32, point.y as f32]);
+                let travel = state.travel_optimization_drag(point.x as f32);
                 let pressed = state.click.replace(None);
-                if pressed == Some(UiAction::ToggleMaximize) && unsafe { GetCapture() } == hwnd {
+                if matches!(
+                    pressed,
+                    Some(UiAction::ToggleMaximize | UiAction::SetTravelOptimization(_))
+                ) && unsafe { GetCapture() } == hwnd
+                {
                     let _ = unsafe { ReleaseCapture() };
                 }
-                if let Some(action) = action.filter(|&action| Some(action) == pressed) {
+                if let Some(action) =
+                    travel.or_else(|| action.filter(|&action| Some(action) == pressed))
+                {
                     state.queue(UiInput::Activate(action));
                 }
                 return LRESULT(0);
@@ -1966,14 +1993,25 @@ unsafe extern "system" fn window_proc(
             }
             WM_CAPTURECHANGED => {
                 state.dragging.set(false);
-                state.click.set(None);
+                if matches!(
+                    state.click.replace(None),
+                    Some(UiAction::SetTravelOptimization(_))
+                ) {
+                    state.redraw.set(true);
+                }
             }
             WM_KILLFOCUS => {
                 state.clear_flight_input();
                 state.journey_toggle.set(false);
                 state.journey_settings.borrow_mut().clear();
                 state.look.set([0.0; 2]);
-                if state.dragging.replace(false) {
+                if (state.dragging.replace(false)
+                    || matches!(
+                        state.click.replace(None),
+                        Some(UiAction::SetTravelOptimization(_))
+                    ))
+                    && unsafe { GetCapture() } == hwnd
+                {
                     unsafe {
                         let _ = ReleaseCapture();
                     }
@@ -2274,6 +2312,7 @@ mod tests {
             .unwrap();
         for (size, target, tab, name) in [
             ([1920, 1080], 0, Tab::Library, "Formation studio.png"),
+            ([1920, 1080], 0, Tab::Motion, "Orbital settings.png"),
             ([1440, 900], 0, Tab::Shape, "Spiral studio.png"),
             ([640, 480], 0, Tab::Library, "Compact studio.png"),
             ([1440, 900], solar, Tab::Shape, "Stellar studio.png"),
@@ -2289,6 +2328,9 @@ mod tests {
                 studio.text_input(character);
             }
             studio.perform(Action::Tab(tab), window.handle, &mut flight, &camera);
+            if tab == Tab::Motion {
+                studio.perform(Action::PageNext, window.handle, &mut flight, &camera);
+            }
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 status.studio = studio.update(true, 0.0, false);
@@ -2362,7 +2404,7 @@ mod tests {
         let authored = studio
             .take_field_request()
             .expect("The studio supplied the edited library");
-        assert_eq!(authored.formations.len(), 7);
+        assert_eq!(authored.formations.len(), 8);
         let mut field = FormationField::seeded(authored, &camera, 71);
         let size = [1440, 900];
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -2407,9 +2449,281 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires native Direct3D and PIXSHELL_SURVEY_REVIEW_PATH for review captures"]
+    fn spiral_handoff_keeps_frames_continuous_across_pauses_and_reentry() -> Result<()> {
+        use std::{path::PathBuf, thread};
+
+        let _review = WINDOW_REVIEW.lock().unwrap();
+        configure_review_dpi()?;
+        let review_path = PathBuf::from(
+            std::env::var_os("PIXSHELL_SURVEY_REVIEW_PATH").expect("Provide a review directory"),
+        );
+        let directory = review_path.parent().unwrap();
+        let recipe = pixshell_formation::Recipe::spiral("transition-review", 0x47);
+        let receding_scale = f64::from(recipe.scale_light_years) * 1_000.0 / 36.0;
+        let library = Arc::new(
+            pixshell_formation::DeepField::new("Spiral transition", vec![recipe]).unwrap(),
+        );
+        let home = Camera::default();
+        let mut away = home.clone();
+        away.look(std::f64::consts::PI, 0.0);
+        let mut distant_camera = home.clone();
+        distant_camera.step([0.0, 0.0, -1.0], [0.0; 3], receding_scale, 1.0);
+        distant_camera.stop_motion();
+        let size = [960, 540];
+        let window = Window::create()?;
+        let mut renderer = gpu::Renderer::new(window.handle)?;
+        let mut field = FormationField::seeded(library, &home, 0x47);
+        let mut distant = Vec::new();
+        let mut particles = Vec::new();
+        let mut frame = |field: &FormationField, camera: &Camera, include_detector: bool| {
+            distant.clear();
+            particles.clear();
+            field.append_distant(camera, size, &mut distant);
+            assert!(distant.len() <= 1, "One spiral produced multiple proxies");
+            for point in &distant {
+                assert_eq!(point.surface, 0, "An unresolved spiral had a surface");
+                assert_eq!(point.radii[0], point.radii[1]);
+                assert!(
+                    point.radii[0] <= 0.5,
+                    "An unresolved spiral grew in screen space"
+                );
+            }
+            if !include_detector {
+                distant.clear();
+            }
+            let layers = field_layers(field.previews(camera, size), &distant, &mut particles);
+            renderer.capture_with_field(size[0], size[1], &particles, &layers)
+        };
+
+        // Inspect the sole authored source at distance without advancing
+        // regional generation near the second camera.
+        let distant_detection = frame(&field, &distant_camera, true)?;
+        assert!(
+            (1..=25).contains(&lit_pixel_count(&distant_detection)),
+            "The distant spiral did not remain visible as a detector-sized point"
+        );
+
+        field.update(&away, size, 0.0);
+        assert!(field.ready());
+        field.update(&home, size, 0.0);
+        let unresolved = frame(&field, &home, true)?;
+        assert!(
+            (1..=25).contains(&lit_pixel_count(&unresolved)),
+            "A spiral at the close pose was missing or had an extended footprint before admission"
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !field.frame_prepared() {
+            assert!(field.error().is_none(), "{:?}", field.error());
+            assert!(Instant::now() < deadline, "Volume preparation stalled");
+            thread::sleep(Duration::from_millis(8));
+            field.poll_preparation(&home);
+        }
+        assert_eq!(
+            frame(&field, &home, true)?,
+            unresolved,
+            "A completed volume changed a held frame"
+        );
+        write_review_png(
+            &directory.join("Spiral before admission.png"),
+            size,
+            &unresolved,
+        );
+
+        let mut previous = unresolved;
+        let mut maximum_delta = 0;
+        for index in 0..96 {
+            field.update(&home, size, 1.0 / 60.0);
+            let current = frame(&field, &home, true)?;
+            let delta = previous
+                .iter()
+                .zip(&current)
+                .map(|(&left, &right)| {
+                    [0, 8, 16]
+                        .into_iter()
+                        .map(|shift| {
+                            u64::from(((left >> shift) & 255).abs_diff((right >> shift) & 255))
+                        })
+                        .sum::<u64>()
+                })
+                .sum::<u64>();
+            maximum_delta = maximum_delta.max(delta);
+            if index == 32 {
+                let volume_only = frame(&field, &home, false)?;
+                assert!(
+                    lit_pixel_count(&volume_only) > 100,
+                    "The authored volume did not render during admission"
+                );
+                assert!(
+                    current
+                        .iter()
+                        .zip(&volume_only)
+                        .filter(|(actual, volume)| actual != volume)
+                        .count()
+                        <= 25,
+                    "Extended light during admission did not come from the authored volume"
+                );
+                write_review_png(
+                    &directory.join("Spiral during admission.png"),
+                    size,
+                    &current,
+                );
+                for _ in 0..4 {
+                    field.update(&home, size, 0.0);
+                }
+                assert_eq!(
+                    frame(&field, &home, true)?,
+                    current,
+                    "The paused transition advanced"
+                );
+            }
+            previous = current;
+        }
+        assert!(!field.previews(&home, size).is_empty());
+        assert_eq!(frame(&field, &home, false)?, previous);
+        let settled_energy = previous.iter().copied().map(rgb_sum).sum::<u64>();
+        assert!(settled_energy > 0);
+        let peak_ratio = maximum_delta as f64 / settled_energy as f64;
+        assert!(
+            peak_ratio > 0.0 && peak_ratio < 0.07,
+            "A single transition frame changed {:.2}% of the settled spiral light",
+            100.0 * peak_ratio
+        );
+        write_review_png(
+            &directory.join("Spiral after admission.png"),
+            size,
+            &previous,
+        );
+
+        for _ in 0..120 {
+            field.update(&away, size, 1.0 / 60.0);
+        }
+        assert!(field.previews(&away, size).is_empty());
+        for _ in 0..96 {
+            field.update(&home, size, 1.0 / 60.0);
+        }
+        assert!(
+            !field.previews(&home, size).is_empty(),
+            "The spiral stayed unresolved after returning to view"
+        );
+        let returned = frame(&field, &home, true)?;
+        assert_ne!(
+            returned, previous,
+            "The spiral's authored animation stopped outside the view"
+        );
+        write_review_png(
+            &directory.join("Spiral after returning to view.png"),
+            size,
+            &returned,
+        );
+        println!(
+            "Maximum one-frame change {:.2}% of settled spiral light",
+            100.0 * peak_ratio
+        );
+        Ok(())
+    }
+
+    fn lit_pixel_count(pixels: &[u32]) -> usize {
+        pixels
+            .iter()
+            .filter(|&&pixel| pixel & 0x00ff_ffff != 0)
+            .count()
+    }
+
+    fn rgb_sum(pixel: u32) -> u64 {
+        [0, 8, 16]
+            .into_iter()
+            .map(|shift| u64::from((pixel >> shift) & 255))
+            .sum()
+    }
+
+    #[test]
+    #[ignore = "requires a native Direct3D 11 adapter and PIXSHELL_SURVEY_REVIEW_PATH"]
+    fn extended_speed_preserves_the_native_field_at_every_optimization_level() -> Result<()> {
+        use std::{path::PathBuf, thread};
+
+        let _review = WINDOW_REVIEW.lock().unwrap();
+        configure_review_dpi()?;
+        let input = PathBuf::from(
+            std::env::var_os("PIXSHELL_SURVEY_REVIEW_PATH")
+                .expect("Provide the Deep Field library to review"),
+        );
+        let directory = input.parent().unwrap();
+        let library = Arc::new(pixshell_formation::DeepField::load(&input).unwrap());
+        let size = [1920, 1080];
+        let window = Window::create()?;
+        let mut renderer = gpu::Renderer::new(window.handle)?;
+        let home = Camera::default();
+        let mut field = FormationField::seeded(library, &home, 0x47);
+        let mut camera = home;
+        let mut journey = Journey::new(0x47);
+        for _ in 0..12 {
+            journey.faster();
+        }
+        assert_eq!(journey.manual_speed_ratio(), 1536.0);
+        journey.toggle(&camera);
+        let scale = field.speed_scale();
+        for _ in 0..360 {
+            advance_journey(&mut camera, &mut journey, Some(scale), 1.0 / 60.0);
+        }
+        let position = camera.sector_position();
+        assert!(position.0.iter().any(|axis| axis.unsigned_abs() > 100_000));
+
+        let mut distant = Vec::new();
+        let mut particles = Vec::new();
+        for (level, name) in [
+            (0, "Fast travel at 0 percent optimization.png"),
+            (50, "Fast travel at 50 percent optimization.png"),
+            (100, "Fast travel at 100 percent optimization.png"),
+        ] {
+            field.set_travel_optimization(level);
+            let deadline = Instant::now() + Duration::from_secs(90);
+            loop {
+                field.update(&camera, size, 1.0 / 60.0);
+                assert!(field.error().is_none(), "{:?}", field.error());
+                if field.frame_prepared() && !field.previews(&camera, size).is_empty() {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "High-speed field preparation timed out"
+                );
+                thread::sleep(Duration::from_millis(12));
+            }
+            assert_eq!(camera.sector_position(), position);
+            particles.clear();
+            distant.clear();
+            field.append_distant(&camera, size, &mut distant);
+            assert!(
+                distant.len() >= 50,
+                "The fast view lost its distant formations"
+            );
+            let layers = field_layers(field.previews(&camera, size), &distant, &mut particles);
+            assert!(!layers.is_empty());
+            let frame = renderer.capture_with_field(size[0], size[1], &particles, &layers)?;
+            assert!(
+                frame
+                    .iter()
+                    .filter(|pixel| **pixel & 0x00ff_ffff != 0)
+                    .count()
+                    > 1000
+            );
+            write_review_png(&directory.join(name), size, &frame);
+            println!(
+                "{name} · {:.0} ly/s · {} compact emitters · {} resolved volumes on {}",
+                camera.travel_speed(),
+                distant.len(),
+                layers.len(),
+                renderer.adapter_name()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a native Direct3D 11 adapter and PIXSHELL_SURVEY_REVIEW_PATH"]
     fn large_deep_field_renders_from_home_and_along_flight() -> Result<()> {
-        use std::{fs, path::PathBuf};
+        use std::path::PathBuf;
 
         let _review = WINDOW_REVIEW.lock().unwrap();
         configure_review_dpi()?;
@@ -2432,33 +2746,33 @@ mod tests {
         assert_eq!(field.seed(), seed);
         let mut journey = Journey::new(seed);
         let Window { state, .. } = &window;
-        let size = [1920, 1080];
+        let size = if std::env::var_os("PIXSHELL_SURVEY_REVIEW_8K").is_some() {
+            [7680, 4320]
+        } else if std::env::var_os("PIXSHELL_SURVEY_REVIEW_4K").is_some() {
+            [3840, 2160]
+        } else {
+            [1920, 1080]
+        };
         let mut stars = Vec::new();
         let mut distant = Vec::new();
         let mut previous = Vec::new();
         let mut previous_elapsed = 0;
+        let require_resolved_survey = std::env::var_os("PIXSHELL_SURVEY_REVIEW_RESOLVED").is_some();
+        let review_sequence = std::env::var_os("PIXSHELL_SURVEY_REVIEW_SEQUENCE").is_some();
         let write_frame = |filename: &str, frame: &[u32]| {
-            let mut encoder = png::Encoder::new(
-                fs::File::create(directory.join(filename)).unwrap(),
-                size[0],
-                size[1],
-            );
-            encoder.set_color(png::ColorType::Rgb);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder.write_header().unwrap();
-            let rgb: Vec<u8> = frame
-                .iter()
-                .flat_map(|pixel| [(pixel >> 16) as u8, (pixel >> 8) as u8, *pixel as u8])
-                .collect();
-            writer.write_image_data(&rgb).unwrap();
-            writer.finish().unwrap();
+            write_review_png(&directory.join(filename), size, frame);
         };
         for (elapsed, destination, filename) in [
             (0, None, "Opening field.png"),
             (2, None, "Two seconds into flight.png"),
             (6, None, "Six seconds into flight.png"),
-            (6, Some(([0.8, 0.3, 1.0], 3.0e6)), "Far forward field.png"),
-            (6, Some(([-0.8, 0.6, -1.0], 5.5e6)), "Far reverse field.png"),
+            (54, None, "Beyond the first waypoint.png"),
+            (54, Some(([0.8, 0.3, 1.0], 3.0e6)), "Far forward field.png"),
+            (
+                54,
+                Some(([-0.8, 0.6, -1.0], 5.5e6)),
+                "Far reverse field.png",
+            ),
         ] {
             if let Some((direction, speed)) = destination {
                 journey.stop();
@@ -2475,17 +2789,9 @@ mod tests {
                 if !journey.is_active() {
                     journey.toggle(&camera);
                 }
-                if elapsed == 6 {
-                    state.journey_settings.borrow_mut().extend([
-                        JourneySetting::CycleRoute,
-                        JourneySetting::CycleRoute,
-                        JourneySetting::CycleRoute,
-                        JourneySetting::CycleCameraAngle,
-                    ]);
-                }
                 let position_before = camera.sector_position();
                 for _ in (previous_elapsed * 60)..(elapsed * 60) {
-                    let scale = field.speed_scale(&camera);
+                    let scale = field.speed_scale();
                     state.update_native_flight(
                         &mut camera,
                         &mut journey,
@@ -2498,21 +2804,33 @@ mod tests {
                 }
                 assert_ne!(camera.sector_position(), position_before);
             }
-            let deadline = Instant::now() + Duration::from_secs(30);
+            let preparation_start = Instant::now();
+            let deadline = preparation_start + Duration::from_secs(120);
             loop {
-                field.update(&camera, size, 0.0);
+                // A fixed camera still lets retired volumes finish fading.
+                // Holding model time as well could leave a fresh result
+                // waiting for a cache slot after a direct jump.
+                let step = if require_resolved_survey {
+                    1.0 / 60.0
+                } else {
+                    0.0
+                };
+                field.update(&camera, size, step);
                 assert!(field.error().is_none(), "{:?}", field.error());
-                let (prepared, candidates) = field.progress();
-                if prepared == candidates && field.ready() {
+                let (prepared, required) = field.progress();
+                if field.ready()
+                    && (prepared == required
+                        || (!require_resolved_survey && field.frame_prepared()))
+                {
                     break;
                 }
                 assert!(Instant::now() < deadline, "Field preparation timed out");
                 std::thread::sleep(Duration::from_millis(12));
             }
-            if elapsed > 0 {
-                for _ in 0..18 {
-                    field.update(&camera, size, 1.0 / 60.0);
-                }
+            // These stills audit the settled view rather than the transition
+            // at the instant background preparation finishes.
+            for _ in 0..52 {
+                field.update(&camera, size, 1.0 / 60.0);
             }
             stars.clear();
             distant.clear();
@@ -2523,25 +2841,89 @@ mod tests {
                 "Only {} compact emitters",
                 distant.len()
             );
+            let capture_start = Instant::now();
             let frame = renderer.capture_with_field(size[0], size[1], &stars, &layers)?;
+            let capture_milliseconds = capture_start.elapsed().as_secs_f64() * 1_000.0;
             assert_ne!(frame, previous);
-            let lit = frame
+            let distant_models = layers
                 .iter()
-                .filter(|&&pixel| {
-                    [(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8]
-                        .into_iter()
-                        .any(|channel| channel >= 20)
-                })
+                .filter(|layer| layer.preview.volume.resolution() < 120)
                 .count();
+            let families = field.review_preview_families(&camera, size);
+            // A formation changing its sampling grid can occupy two GPU
+            // layers for a short transition, while remaining one model.
+            let unique_models = families.into_iter().sum::<usize>();
+            assert!((unique_models..=unique_models + 1).contains(&layers.len()));
+            if require_resolved_survey && destination.is_none() {
+                let family_count = families.into_iter().filter(|&count| count > 0).count();
+                assert!(
+                    distant_models >= 32,
+                    "{filename} has only {distant_models} resolved distant formations"
+                );
+                let required_families = if elapsed <= 6 { 4 } else { 3 };
+                assert!(
+                    family_count >= required_families,
+                    "{filename} resolved only {families:?}"
+                );
+            }
+            println!(
+                "{filename}: {distant_models} distant model layers and {} close model layers. Visible families {}",
+                layers.len() - distant_models,
+                pixshell_formation::SUPPORTED_FAMILIES
+                    .iter()
+                    .zip(families)
+                    .map(|(family, count)| format!("{family:?}: {count}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let mut lit = [0; 3];
+            for &pixel in &frame {
+                let peak = ((pixel >> 16) as u8)
+                    .max((pixel >> 8) as u8)
+                    .max(pixel as u8);
+                for (count, threshold) in lit.iter_mut().zip([20, 48, 96]) {
+                    *count += usize::from(peak >= threshold);
+                }
+            }
             println!(
                 "{filename} on {} · {} compact emitters · {} local volumes · {:.2}% lit pixels",
                 renderer.adapter_name(),
                 distant.len(),
                 layers.len(),
-                100.0 * lit as f64 / frame.len() as f64
+                100.0 * lit[0] as f64 / frame.len() as f64
+            );
+            println!(
+                "{:.2}% and {:.2}% of pixels above 48 and 96 sRGB",
+                100.0 * lit[1] as f64 / frame.len() as f64,
+                100.0 * lit[2] as f64 / frame.len() as f64
+            );
+            println!(
+                "Settling {:.2}s. Hardware capture with readback {capture_milliseconds:.2}ms",
+                capture_start
+                    .duration_since(preparation_start)
+                    .as_secs_f64()
             );
             write_frame(filename, &frame);
             if elapsed == 0 {
+                if std::env::var_os("PIXSHELL_SURVEY_REVIEW_COMPACT").is_some() {
+                    for layer in &layers {
+                        let preview = layer.preview;
+                        println!(
+                            "Opening volume: {} samples, disk half-height {}, intensity {}, bounds {:?}, {} stellar points",
+                            preview.volume.resolution(),
+                            preview.volume.disk_sampling_half_height(),
+                            preview.intensity,
+                            preview.bounds,
+                            layer.end - layer.start
+                        );
+                    }
+                    let compact = renderer.capture(size[0], size[1], &distant)?;
+                    assert_ne!(
+                        frame, compact,
+                        "No resolved volume contributed to the opening frame"
+                    );
+                    write_frame("Opening compact emitters.png", &compact);
+                }
                 let mut interface = Interface::new();
                 interface.set_motion_enabled(false);
                 interface.activate(UiAction::Flight);
@@ -2558,10 +2940,129 @@ mod tests {
                 interface.draw(&menu, &status, &mut stars)?;
                 let frame = renderer.capture_with_field(size[0], size[1], &stars, &layers)?;
                 write_frame("Navigation controls.png", &frame);
+                if review_sequence {
+                    review_survey_sequence(
+                        directory,
+                        state,
+                        &mut renderer,
+                        &field,
+                        &camera,
+                        &journey,
+                    )?;
+                }
             }
             previous = frame;
             previous_elapsed = elapsed;
         }
+        Ok(())
+    }
+
+    fn review_survey_sequence(
+        directory: &std::path::Path,
+        state: &WindowState,
+        renderer: &mut gpu::Renderer,
+        field: &FormationField,
+        camera: &Camera,
+        journey: &Journey,
+    ) -> Result<()> {
+        let size = [1920, 1080];
+        let step = 1.0 / 60.0;
+        // The sequence reuses the visible prepared models and starts from the
+        // same exact pose without advancing the main still-capture route.
+        let mut field = field.capture_copy();
+        let mut camera = camera.clone();
+        let mut journey = journey.clone();
+        let mut distant = Vec::new();
+        let mut particles = Vec::new();
+        let mut draw = |field: &FormationField, camera: &Camera| {
+            distant.clear();
+            particles.clear();
+            field.append_distant(camera, size, &mut distant);
+            let layers = field_layers(field.previews(camera, size), &distant, &mut particles);
+            renderer.capture_with_field(size[0], size[1], &particles, &layers)
+        };
+        let relative_change = |left: &[u32], right: &[u32]| {
+            let changed: u64 = left
+                .iter()
+                .zip(right)
+                .map(|(&left, &right)| {
+                    [0, 8, 16]
+                        .into_iter()
+                        .map(|shift| {
+                            u64::from(((left >> shift) & 255).abs_diff((right >> shift) & 255))
+                        })
+                        .sum::<u64>()
+                })
+                .sum();
+            let signal = right.iter().copied().map(rgb_sum).sum::<u64>().max(1);
+            changed as f64 / signal as f64
+        };
+        field.update(&camera, size, 0.0);
+        let first = draw(&field, &camera)?;
+        for _ in 0..4 {
+            field.update(&camera, size, 0.0);
+        }
+        assert_eq!(
+            draw(&field, &camera)?,
+            first,
+            "A paused survey frame changed"
+        );
+        let initial_location = camera.sector_position();
+        let mut previous = first;
+        let mut largest_stationary_change = 0.0_f64;
+        let sequence_start = Instant::now();
+        for _ in 0..12 {
+            field.update(&camera, size, step);
+            let current = draw(&field, &camera)?;
+            largest_stationary_change =
+                largest_stationary_change.max(relative_change(&previous, &current));
+            previous = current;
+        }
+        let stationary_milliseconds = sequence_start.elapsed().as_secs_f64() * 1_000.0 / 12.0;
+        assert_eq!(camera.sector_position(), initial_location);
+        assert!(
+            largest_stationary_change > 0.0 && largest_stationary_change < 0.15,
+            "The live models changed {:.2}% on a fixed-camera sequence frame",
+            100.0 * largest_stationary_change
+        );
+        write_review_png(
+            &directory.join("Fixed camera with live formations.png"),
+            size,
+            &previous,
+        );
+
+        journey.toggle(&camera);
+        let mut largest_travel_change = 0.0_f64;
+        let sequence_start = Instant::now();
+        for _ in 0..24 {
+            let scale = field.speed_scale();
+            state.update_native_flight(&mut camera, &mut journey, step, false, false, Some(scale));
+            field.update(&camera, size, step);
+            let current = draw(&field, &camera)?;
+            largest_travel_change = largest_travel_change.max(relative_change(&previous, &current));
+            previous = current;
+        }
+        let travel_milliseconds = sequence_start.elapsed().as_secs_f64() * 1_000.0 / 24.0;
+        assert_ne!(camera.sector_position(), initial_location);
+        assert!(
+            largest_travel_change > 0.0 && largest_travel_change < 0.25,
+            "The image changed {:.2}% on a normal-speed travel sequence frame",
+            100.0 * largest_travel_change
+        );
+        assert!(field.error().is_none(), "{:?}", field.error());
+        write_review_png(
+            &directory.join("Animated survey under travel.png"),
+            size,
+            &previous,
+        );
+        println!(
+            "Paused frames identical. 12 fixed-camera and 24 travel steps at 60 Hz. Largest interframe changes {:.2}% and {:.2}%",
+            100.0 * largest_stationary_change,
+            100.0 * largest_travel_change
+        );
+        println!(
+            "Full HD review mean with readback and RGB comparison: {stationary_milliseconds:.2}ms fixed and {travel_milliseconds:.2}ms in travel"
+        );
         Ok(())
     }
 

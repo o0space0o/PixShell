@@ -17,7 +17,7 @@ for (const name of requested) if (!Object.hasOwn(engines, name)) throw new Error
 
 const types = new Map([
   [".html", "text/html; charset=utf-8"], [".css", "text/css; charset=utf-8"],
-  [".js", "application/javascript"], [".wasm", "application/wasm"], [".json", "application/json"],
+  [".js", "application/javascript"], [".wasm", "application/wasm"], [".json", "application/json"], [".gz", "application/gzip"],
 ]);
 const entries = new Map([["/", "index.html"], ["/community", "community.html"], ["/pixshell-privacy", "pixshell-privacy.html"]]);
 await stat(resolve(release, "index.html"));
@@ -42,9 +42,12 @@ function headersFor(path) {
 const releaseIndex = await readFile(resolve(release, "index.html"), "utf8");
 const appAsset = releaseIndex.match(/"\.(\/assets\/[a-f0-9]{64}\/App\.js)"/)?.[1];
 assert.ok(appAsset, "App.js must use the fingerprinted build directory");
+const fieldAsset = appAsset.replace(/App\.js$/, "default-deep-field.gz");
+await stat(resolve(release, fieldAsset.slice(1)));
 const expectedCache = new Map([
   ["/", "no-cache"], ["/community", "no-cache"], ["/pixshell-privacy", "no-cache"],
   ["/release.json", "no-store"], [appAsset, "public, max-age=31536000, immutable"],
+  [fieldAsset, "public, max-age=31536000, immutable"],
   ["/assets/other/App.js", "no-cache"],
 ]);
 for (const [path, policy] of expectedCache) {
@@ -88,6 +91,58 @@ async function openAbout(page) {
 async function openDisplay(page) {
   await page.locator("#open-display").click();
   await page.getByRole("heading", {name: "Display", exact: true}).waitFor();
+}
+
+async function extendedTravelSettings(browser, origin) {
+  const context = await browser.newContext({viewport: {width: 900, height: 640}, reducedMotion: "reduce"});
+  try {
+    const page = await context.newPage();
+    const openNavigation = async () => {
+      await page.goto(origin);
+      await ready(page);
+      await page.locator("#open-flight").click();
+      await page.locator("#travel-speed-readout").waitFor();
+      await page.getByRole("button", {name: "Navigation", exact: true}).click();
+      await page.getByRole("heading", {name: "Navigation", exact: true}).waitFor();
+    };
+    const optimization = page.getByRole("slider", {name: "Travel optimization", exact: true});
+    const slower = page.getByRole("button", {name: "Slower", exact: true});
+    const faster = page.getByRole("button", {name: "Faster", exact: true});
+    const speedStep = async (control) => {
+      const previous = await page.locator("#gear").textContent();
+      await control.press("Enter");
+      await page.waitForFunction(label => document.getElementById("gear").textContent !== label, previous);
+    };
+    await openNavigation();
+    assert.equal(await optimization.inputValue(), "0");
+    for (let step = 0; step < 5; step += 1) await speedStep(faster);
+    assert.match(await page.locator("#gear").textContent(), /^\d.*× cruise$/);
+    assert.ok(await faster.isEnabled());
+    for (let step = 0; step < 12; step += 1) await speedStep(slower);
+    assert.match(await page.locator("#gear").textContent(), /^\d.*× cruise$/);
+    assert.ok(await slower.isEnabled());
+    const speed = await page.locator("#gear").textContent();
+    await page.getByRole("button", {name: "Back to Travel", exact: true}).click();
+    const readout = page.locator("#travel-speed-readout");
+    await readout.waitFor();
+    assert.equal(await readout.textContent(), speed);
+    await page.getByRole("button", {name: "Navigation", exact: true}).click();
+    await page.evaluate(() => localStorage.setItem("pixshell.high-speed-optimization", "on"));
+    await openNavigation();
+    assert.equal(await optimization.inputValue(), "50");
+    assert.equal(await optimization.getAttribute("aria-valuetext"), "50%");
+    await optimization.press("ArrowRight");
+    assert.equal(await optimization.inputValue(), "51");
+    assert.equal(await page.locator("#travel-optimization-value").textContent(), "51%");
+    await openNavigation();
+    assert.equal(await optimization.inputValue(), "51");
+    await optimization.press("End");
+    assert.equal(await optimization.inputValue(), "100");
+    await optimization.press("Home");
+    assert.equal(await optimization.inputValue(), "0");
+  } finally {
+    await context.close();
+  }
 }
 
 async function checkPrimaryNavigation(page) {
@@ -163,6 +218,7 @@ async function desktopFlow(browser, origin) {
     const page = await context.newPage();
     await page.goto(origin);
     await ready(page);
+    assert.match(await page.locator("#flight-notice").textContent(), /PixShell resolved photographic deep field · 32,768 formations/);
     await checkSize(page, 1201, 676, "display-size", 1);
     await checkSize(page, 1201, 676, "render-size", 1);
     for (const viewport of [{width: 520, height: 340}, {width: 1250, height: 470}, {width: 789, height: 499}]) {
@@ -771,7 +827,7 @@ async function formationStudioFlow(browser, origin) {
       return pixels.some((channel, index) => index % 4 === 3 && channel > 30);
     });
     assert.ok(hasLight, "The preview draws actual transparent formation pixels");
-    assert.deepEqual(await studio.getByRole("tab").allTextContents(), ["Library", "Shape", "Light", "Motion", "Variants", "View", "Universe"]);
+    assert.deepEqual(await studio.getByRole("tab").allTextContents(), ["Library", "Catalog", "Shape", "Light", "Motion", "Variants", "View", "Universe"]);
 
     await studio.getByRole("tab", {name: "Shape"}).click();
     const armField = studio.getByRole("button", {name: /^Spiral arms,/});
@@ -824,7 +880,7 @@ async function formationStudioFlow(browser, origin) {
     await studio.getByRole("button", {name: "Export", exact: true}).click();
     const exported = await exportEvent;
     const library = JSON.parse(await readFile(await exported.path(), "utf8"));
-    assert.equal(library.formations.length, 9);
+    assert.equal(library.formations.length, 10);
     assert.equal(library.formations[0].shape.arms, 5);
     await studio.locator("#studio-file-input").setInputFiles(baselineFile);
     await page.waitForFunction(() => document.querySelector("#studio-notice").textContent === "Deep field loaded.");
@@ -839,6 +895,103 @@ async function formationStudioFlow(browser, origin) {
     await page.locator("#open-universe").click();
     await page.getByRole("button", {name: "Deep field", exact: true}).click();
     assert.match(await page.locator("#field-summary").textContent(), /Formation baseline · 1 formation/);
+  } finally {
+    await context.close();
+  }
+}
+
+async function formationPlanFlow(browser, origin) {
+  const context = await browser.newContext({viewport: {width: 900, height: 640}, reducedMotion: "reduce"});
+  try {
+    const page = await context.newPage();
+    await page.goto(origin);
+    await ready(page);
+    await page.locator("#open-universe").click();
+    await page.locator("#open-studio").click();
+    const studio = page.locator("#studio-panel");
+    await studio.locator("#studio-preview-status").waitFor({state: "hidden", timeout: 45_000});
+    await studio.getByRole("tab", {name: "Variants", exact: true}).click();
+    const [chooser] = await Promise.all([
+      page.waitForEvent("filechooser"),
+      studio.getByRole("button", {name: "Open plan", exact: true}).click(),
+    ]);
+    const plan = {version: 1, name: "Test orbital study", seed: "bdce31590de675b4", groups: [{
+      id: "tilted-disk", count: 3, source: {preset: "whirlpool-study"},
+      spread: {shape: 0, light: 0, motion: 0},
+      variations: {
+        "shape.arms": {range: [4, 6]},
+        "appearance.gas_color": {choices: [[0.38, 0.72, 0.89], [0.98, 0.24, 0.43]]},
+        "motion.orbit_radius_light_years": {range: [1000, 4000], scale: "logarithmic"},
+        "motion.orbit_axis_ratio": {range: [0.65, 0.65]},
+        "motion.orbit_inclination_radians": {range: [Math.PI / 3, Math.PI / 3]},
+        "motion.orbit_retrograde": {choices: [true]},
+      },
+    }]};
+    await chooser.setFiles({name: "Orbital study.json", mimeType: "application/json",
+      buffer: Buffer.from(JSON.stringify(plan))});
+    await studio.getByText("Generated 3 formations from the plan.", {exact: true}).waitFor();
+    assert.match(await studio.locator("#studio-selection").textContent(), /1 of 3$/);
+    await studio.getByRole("tab", {name: "Variants", exact: true}).click();
+    await studio.getByRole("button", {name: "Open plan", exact: true}).click();
+    await studio.getByText("Export changes, or select Open plan again to replace them.", {exact: true}).waitFor();
+
+    await studio.getByRole("tab", {name: "Motion", exact: true}).click();
+    const direction = studio.getByRole("button", {name: "Orbit direction, Retrograde", exact: true});
+    await direction.click();
+    await studio.getByRole("button", {name: "Orbit direction, Prograde", exact: true}).waitFor();
+    await studio.getByRole("button", {name: "Next settings page", exact: true}).click();
+    const tilt = studio.getByRole("button", {name: /^Orbit tilt \(degrees\), 60/});
+    await tilt.click();
+    const editor = studio.getByRole("textbox", {name: "Orbit tilt (degrees)", exact: true});
+    await editor.fill("45");
+    await editor.press("Enter");
+    await studio.getByRole("button", {name: /^Orbit tilt \(degrees\), 45/}).waitFor();
+    await page.setViewportSize({width: 640, height: 480});
+    await checkPanelBounds(page, "#studio-panel");
+    await studio.getByRole("tab", {name: "Library", exact: true}).click();
+    await studio.getByRole("button", {name: "Use field", exact: true}).click();
+    await page.getByRole("heading", {name: "Travel", exact: true}).waitFor({timeout: 45_000});
+  } finally {
+    await context.close();
+  }
+}
+
+async function formationCatalogFlow(browser, origin) {
+  const context = await browser.newContext({viewport: {width: 900, height: 640}, reducedMotion: "reduce"});
+  try {
+    const page = await context.newPage();
+    await page.goto(origin);
+    await ready(page);
+    await page.locator("#open-universe").click();
+    await page.locator("#open-studio").click();
+    const studio = page.locator("#studio-panel");
+    const tab = studio.getByRole("tab", {name: "Catalog", exact: true});
+    await tab.click();
+    await studio.getByText(/^\d{3} formation types\.$/).waitFor();
+    await studio.getByRole("button", {name: /^Find type,/}).click();
+    const query = studio.getByRole("textbox", {name: "Find type", exact: true});
+    await query.fill("butterfly-nebula-ngc6302");
+    await query.press("Enter");
+    await studio.getByRole("button", {name: /^Formation type, Butterfly nebula/i}).waitFor();
+    await studio.getByRole("button", {name: "Add formation", exact: true}).click();
+    await studio.getByRole("button", {name: "Formation, Gas and dust cloud", exact: true}).waitFor();
+    await studio.locator("#studio-preview-status").waitFor({state: "hidden", timeout: 45_000});
+    const preview = await studio.locator("#studio-preview-image").evaluate((canvas) => {
+      const pixels = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+      return pixels.some((channel, index) => index % 4 === 3 && channel > 20);
+    });
+    assert.ok(preview, "The selected nebula has visible 3D emission.");
+    await studio.getByRole("button", {name: "Preview layer, Rendered", exact: true}).click();
+    await studio.getByRole("button", {name: "Preview layer, Gas", exact: true}).waitFor();
+    await tab.click();
+    const first = studio.getByRole("button", {name: "Load first 40", exact: true});
+    await first.click();
+    await studio.getByText("Export changes, or select Load first 40 again to replace them.", {exact: true}).waitFor();
+    await first.click();
+    await studio.getByText("Loaded the first 40 formation types.", {exact: true}).waitFor();
+    assert.match(await studio.locator("#studio-selection").textContent(), /1 of 40$/);
+    await studio.getByRole("button", {name: "Use field", exact: true}).click();
+    await page.getByRole("heading", {name: "Travel", exact: true}).waitFor({timeout: 45_000});
   } finally {
     await context.close();
   }
@@ -918,10 +1071,13 @@ try {
       });
       for (const [description, check] of [
         ["physical size and navigation", desktopFlow],
+        ["extended travel speed and adjustable optimization", extendedTravelSettings],
         ["secondary particle navigation", secondaryNavigation],
         ["short embedded viewport", shortViewportFlow],
         ["native Live PixShell caption", nativeCaptionFlow],
         ["Formation studio and Deep field", formationStudioFlow],
+        ["Formation plans and orbit controls", formationPlanFlow],
+        ["Categorized formation catalog and first flight", formationCatalogFlow],
         ["Deep field generation and placement", deepFieldFlow],
         ["minimum viewport and recovery", minimumViewportFlow],
         ["standard canvas and high-resolution modes", qualityModes],

@@ -25,6 +25,8 @@ pub struct ProjectedStar {
     pub(crate) volume: [f32; 3],
     /// Camera-space depth in light-years for ordering around absorbing bodies.
     pub(crate) depth: f32,
+    /// Packed old stars, young stars, emission gas, and disk profile.
+    pub(crate) compact_palette: [u32; 4],
 }
 
 impl ProjectedStar {
@@ -38,6 +40,7 @@ impl ProjectedStar {
             surface: 0,
             volume: [0.0; 3],
             depth: f32::INFINITY,
+            compact_palette: [0; 4],
         }
     }
 
@@ -62,6 +65,7 @@ impl ProjectedStar {
             surface,
             volume: [mix, inclination, 1.0],
             depth: f32::INFINITY,
+            compact_palette: [0; 4],
         }
     }
 
@@ -103,15 +107,15 @@ pub(crate) fn volume_basis(
     (axis, inclination as f32)
 }
 
-/// Enable detector-area integration on nearly unresolved circular cores.
-/// Both renderers integrate the intrinsic profile without widening it first.
+/// Enable detector-area integration when either axis is nearly unresolved.
+/// A long diffraction spike can still be undersampled across its narrow axis.
 pub(crate) fn stabilize_compact_emitters(emitters: &mut [ProjectedStar]) {
     const FULL_RESPONSE_SIGMA: f32 = 0.80;
     const RESOLVED_SIGMA: f32 = 1.20;
 
     for emitter in emitters {
-        let [sigma, vertical] = emitter.radii;
-        if emitter.surface != 0 || sigma != vertical || sigma <= 0.0 || sigma >= RESOLVED_SIGMA {
+        let sigma = emitter.radii[0].min(emitter.radii[1]);
+        if emitter.surface != 0 || sigma <= 0.0 || sigma >= RESOLVED_SIGMA {
             continue;
         }
 
@@ -647,6 +651,7 @@ impl SoftwareRaster {
         let [major, minor] = star.radii;
         let inv_major = major.recip();
         let inv_minor = minor.recip();
+        let palette = crate::galaxy_texture::CompactPalette::decode(star.compact_palette);
         let table = crate::galaxy_texture::decay_table();
         for (row_offset, row) in pixels.chunks_exact_mut(width).enumerate() {
             let dy = (first_row + row_offset) as f32 + 0.5 - center_y;
@@ -672,6 +677,7 @@ impl SoftwareRaster {
                             star.detail,
                             minor,
                             table,
+                            palette.as_ref(),
                         );
                         std::array::from_fn(|i| surface[i] + (volume[i] - surface[i]) * volume_mix)
                     };
@@ -683,6 +689,7 @@ impl SoftwareRaster {
                         star.detail,
                         minor,
                         table,
+                        palette.as_ref(),
                     );
                     (surface, 1.0)
                 };
@@ -989,7 +996,7 @@ mod tests {
 
     #[test]
     fn projected_star_has_a_contiguous_instance_layout() {
-        assert_eq!(std::mem::size_of::<ProjectedStar>(), 60);
+        assert_eq!(std::mem::size_of::<ProjectedStar>(), 76);
         assert_eq!(std::mem::offset_of!(ProjectedStar, center), 0);
         assert_eq!(std::mem::offset_of!(ProjectedStar, radii), 8);
         assert_eq!(std::mem::offset_of!(ProjectedStar, color), 16);
@@ -998,6 +1005,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ProjectedStar, surface), 40);
         assert_eq!(std::mem::offset_of!(ProjectedStar, volume), 44);
         assert_eq!(std::mem::offset_of!(ProjectedStar, depth), 56);
+        assert_eq!(std::mem::offset_of!(ProjectedStar, compact_palette), 60);
     }
 
     #[test]
@@ -1021,10 +1029,10 @@ mod tests {
             let mut maximum = 0.0_f32;
             for dx in 0..=50 {
                 for dy in 0..=50 {
-                    let center = [4.5 + dx as f32 * 0.01, 4.5 + dy as f32 * 0.01];
+                    let center = [35.5 + dx as f32 * 0.01, 35.5 + dy as f32 * 0.01];
                     let sum: [f32; 2] = std::array::from_fn(|axis| {
                         let sigma = emitter.radii[axis];
-                        sample_span(center[axis], emitter.point_extent(sigma), 10)
+                        sample_span(center[axis], emitter.point_extent(sigma), 72)
                             .map(|pixel| {
                                 point_weight(
                                     pixel as f32 + 0.5 - center[axis],
@@ -1047,10 +1055,11 @@ mod tests {
             radii: [1.8; 2],
             ..original
         };
-        let mut streak = ProjectedStar {
+        let streak_before = ProjectedStar {
             radii: [0.35, 7.0],
             ..original
         };
+        let mut streak = streak_before;
         let mut filtered = original;
         stabilize_compact_emitters(std::slice::from_mut(&mut filtered));
         stabilize_compact_emitters(std::slice::from_mut(&mut wide));
@@ -1060,13 +1069,19 @@ mod tests {
         assert_eq!(filtered.color, original.color);
         assert_eq!(filtered.detail, 1.0);
         assert_eq!(wide.radii, [1.8; 2]);
+        assert_eq!(wide.detail, 0.0);
         assert_eq!(streak.radii, [0.35, 7.0]);
+        assert_eq!(streak.detail, 1.0);
         assert_eq!(wide.color, original.color);
         assert_eq!(streak.color, original.color);
         let before = phase_variation(original);
         let after = phase_variation(filtered);
         assert!(before > 0.14);
         assert!(after < 0.001, "{before:.3} before, {after:.6} after");
+        let before = phase_variation(streak_before);
+        let after = phase_variation(streak);
+        assert!(before > 0.20);
+        assert!(after < 0.001, "{before:.3} streak before, {after:.6} after");
         let sampled_total: f32 = (-5..=5)
             .map(|pixel| point_weight(pixel as f32 - 0.37, 0.45, 1.0))
             .sum();

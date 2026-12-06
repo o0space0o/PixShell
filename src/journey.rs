@@ -4,6 +4,7 @@ use crate::astronomy::Random;
 use crate::camera::{Camera, cross, dot};
 
 const CRUISE_SPEED: f64 = 50_000_000.0;
+const FIRST_NAMED_STEP: i32 = -5;
 const SPEED_SCALES: [f64; 9] = [
     500_000.0,
     2_000_000.0,
@@ -26,10 +27,16 @@ const SPEED_NAMES: [&str; 9] = [
     "Fast",
     "Long range",
 ];
-const DEFAULT_GEAR: usize = 5;
+const LAST_NAMED_STEP: i32 = FIRST_NAMED_STEP + SPEED_SCALES.len() as i32 - 1;
+// Keep exponent headroom for world scale, integration and speed labels. The
+// camera's signed coordinates bound the distance it can actually travel.
+const MIN_SPEED_STEP: i32 = f64::MIN_EXP + f64::MANTISSA_DIGITS as i32;
+const MAX_SPEED_STEP: i32 = f64::MAX_EXP - 2 * f64::MANTISSA_DIGITS as i32;
 const SPEED_RESPONSE: f64 = 0.95;
 const ROUTE_RESPONSE: f64 = 0.85;
 const STEERING_GAIN: f64 = 0.85;
+const DRIFT_INTERVAL: f64 = 43.0;
+const DRIFT_AMPLITUDE: [f64; 3] = [0.105, 0.081, 0.035];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum RouteStyle {
@@ -60,9 +67,9 @@ impl RouteStyle {
         }
     }
 
-    fn shape(self, [yaw, pitch, bank]: [f64; 3]) -> [f64; 3] {
+    fn shape(self, [yaw, pitch, bank]: [f64; 3], survey: [f64; 3]) -> [f64; 3] {
         match self {
-            Self::Survey => [yaw, pitch, bank],
+            Self::Survey => survey,
             Self::Banked => [1.50 * yaw, 0.36 * pitch, 2.45 * bank + 0.28 * yaw],
             Self::Vertical => [0.17 * yaw, 2.40 * pitch, 0.53 * bank],
             Self::Diagonal => [
@@ -113,7 +120,7 @@ impl CameraAngle {
 #[derive(Clone)]
 pub(crate) struct Journey {
     random: Random,
-    gear: usize,
+    speed_step: i32,
     style: RouteStyle,
     view_angle: CameraAngle,
     flight: Option<Flight>,
@@ -133,7 +140,7 @@ impl Journey {
     pub(crate) fn new(seed: u64) -> Self {
         Self {
             random: Random(seed),
-            gear: DEFAULT_GEAR,
+            speed_step: 0,
             style: RouteStyle::default(),
             view_angle: CameraAngle::default(),
             flight: None,
@@ -144,35 +151,54 @@ impl Journey {
         self.flight.is_some()
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn gear(&self) -> u32 {
-        self.gear as u32
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) const fn max_gear() -> usize {
-        SPEED_SCALES.len() - 1
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn speed_step(&self) -> i32 {
+        self.speed_step
     }
 
     pub(crate) fn speed_label(&self) -> String {
-        let speed = SPEED_SCALES[self.gear] * 36.0;
-        let (amount, unit) = if speed >= 1.0e9 {
-            (speed / 1.0e9, "B")
+        let speed = self.target_speed() * 36.0;
+        let formatted = if (1.0e9..1.0e12).contains(&speed) {
+            format!("{} B ly/s", speed / 1.0e9)
+        } else if (1.0e6..1.0e9).contains(&speed) {
+            format!("{} M ly/s", speed / 1.0e6)
+        } else if (0.01..1.0e6).contains(&speed) {
+            format!("{speed:.2} ly/s")
         } else {
-            (speed / 1.0e6, "M")
+            format!("{speed:.3e} ly/s")
         };
-        let name = SPEED_NAMES[self.gear];
-        format!("{name} · {amount} {unit} ly/s")
+        if let Some(name) = self.named_speed() {
+            format!("{name} · {formatted}")
+        } else {
+            formatted
+        }
     }
 
     pub(crate) fn relative_speed_label(&self) -> String {
-        let name = SPEED_NAMES[self.gear];
-        let percent = 100.0 * self.manual_speed_ratio();
-        format!("{name} · {percent:.0}% cruise")
+        let ratio = self.manual_speed_ratio();
+        if let Some(name) = self.named_speed() {
+            format!("{name} · {:.0}% cruise", 100.0 * ratio)
+        } else if (0.001..1.0e4).contains(&ratio) {
+            format!("{ratio:.3}× cruise")
+        } else {
+            format!("{ratio:.3e}× cruise")
+        }
     }
 
     pub(crate) fn manual_speed_ratio(&self) -> f64 {
-        SPEED_SCALES[self.gear] / CRUISE_SPEED
+        self.target_speed() / CRUISE_SPEED
+    }
+
+    fn named_speed(&self) -> Option<&'static str> {
+        SPEED_NAMES
+            .get((self.speed_step - FIRST_NAMED_STEP) as usize)
+            .copied()
+    }
+
+    fn target_speed(&self) -> f64 {
+        let boundary = self.speed_step.clamp(FIRST_NAMED_STEP, LAST_NAMED_STEP);
+        SPEED_SCALES[(boundary - FIRST_NAMED_STEP) as usize]
+            * 2.0_f64.powi(self.speed_step - boundary)
     }
 
     pub(crate) fn style(&self) -> RouteStyle {
@@ -233,11 +259,11 @@ impl Journey {
     }
 
     pub(crate) fn slower(&mut self) {
-        self.gear = self.gear.saturating_sub(1);
+        self.speed_step = (self.speed_step - 1).max(MIN_SPEED_STEP);
     }
 
     pub(crate) fn faster(&mut self) {
-        self.gear = (self.gear + 1).min(SPEED_SCALES.len() - 1);
+        self.speed_step = (self.speed_step + 1).min(MAX_SPEED_STEP);
     }
 
     /// Return the normalized local steering input and travel speed scale.
@@ -253,6 +279,7 @@ impl Journey {
         camera: &Camera,
         seconds: f64,
     ) -> ([f64; 3], [f64; 3], f64) {
+        let target_speed = self.target_speed();
         let Some(flight) = &mut self.flight else {
             return ([0.0; 3], [0.0; 3], 0.0);
         };
@@ -262,11 +289,12 @@ impl Journey {
             0.0
         };
         flight.elapsed += seconds;
-        let response = -(-seconds / SPEED_RESPONSE).exp_m1();
-        flight.speed += (SPEED_SCALES[self.gear] - flight.speed) * response;
+        let ease = -seconds / SPEED_RESPONSE;
+        flight.speed = flight.speed * ease.exp() - target_speed * ease.exp_m1();
 
         let response = -(-seconds / ROUTE_RESPONSE).exp_m1();
         let wave = flight.route.angles(flight.elapsed);
+        let survey = flight.route.survey_angles(flight.elapsed, wave);
         let mut angles = [0.0; 3];
         for (index, (style, amount)) in RouteStyle::ALL
             .into_iter()
@@ -275,7 +303,7 @@ impl Journey {
         {
             let target = f64::from(u8::from(index == self.style as usize));
             *amount += (target - *amount) * response;
-            for (current, shaped) in angles.iter_mut().zip(style.shape(wave)) {
+            for (current, shaped) in angles.iter_mut().zip(style.shape(wave, survey)) {
                 *current += *amount * shaped;
             }
         }
@@ -330,6 +358,7 @@ struct Route {
     modulation_phase: f64,
     modulation_period: f64,
     amplitude: [f64; 3],
+    drift_seed: u64,
     start: [f64; 3],
 }
 
@@ -345,6 +374,7 @@ impl Route {
                 0.15 + 0.035 * random.unit(),
                 0.07 + 0.025 * random.unit(),
             ],
+            drift_seed: random.bits(),
             start: [0.0; 3],
         };
         route.start = route.wave(0.0);
@@ -366,12 +396,40 @@ impl Route {
         ]
     }
 
+    fn drift(&self, elapsed: f64) -> [f64; 3] {
+        let progress = elapsed / DRIFT_INTERVAL;
+        let segment = progress as u64;
+        let position = progress.fract();
+        // Absolute-time waypoints keep the same route at every render cadence.
+        // Quintic interpolation gives adjacent segments matching first and
+        // second derivatives while the continuous flight curve keeps moving.
+        let blend = position.powi(3) * (10.0 + position * (-15.0 + 6.0 * position));
+        let mut start = drift_random(self.drift_seed, segment);
+        let mut end = drift_random(self.drift_seed, segment.wrapping_add(1));
+        DRIFT_AMPLITUDE.map(|amplitude| {
+            let first = start.unit();
+            let last = end.unit();
+            amplitude * (2.0 * (first + (last - first) * blend) - 1.0)
+        })
+    }
+
     fn angles(&self, elapsed: f64) -> [f64; 3] {
         let blend = (elapsed / 3.0).clamp(0.0, 1.0);
         let eased = blend * blend * (3.0 - 2.0 * blend);
         let wave = self.wave(elapsed);
         std::array::from_fn(|i| (wave[i] - self.start[i]) * eased)
     }
+
+    fn survey_angles(&self, elapsed: f64, curve: [f64; 3]) -> [f64; 3] {
+        let start = self.drift(0.0);
+        let drift = self.drift(elapsed);
+        std::array::from_fn(|axis| curve[axis] + (drift[axis] - start[axis]))
+    }
+}
+
+fn drift_random(seed: u64, waypoint: u64) -> Random {
+    // Reserve three successive draws for each waypoint's yaw, pitch, and roll.
+    Random(seed.wrapping_add(waypoint.wrapping_mul(0xdaa6_6d2c_7ddf_743f)))
 }
 
 #[cfg(test)]
@@ -380,33 +438,57 @@ mod tests {
     use crate::camera::REGION_SIZE;
 
     #[test]
-    fn speed_gears_ease_between_targets_and_stay_within_limits() {
+    fn speed_eases_and_extends_beyond_the_named_range_in_both_directions() {
         let camera = Camera::default();
         let mut journey = Journey::new(0);
         assert_eq!(journey.manual_speed_ratio(), 1.0);
         journey.toggle(&camera);
         let (_, first) = journey.advance(&camera, 1.0 / 60.0);
-        assert!(first > 0.0 && first < 0.02 * SPEED_SCALES[DEFAULT_GEAR]);
+        assert!(first > 0.0 && first < 0.02 * CRUISE_SPEED);
         let (_, cruising) = journey.advance(&camera, 10.0);
         assert!((cruising - CRUISE_SPEED).abs() < 0.001 * CRUISE_SPEED);
 
-        for _ in 0..SPEED_SCALES.len() {
+        for _ in 0..=LAST_NAMED_STEP {
             journey.faster();
         }
         let (_, shifting) = journey.advance(&camera, 1.0 / 60.0);
-        assert!(shifting > cruising && shifting < 1.04 * cruising);
+        assert!(shifting > cruising && shifting < 1.10 * cruising);
         let (_, fast) = journey.advance(&camera, 10.0);
-        let fastest = *SPEED_SCALES.last().unwrap();
-        assert!((fast - fastest).abs() < 0.001 * fastest);
+        let target = 2.0 * SPEED_SCALES.last().unwrap();
+        assert!((fast - target).abs() < 0.001 * target);
+        assert_eq!(journey.manual_speed_ratio(), 6.0);
 
-        for _ in 0..SPEED_SCALES.len() {
+        for _ in 0..LAST_NAMED_STEP - FIRST_NAMED_STEP + 2 {
             journey.slower();
         }
+        assert_eq!(journey.speed_step(), FIRST_NAMED_STEP - 1);
         let (_, slow) = journey.advance(&camera, 20.0);
-        assert!((slow - SPEED_SCALES[0]).abs() < 0.001 * SPEED_SCALES[0]);
+        let target = 0.5 * SPEED_SCALES[0];
+        assert!((slow - target).abs() < 0.001 * target);
         journey.toggle(&camera);
         assert!(!journey.is_active());
         assert_eq!(journey.advance(&camera, 1.0), ([0.0; 3], 0.0));
+    }
+
+    #[test]
+    fn extended_speed_labels_and_rates_stay_finite_at_numeric_limits() {
+        let mut journey = Journey::new(0);
+        let camera = Camera::default();
+        journey.toggle(&camera);
+        for _ in 0..2 * MAX_SPEED_STEP {
+            journey.faster();
+        }
+        assert_eq!(journey.speed_step(), MAX_SPEED_STEP);
+        assert!(journey.manual_speed_ratio().is_finite());
+        assert!(!journey.speed_label().contains("inf"));
+        assert!(journey.advance(&camera, 10.0).1.is_finite());
+        for _ in MIN_SPEED_STEP..=MAX_SPEED_STEP {
+            journey.slower();
+        }
+        assert_eq!(journey.speed_step(), MIN_SPEED_STEP);
+        assert!(journey.manual_speed_ratio() > 0.0);
+        assert!(journey.relative_speed_label().contains("e-"));
+        assert_eq!(journey.advance(&camera, 2_000.0).1, journey.target_speed());
     }
 
     fn fly_frame(journey: &mut Journey, camera: &mut Camera) {
@@ -572,6 +654,31 @@ mod tests {
             assert!((38.0..55.0).contains(&crossed.unwrap()));
             let distance = -camera.view().relative_to_camera([0.0; 3])[2];
             assert!(distance > 4.0e11);
+        }
+    }
+
+    #[test]
+    fn long_routes_have_repeatable_independent_waypoints_and_no_seam() {
+        let route = Route::new(&mut Random(13));
+        let replay = Route::new(&mut Random(13));
+        let other = Route::new(&mut Random(14));
+        let mut visited = std::collections::HashSet::new();
+        for segment in 0..=1_000 {
+            let crossing = f64::from(segment) * DRIFT_INTERVAL;
+            let sample = route.drift(crossing);
+            assert_eq!(sample, replay.drift(crossing));
+            assert_ne!(sample, other.drift(crossing));
+            assert!(visited.insert(sample.map(f64::to_bits)));
+            if segment > 0 {
+                let angles = |time| route.survey_angles(time, route.angles(time));
+                let before = angles(crossing - 0.001);
+                let after = angles(crossing + 0.001);
+                let middle = angles(crossing);
+                for axis in 0..3 {
+                    assert!((after[axis] - before[axis]).abs() < 0.001);
+                    assert!((after[axis] - 2.0 * middle[axis] + before[axis]).abs() < 1e-7);
+                }
+            }
         }
     }
 }

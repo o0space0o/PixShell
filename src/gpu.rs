@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::mem::{offset_of, size_of, size_of_val};
 use std::ptr;
 use std::slice;
@@ -16,11 +17,14 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Error, Interface, PCSTR, Result, s};
 
 use crate::deep_field::{FieldLayer, Preview};
+use crate::formation_field::MAX_FIELD_LAYERS;
 use crate::render::{ProjectedStar, STAR_SUPPORT};
 
 const DISPLAY_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const LIGHT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const MAX_FORMATION_TEXTURES: usize = 8;
+const MAX_WARM_FIELD_TEXTURES: usize = 24;
+const MAX_WARM_FIELD_BYTES: usize = 96 * 1024 * 1024;
 const SAMPLE: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC {
     Count: 1,
     Quality: 0,
@@ -78,9 +82,30 @@ struct FormationTexture {
     revision: u64,
     input: ID3D11ShaderResourceView,
     photosphere: bool,
+    bytes: usize,
 }
 
 impl Renderer {
+    fn retain_field_textures(&mut self, active: &HashSet<u64>, warm_limit: usize) {
+        let mut warm = 0;
+        let mut bytes = 0;
+        // Walk from most recent to oldest and leave enough slots free for
+        // every visible texture, including those drawn near the end of the frame.
+        self.formation_textures.reverse();
+        self.formation_textures.retain(|texture| {
+            if active.contains(&texture.revision) {
+                return true;
+            }
+            if warm == warm_limit || bytes + texture.bytes > MAX_WARM_FIELD_BYTES {
+                return false;
+            }
+            warm += 1;
+            bytes += texture.bytes;
+            true
+        });
+        self.formation_textures.reverse();
+    }
+
     pub fn new(hwnd: HWND) -> Result<Self> {
         // Every native object is owned by this renderer and used on its window thread.
         unsafe {
@@ -157,6 +182,11 @@ impl Renderer {
                     s!("VOLUME"),
                     DXGI_FORMAT_R32G32B32_FLOAT,
                     offset_of!(ProjectedStar, volume),
+                ),
+                instance_element(
+                    s!("COMPACT_PALETTE"),
+                    DXGI_FORMAT_R32G32B32A32_UINT,
+                    offset_of!(ProjectedStar, compact_palette),
                 ),
             ];
             let mut input_layout = None;
@@ -539,8 +569,13 @@ impl Renderer {
         let formation = formation.and_then(|preview| {
             clipped_formation(preview, [width, height], clip).map(|rect| (preview, rect))
         });
+        if self.formation_textures.len() > MAX_FORMATION_TEXTURES {
+            self.formation_textures.retain(|texture| {
+                formation.is_some_and(|(preview, _)| texture.revision == preview.revision)
+            });
+        }
         if let Some((preview, _)) = formation {
-            self.prepare_formation(preview)?;
+            self.prepare_formation(preview, MAX_FORMATION_TEXTURES)?;
         }
         let targets = self
             .targets
@@ -588,12 +623,33 @@ impl Renderer {
         particle_count: usize,
         layers: &[FieldLayer<'_>],
     ) -> Result<()> {
+        if layers.len() > MAX_FIELD_LAYERS {
+            return Err(Error::new(
+                E_INVALIDARG,
+                "The field exceeds its resolved texture budget.",
+            ));
+        }
+        let frame = [0, 0, width, height];
+        let drawable =
+            |layer: &FieldLayer<'_>| clipped_formation(&layer.preview, [width, height], frame);
+        let active: HashSet<_> = layers
+            .iter()
+            .filter_map(|layer| drawable(layer).map(|_| layer.preview.revision))
+            .collect();
+        let warm_limit = if active.len().max(self.formation_textures.len()) > MAX_FORMATION_TEXTURES
+        {
+            MAX_WARM_FIELD_TEXTURES
+        } else {
+            MAX_FORMATION_TEXTURES - active.len()
+        };
+        self.retain_field_textures(&active, warm_limit);
+        let texture_limit = active.len() + warm_limit;
         let mut start = 0;
         for layer in layers {
             self.draw_stars(start, layer.start - start);
             let preview = &layer.preview;
-            if let Some(rect) = clipped_formation(preview, [width, height], [0, 0, width, height]) {
-                self.prepare_formation(preview)?;
+            if let Some(rect) = drawable(layer) {
+                self.prepare_formation(preview, texture_limit)?;
                 self.draw_formation(rect)?;
             }
             self.draw_stars(layer.start, layer.end - layer.start);
@@ -723,7 +779,7 @@ impl Renderer {
         Ok(())
     }
 
-    fn prepare_formation(&mut self, preview: &Preview<'_>) -> Result<()> {
+    fn prepare_formation(&mut self, preview: &Preview<'_>, texture_limit: usize) -> Result<()> {
         let resolution = preview.volume.resolution() as u32;
         let surface = preview.volume.surface();
         if let Some(index) = self
@@ -809,13 +865,17 @@ impl Renderer {
                     )?;
                 }
             }
-            if self.formation_textures.len() == MAX_FORMATION_TEXTURES {
+            if self.formation_textures.len() == texture_limit {
                 self.formation_textures.remove(0);
             }
             self.formation_textures.push(FormationTexture {
                 revision: preview.revision,
                 input: required(input)?,
                 photosphere: surface.is_some(),
+                bytes: surface.map_or_else(
+                    || preview.volume.samples().len() * size_of::<[f32; 4]>(),
+                    |surface| size_of_val(surface.pixels()),
+                ),
             });
         }
         let projection = preview.projection;
@@ -836,7 +896,7 @@ impl Renderer {
                     preview.exposure,
                     surface.map_or(0.0, |surface| surface.face_size() as f32),
                     surface.map_or(0.0, |surface| surface.limb_darkening()),
-                    0.0,
+                    preview.volume.disk_sampling_half_height(),
                 ],
             ],
         )
@@ -1159,7 +1219,7 @@ mod tests {
     use super::*;
     use crate::render::{SoftwareRaster, StudioSky};
     use pixshell_formation::volume::{View, Volume};
-    use pixshell_formation::{Recipe, compile};
+    use pixshell_formation::{Recipe, Winding, compile};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_POPUP,
     };
@@ -1172,6 +1232,87 @@ mod tests {
             // The test owns this window on the current thread. It was never shown.
             let _ = unsafe { DestroyWindow(self.0) };
         }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows Direct3D 11 hardware adapter"]
+    fn compact_cloud_materials_match_cpu() -> Result<()> {
+        use crate::galaxy_texture::{CompactPalette, cloud_surface};
+        use pixshell_formation::CloudShape;
+
+        let [width, height] = [176, 112];
+        let window = OffscreenWindow(unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("PixShell compact cloud readback"),
+                WS_POPUP,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                None,
+                None,
+                None,
+                None,
+            )?
+        });
+        let mut renderer = Renderer::new(window.0)?;
+        let mut software = SoftwareRaster::default();
+        let mut expected = vec![0; (width * height) as usize];
+        let mut views = Vec::new();
+        let colors = [[0.86, 0.11, 0.04], [0.06, 0.50, 0.75], [0.0; 3]];
+        let mut body = ProjectedStar::gaussian([88.25, 57.75], [22.0, 20.0], [1.0; 3]);
+        body.compact_palette = CompactPalette::encode_cloud(colors, 0.30);
+        body.detail = 1.0;
+        let profiles = CloudShape::ALL
+            .iter()
+            .copied()
+            .map(|shape| (shape, 0.61, 0.12))
+            .chain([
+                (CloudShape::Filaments, 0.18, 0.071),
+                (CloudShape::Diffuse, 0.86, 0.125),
+            ]);
+        for (shape, cavity, thickness) in profiles {
+            body.surface = cloud_surface(shape, cavity, thickness, 0.70, 5421);
+            for (radii, resolved) in [([22.0, 20.0], true), ([2.4, 1.15], false)] {
+                body.radii = radii;
+                let actual = renderer.capture(width, height, &[body])?;
+                software
+                    .draw(width, height, &[body], &mut expected)
+                    .unwrap();
+                let max_delta = actual
+                    .iter()
+                    .zip(&expected)
+                    .flat_map(|(&gpu, &cpu)| {
+                        [0, 8, 16]
+                            .map(|shift| ((gpu >> shift) & 255).abs_diff((cpu >> shift) & 255))
+                    })
+                    .max()
+                    .unwrap();
+                assert!(
+                    max_delta <= 3,
+                    "{shape:?} {radii:?} RGB level delta {max_delta}"
+                );
+                if resolved {
+                    let bright = actual
+                        .iter()
+                        .filter(|&&pixel| pixel & 0x00ff_ffff > 0x0038_0000)
+                        .count();
+                    assert!(bright > 100, "{shape:?} only has {bright} lit pixels");
+                    assert!(views.iter().all(|previous| previous != &actual));
+                    views.push(actual);
+                } else {
+                    let red = |x: usize| (actual[57 * width as usize + x] >> 16) & 255u32;
+                    assert!(red(88) > red(90) && red(90) > red(92));
+                }
+                println!(
+                    "{} {shape:?} cavity {cavity} {radii:?} max RGB level delta {max_delta}",
+                    renderer.adapter_name()
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1195,6 +1336,124 @@ mod tests {
             )?
         });
         let mut renderer = Renderer::new(window.0)?;
+        let mut compact = ProjectedStar::gaussian([88.0, 57.0], [24.0, 23.0], [0.74; 3]);
+        compact.surface = 2 | (10 << 11) | (15 << 17);
+        compact.detail = 1.0;
+        let colors = [[1.0, 0.15, 0.02], [0.0, 0.10, 1.0], [0.0, 1.0, 0.05]];
+        let mut prior = None;
+        let mut compact_software = SoftwareRaster::default();
+        let mut compact_expected = vec![0; (width * height) as usize];
+        let mut shape = Recipe::spiral("compact-flight-check", 71).shape;
+        for (arms, arm_width, winding, asymmetry) in [
+            (5, 0.024, Winding::Logarithmic, 0.12),
+            (8, 0.145, Winding::VariablePitch, 0.82),
+        ] {
+            let subtype = u32::from(arms == 8);
+            compact.surface = (compact.surface & !(3 << 28)) | (subtype << 28);
+            shape.arms = arms;
+            shape.arm_width = arm_width;
+            shape.winding = winding;
+            shape.asymmetry = asymmetry;
+            compact.compact_palette = crate::galaxy_texture::CompactPalette::encode(colors, &shape);
+            let rendered = renderer.capture(width, height, &[compact])?;
+            compact_software
+                .draw(width, height, &[compact], &mut compact_expected)
+                .unwrap();
+            let max_delta = rendered
+                .iter()
+                .zip(&compact_expected)
+                .flat_map(|(&gpu, &cpu)| {
+                    [0, 8, 16].map(|shift| ((gpu >> shift) & 255).abs_diff((cpu >> shift) & 255))
+                })
+                .max()
+                .unwrap();
+            assert!(
+                max_delta <= 3,
+                "Authored {arms}-arm color delta {max_delta}"
+            );
+            let core = rendered[(width * 57 + 88) as usize];
+            assert!((core >> 16) & 255 > core & 255);
+            assert!(
+                rendered
+                    .iter()
+                    .any(|pixel| (pixel & 255) >= 32 && (pixel & 255) > ((pixel >> 16) & 255) + 8)
+            );
+            if let Some(prior) = &prior {
+                assert_ne!(
+                    prior, &rendered,
+                    "Authored spiral shapes must produce distinct GPU images"
+                );
+            }
+            println!(
+                "{} compact {arms}-arm authored palette max RGB level delta {max_delta}",
+                renderer.adapter_name()
+            );
+            prior = Some(rendered);
+        }
+        use crate::galaxy_texture::{
+            ELLIPTICAL_SURFACE, GLOBULAR_SURFACE, SPIRAL_ENVELOPE_SURFACE,
+        };
+        compact.surface = SPIRAL_ENVELOPE_SURFACE | 32 << 22;
+        for (detail, radii) in [(0.0, [0.8, 0.6]), (0.45, [2.4, 1.8]), (1.0, [24.0, 17.0])] {
+            compact.detail = detail;
+            compact.radii = radii;
+            let rendered = renderer.capture(width, height, &[compact])?;
+            compact_software
+                .draw(width, height, &[compact], &mut compact_expected)
+                .unwrap();
+            let max_delta = rendered
+                .iter()
+                .zip(&compact_expected)
+                .flat_map(|(&gpu, &cpu)| {
+                    [0, 8, 16].map(|shift| ((gpu >> shift) & 255).abs_diff((cpu >> shift) & 255))
+                })
+                .max()
+                .unwrap();
+            let core = rendered[(width * 57 + 88) as usize];
+            assert!((core >> 16) & 255 > core & 255);
+            if detail == 1.0 {
+                let disk = rendered[(width * 57 + 111) as usize];
+                assert!(disk & 255 > (disk >> 16) & 255);
+            }
+            assert!(
+                max_delta <= 3,
+                "Spiral envelope {radii:?} RGB delta {max_delta}"
+            );
+            println!(
+                "{} spiral envelope {radii:?} max RGB level delta {max_delta}",
+                renderer.adapter_name()
+            );
+        }
+        compact.compact_palette = [0; 4];
+        for morphology in [ELLIPTICAL_SURFACE, GLOBULAR_SURFACE] {
+            compact.surface = morphology | (12 << 17) | (26 << 22);
+            for radii in [[24.0, 17.0], [1.8, 1.2]] {
+                compact.radii = radii;
+                let rendered = renderer.capture(width, height, &[compact])?;
+                compact_software
+                    .draw(width, height, &[compact], &mut compact_expected)
+                    .unwrap();
+                let max_delta = rendered
+                    .iter()
+                    .zip(&compact_expected)
+                    .flat_map(|(&gpu, &cpu)| {
+                        [0, 8, 16]
+                            .map(|shift| ((gpu >> shift) & 255).abs_diff((cpu >> shift) & 255))
+                    })
+                    .max()
+                    .unwrap();
+                let core = rendered[(width * 57 + 88) as usize] & 255;
+                let shoulder = rendered[(width * 57 + 94) as usize] & 255;
+                assert!(
+                    core > shoulder && max_delta <= 3,
+                    "{morphology} {radii:?} RGB delta {max_delta}"
+                );
+                println!(
+                    "{} compact stellar system {morphology} {radii:?} max RGB level delta {max_delta}",
+                    renderer.adapter_name()
+                );
+            }
+        }
         let stars = [
             ProjectedStar::gaussian([88.0, 57.0], [42.0, 34.0], [0.07, 0.10, 0.16]),
             ProjectedStar::gaussian([96.0, 62.0], [5.0, 3.0], [0.53, 0.16, 0.28]),
@@ -1207,6 +1466,10 @@ mod tests {
             48,
         )
         .unwrap();
+        let mut fine_recipe = Recipe::spiral("inclined-flight-disk", 71);
+        fine_recipe.shape.disk_height = 0.043;
+        fine_recipe.appearance.dust_density = 38.0;
+        let fine_disk = Volume::build(&compile(&fine_recipe).unwrap(), 160).unwrap();
         let mut dust_recipe = Recipe::spiral("dust-check", 71);
         dust_recipe.appearance.stellar_light = 0.0;
         dust_recipe.appearance.arm_light = 0.0;
@@ -1227,6 +1490,8 @@ mod tests {
             ("Barred spiral", 2, &barred, 0.0, 0.46, 0.43, false),
             ("Dust", 3, &dust, 0.0, 0.46, 1.0, true),
             ("Faded dust", 3, &dust, 0.0, 0.46, 0.43, true),
+            ("Fine disk above", 5, &fine_disk, 0.37, 0.32, 0.85, false),
+            ("Fine disk below", 5, &fine_disk, 0.37, -0.32, 0.85, false),
             ("North pole", 4, &star, 0.0, pole, 1.0, false),
             ("Rotated north pole", 4, &star, 0.89, pole, 1.0, false),
             ("South pole", 4, &star, -0.55, -pole, 1.0, false),
@@ -1464,8 +1729,80 @@ mod tests {
         }
         assert_eq!(renderer.formation_textures.len(), MAX_FORMATION_TEXTURES);
         assert_eq!(renderer.formation_textures.first().unwrap().revision, 6);
+        let expanded_field: Vec<_> = (100..118)
+            .map(|revision| FieldLayer {
+                preview: Preview {
+                    revision,
+                    volume: &star,
+                    projection,
+                    bounds: [width / 2, height / 2, width / 2 + 1, height / 2 + 1],
+                    intensity: 0.02,
+                    exposure: 1.0,
+                },
+                start: 0,
+                end: 0,
+            })
+            .collect();
+        renderer.capture_with_field(width, height, &[], &expanded_field)?;
+        let textures: Vec<_> = renderer
+            .formation_textures
+            .iter()
+            .filter(|texture| (100..118).contains(&texture.revision))
+            .map(|texture| (texture.revision, texture.input.clone()))
+            .collect();
+        assert_eq!(textures.len(), expanded_field.len());
+        renderer.capture_with_field(width, height, &[], &expanded_field)?;
+        let still_retained = |renderer: &Renderer, revision, input: &ID3D11ShaderResourceView| {
+            renderer.formation_textures.iter().any(|texture| {
+                texture.revision == revision && texture.input.as_raw() == input.as_raw()
+            })
+        };
+        assert!(
+            textures
+                .iter()
+                .all(|(revision, input)| still_retained(&renderer, *revision, input))
+        );
+
+        // A temporary sparse view retains offscreen textures. Load enough new
+        // textures that the old active ones, drawn last, must be protected.
+        renderer.capture_with_field(width, height, &[], &expanded_field[..10])?;
+        assert!(
+            textures
+                .iter()
+                .all(|(revision, input)| still_retained(&renderer, *revision, input))
+        );
+        let mut shifted_field: Vec<_> = (200..230)
+            .map(|revision| FieldLayer {
+                preview: Preview {
+                    revision,
+                    ..expanded_field[0].preview
+                },
+                start: 0,
+                end: 0,
+            })
+            .collect();
+        shifted_field.extend(expanded_field[12..].iter().map(|layer| FieldLayer {
+            preview: layer.preview,
+            start: 0,
+            end: 0,
+        }));
+        let shifted = renderer.capture_with_field(width, height, &[], &shifted_field)?;
+        assert!(
+            textures[12..]
+                .iter()
+                .all(|(revision, input)| still_retained(&renderer, *revision, input))
+        );
+        assert!(renderer.formation_textures.len() <= shifted_field.len() + MAX_WARM_FIELD_TEXTURES);
+        assert_eq!(
+            renderer.capture_with_field(width, height, &[], &shifted_field)?,
+            shifted
+        );
+
+        // The ordinary renderer drops the expanded field's warm pool.
+        renderer.capture(width, height, &sky)?;
+        assert!(renderer.formation_textures.len() <= MAX_FORMATION_TEXTURES);
         println!(
-            "{} custom-only field verifies optical ordering, cache reuse, and eight-texture eviction",
+            "{} custom-only field verifies optical ordering and texture reuse at ordinary and expanded budgets",
             renderer.adapter_name()
         );
         Ok(())

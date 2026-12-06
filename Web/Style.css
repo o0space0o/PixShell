@@ -248,6 +248,53 @@ canvas#universe:active { cursor: grabbing; }
 .setting-stack h3 { margin-top: calc(6px * var(--interface-scale)); }
 .setting-choice { display: flex; justify-content: space-between; align-items: center; gap: 1em; text-align: start; white-space: normal; }
 .setting-choice span:last-child { color: var(--accent); text-align: end; overflow-wrap: anywhere; }
+.setting-range {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  align-items: center;
+  column-gap: 1em;
+}
+.setting-range output { color: var(--accent); text-align: end; font-variant-numeric: tabular-nums; }
+.setting-range input {
+  appearance: none;
+  grid-column: 1 / -1;
+  inline-size: 100%;
+  min-block-size: 44px;
+  margin: 0;
+  background: transparent;
+  color: var(--accent);
+}
+.setting-range input:focus-visible { outline: 1px dotted var(--accent); outline-offset: -2px; }
+.setting-range input:disabled { opacity: .48; }
+.setting-range input::-webkit-slider-runnable-track {
+  height: 4px;
+  background: radial-gradient(circle, var(--edge) 1px, transparent 1.5px) left center / 5px 4px repeat-x;
+}
+.setting-range input::-moz-range-track {
+  height: 4px;
+  background: radial-gradient(circle, var(--edge) 1px, transparent 1.5px) left center / 5px 4px repeat-x;
+}
+.setting-range input::-webkit-slider-thumb {
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border: 0;
+  border-radius: 50%;
+  background: radial-gradient(circle, currentColor 2px, transparent 3px),
+    radial-gradient(circle, transparent 4px, currentColor 5px 6px, transparent 7px);
+}
+.setting-range input::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border: 0;
+  border-radius: 50%;
+  background: radial-gradient(circle, currentColor 2px, transparent 3px),
+    radial-gradient(circle, transparent 4px, currentColor 5px 6px, transparent 7px);
+}
+@media (forced-colors: active) {
+  .setting-range input { appearance: auto; }
+}
 #travel-notice:empty, #capture-notice:empty, #flight-notice:empty { display: none; }
 .capture-progress { display: flex; gap: 2px; min-height: calc(16px * var(--interface-scale)); align-items: center; }
 .capture-progress span { flex: 1; border-top: 2px dotted var(--edge); }

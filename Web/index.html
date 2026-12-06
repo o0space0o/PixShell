@@ -83,12 +83,14 @@
       </div>
       <div class="flight-readout">
         <div class="state" id="state" role="status" data-particle-text>Preparing the universe</div>
+        <output id="travel-speed-readout" aria-label="Travel speed" data-particle-text hidden>Cruise</output>
       </div>
       <div class="flight-actions">
         <button id="journey" class="accent" type="button" disabled data-particle-text>Stop journey</button>
         <button id="reset" class="quiet" type="button" disabled data-particle-text>Return home</button>
         <button id="open-travel-settings" class="quiet" type="button" data-particle-text>Navigation</button>
       </div>
+      <p class="shortcut-notice" role="status" data-coordinate-limit data-particle-text hidden>Coordinate limit reached. Steer away from the boundary.</p>
       <p id="flight-notice" class="shortcut-notice" role="status" data-particle-text></p>
     </section>
 
@@ -108,7 +110,14 @@
             </div>
             <button type="button" class="quiet setting-choice" id="route-style" disabled><span data-particle-text>Route style</span><span id="route-value" data-particle-text>Survey curve</span></button>
             <button type="button" class="quiet setting-choice" id="camera-angle" disabled><span data-particle-text>Camera angle</span><span id="angle-value" data-particle-text>Forward</span></button>
+            <div class="setting-range">
+              <label for="travel-optimization" data-particle-text>Travel optimization</label>
+              <output id="travel-optimization-value" for="travel-optimization" aria-hidden="true" data-particle-text>0%</output>
+              <input id="travel-optimization" type="range" min="0" max="100" step="1" value="0" aria-describedby="travel-optimization-description" disabled>
+            </div>
+            <p id="travel-optimization-description" data-particle-text>Higher values spread formation selection work across frames. All levels keep formation detail.</p>
             <button type="button" class="quiet setting-choice" id="copy-field-seed" hidden><span data-particle-text>Copy world seed</span><span id="travel-seed" data-particle-text></span></button>
+            <p class="shortcut-notice" role="status" data-coordinate-limit data-particle-text hidden>Coordinate limit reached. Steer away from the boundary.</p>
             <p id="travel-notice" class="shortcut-notice" role="status" data-particle-text></p>
           </div>
         </article>
@@ -211,9 +220,10 @@
           <p data-particle-text>Drag the space viewport to look around. Press and hold a movement arrow to move left, right, forward, or back.</p>
         </article>
         <article id="documentation-page" hidden>
-          <p data-particle-text>Guide explains how to travel. Open Travel → Navigation for speed, route style, and camera angle. Universe groups Deep field and Formation studio. Controls groups keyboard and mouse options. About contains project links and policies.</p>
+          <p data-particle-text>Guide explains how to travel. Open Travel → Navigation for speed, route style, camera angle, and travel optimization. Universe groups Deep field and Formation studio. Controls groups keyboard and mouse options. About contains project links and policies.</p>
           <p data-particle-text>Capture saves PNG screenshots and silent H.264 MP4 videos. Choose whether to include the visible particle controls. With WebCodecs and an available H.264 encoder, use a duration from 5 to 120 seconds and a resolution up to 4K. Press Ctrl+F8 for a screenshot or Ctrl+F9 for video from the current view.</p>
           <p data-particle-text>Formation studio pauses travel and softens the space behind its transparent preview. Edit a recipe or create a variation, then save an editable Deep Field library or load it into the universe.</p>
+          <p data-particle-text>Choose Catalog in Formation studio to browse by category or search by name. Add a formation to edit it, or select Load first 40 to open the initial collection.</p>
           <p data-particle-text>The camera translates along three axes and rotates in yaw, pitch and roll. Select the viewport before using movement keys. On touch screens, drag to look and hold the movement arrows to move.</p>
           <p data-particle-text>Use the control icon in the title bar or the center of the circular menu to hide or restore the interface during travel.</p>
           <p data-particle-text>Open Display to adjust the size of the interface and the resolution of the universe. The page shows the physical viewport size, the drawn frame size, and the active canvas presentation.</p>
@@ -256,7 +266,7 @@
           <p class="community-external"><span data-particle-text>For privacy questions or requests, email </span><a href="mailto:o0webspace0o@gmail.com" data-particle-text>o0webspace0o@gmail.com</a><span data-particle-text>.</span></p>
           <p class="community-embedded"><span data-particle-text>For privacy questions or requests, copy </span><span class="privacy-address" data-particle-text>o0webspace0o@gmail.com</span><span data-particle-text> into your email app.</span></p>
           <h3 data-particle-text>Travel and saved preferences</h3>
-          <p data-particle-text>PixShell creates and renders the universe on your device. It processes movement input, camera position, and procedural generation data locally. PixShell has no account sign-in, advertising SDK, or app analytics. The Windows app saves keyboard shortcuts and interface scale under your local Windows profile. The website stores changed keyboard shortcuts, interface scale, and your selected render budget in your browser. Open Controls, then Keyboard, to reset shortcuts. In Display, choose Reset scale or Maximum pixels to restore the display defaults. You can also clear saved website data through your browser.</p>
+          <p data-particle-text>PixShell creates and renders the universe on your device. It processes movement input, camera position, and procedural generation data locally. PixShell has no account sign-in, advertising SDK, or app analytics. The Windows app saves keyboard shortcuts, interface scale, and travel optimization under your local Windows profile. The website stores changed keyboard shortcuts, interface scale, your selected render budget, and travel optimization in your browser. Open Controls, then Keyboard, to reset shortcuts. In Display, choose Reset scale or Maximum pixels to restore the display defaults. You can also clear saved website data through your browser.</p>
           <h3 data-particle-text>Connecting to PixShell online</h3>
           <p data-particle-text>Windows releases configured for Live PixShell request a public version marker to check the available web release. Choosing Live PixShell loads the site using Microsoft Edge WebView2 and a separate local browser profile. These connections send normal web request information, such as your IP address and user agent. Travel data and shortcut settings stay on your device.</p>
           <p data-particle-text>Cloudflare hosts and protects the website. It processes information associated with web requests, such as IP addresses and the requested URL, for delivery and security. Operational information is handled by the hosting service according to its settings and policies.</p>
@@ -300,7 +310,7 @@
     <div class="startup" id="startup">
       <div class="startup-card">
         <span class="particle-icon startup-mark" data-icon="star" aria-hidden="true"></span>
-        <p id="startup-title" role="status" data-particle-text>Generating the universe</p>
+        <p id="startup-title" role="status" data-particle-text>Loading the Deep Field</p>
         <p id="startup-detail" hidden data-particle-text></p>
         <button type="button" id="standard-canvas" class="accent" hidden data-particle-text>Use Standard canvas</button>
         <button type="button" id="retry" class="accent" hidden data-particle-text>Reload PixShell</button>

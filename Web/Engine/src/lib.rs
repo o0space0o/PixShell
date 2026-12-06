@@ -44,7 +44,7 @@ use std::sync::Arc;
 
 use camera::Camera;
 use formation_field::FormationField;
-use formation_projection::{FieldLayer, Placement, Preview};
+use formation_projection::{Placement, field_layers};
 use journey::Journey;
 use motion::Motion;
 use pixshell_formation::DeepField;
@@ -68,6 +68,7 @@ struct Engine {
     raster: SoftwareRaster,
     backdrop: Option<StudioSky>,
     parked: bool,
+    travel_optimization: u8,
     elapsed: f64,
     distant: Vec<ProjectedStar>,
     particles: Vec<ProjectedStar>,
@@ -84,13 +85,14 @@ thread_local! {
 }
 
 impl Engine {
-    fn new(seed: u64) -> Self {
+    fn new(seed: u64, library: Option<DeepField>) -> Self {
         let camera = Camera::default();
         let mut journey = Journey::new(seed);
         journey.toggle(&camera);
+        let field = library.map(|library| FormationField::seeded(Arc::new(library), &camera, seed));
         Self {
-            sky: Some(Arc::new(Sky::seeded(seed))),
-            field: None,
+            sky: field.is_none().then(|| Arc::new(Sky::seeded(seed))),
+            field,
             placement: None,
             seed,
             journey,
@@ -98,6 +100,7 @@ impl Engine {
             raster: SoftwareRaster::default(),
             backdrop: None,
             parked: false,
+            travel_optimization: 0,
             elapsed: 0.0,
             distant: Vec::new(),
             particles: Vec::new(),
@@ -150,12 +153,17 @@ impl Engine {
 
     fn use_field(&mut self, library: DeepField, seed: u64) {
         self.restart(seed, false);
-        self.field = Some(FormationField::seeded(
-            Arc::new(library),
-            &self.camera,
-            seed,
-        ));
+        let mut field = FormationField::seeded(Arc::new(library), &self.camera, seed);
+        field.set_travel_optimization(self.travel_optimization);
+        self.field = Some(field);
         self.sky = None;
+    }
+
+    fn set_travel_optimization(&mut self, level: u8) {
+        self.travel_optimization = level;
+        if let Some(field) = &mut self.field {
+            field.set_travel_optimization(level);
+        }
     }
 
     fn use_built_in(&mut self, seed: u64) {
@@ -189,6 +197,7 @@ impl Engine {
             raster: SoftwareRaster::default(),
             backdrop: None,
             parked: self.parked,
+            travel_optimization: self.travel_optimization,
             elapsed: self.elapsed,
             distant: Vec::new(),
             particles: Vec::new(),
@@ -226,10 +235,7 @@ impl Engine {
             self.journey.stop();
             self.camera.queue_look(yaw, pitch);
         }
-        let field_speed = self
-            .field
-            .as_ref()
-            .map(|field| field.speed_scale(&self.camera));
+        let field_speed = self.field.as_ref().map(FormationField::speed_scale);
         if self.journey.is_active() {
             let (heading, turn, speed) = self.journey.advance_native(&self.camera, seconds);
             let speed =
@@ -243,7 +249,12 @@ impl Engine {
                 (false, false) => 1.0,
             };
             let speed = field_speed.map_or(speed, |scale| speed.min(256.0) * scale);
-            self.camera.step(travel, turn, speed, seconds);
+            self.camera.step(
+                travel,
+                turn,
+                speed * self.journey.manual_speed_ratio(),
+                seconds,
+            );
         }
     }
 
@@ -311,7 +322,7 @@ impl Engine {
                 sample[0],
                 sample[1],
                 &mut self.particles,
-                Motion::new(self.elapsed),
+                Motion::for_travel(self.elapsed, &self.camera, self.travel_optimization),
             );
             if self.parked {
                 self.backdrop = Some(
@@ -349,30 +360,6 @@ impl Engine {
     }
 }
 
-fn field_layers<'a>(
-    mut previews: Vec<(Preview<'a>, f32)>,
-    distant: &[ProjectedStar],
-    stars: &mut Vec<ProjectedStar>,
-) -> Vec<FieldLayer<'a>> {
-    previews.sort_by(|first, second| second.1.total_cmp(&first.1));
-    let mut next = 0;
-    let mut layers = Vec::with_capacity(previews.len());
-    for (preview, depth) in previews {
-        let boundary = next + distant[next..].partition_point(|object| object.depth >= depth);
-        stars.extend_from_slice(&distant[next..boundary]);
-        let start = stars.len();
-        preview.append_stars(stars);
-        layers.push(FieldLayer {
-            preview,
-            start,
-            end: stars.len(),
-        });
-        next = boundary;
-    }
-    stars.extend_from_slice(&distant[next..]);
-    layers
-}
-
 fn with_engine<T: Default>(operation: impl FnOnce(&mut Engine) -> T) -> T {
     ENGINE.with_borrow_mut(|engine| engine.as_mut().map_or_else(T::default, operation))
 }
@@ -380,8 +367,15 @@ fn with_engine<T: Default>(operation: impl FnOnce(&mut Engine) -> T) -> T {
 #[unsafe(no_mangle)]
 pub extern "C" fn pixshell_init(seed_low: u32, seed_high: u32) -> u32 {
     let seed = u64::from(seed_low) | (u64::from(seed_high) << 32);
-    ENGINE.with_borrow_mut(|engine| *engine = Some(Engine::new(seed)));
+    ENGINE.with_borrow_mut(|engine| *engine = Some(Engine::new(seed, None)));
     1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pixshell_field_ready() -> u32 {
+    u32::from(with_engine(|engine| {
+        engine.field.as_ref().is_none_or(FormationField::ready)
+    }))
 }
 
 #[unsafe(no_mangle)]
@@ -466,8 +460,20 @@ pub extern "C" fn pixshell_journey_active() -> u32 {
 
 #[cfg(target_arch = "wasm32")]
 #[unsafe(no_mangle)]
-pub extern "C" fn pixshell_speed_gear() -> u32 {
-    with_engine(|engine| engine.journey.gear())
+pub extern "C" fn pixshell_speed_step() -> i32 {
+    with_engine(|engine| engine.journey.speed_step())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pixshell_coordinate_limit_reached() -> u32 {
+    u32::from(with_engine(|engine| {
+        engine.camera.coordinate_limit_reached()
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pixshell_travel_optimization(level: u32) {
+    with_engine(|engine| engine.set_travel_optimization(level.min(100) as u8));
 }
 
 #[unsafe(no_mangle)]

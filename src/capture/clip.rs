@@ -14,6 +14,7 @@ use windows::core::w;
 use crate::camera::Camera;
 use crate::deep_field::{self, FieldLayer, Placement, Preview};
 use crate::formation_field::FormationField;
+use crate::formation_projection::field_layers;
 use crate::formation_studio;
 use crate::gpu;
 use crate::interface::UiRect;
@@ -22,7 +23,7 @@ use crate::motion::Motion;
 use crate::registry::ExecutionMode;
 use crate::render::{ProjectedStar, SoftwareRaster, StudioSky};
 use crate::sky::Sky;
-use crate::window::{advance_journey, field_layers, studio_sky_sample_size, studio_sky_viewport};
+use crate::window::{advance_journey, studio_sky_sample_size, studio_sky_viewport};
 
 use super::{Signal, VideoSettings, video::VideoWriter};
 
@@ -34,6 +35,7 @@ pub(crate) struct Flight {
     pub(crate) field: Option<FormationField>,
     pub(crate) placement: Option<(Placement, f64)>,
     pub(crate) clock: f64,
+    pub(crate) travel_optimization: u8,
     pub(crate) viewport: Viewport,
     pub(crate) scene: Scene,
 }
@@ -117,10 +119,20 @@ impl Framing {
 
 impl Flight {
     pub(super) fn render(
+        self,
+        output: &Path,
+        settings: VideoSettings,
+        signal: &Signal,
+    ) -> Result<(), String> {
+        self.render_scene(output, settings, signal, true)
+    }
+
+    fn render_scene(
         mut self,
         output: &Path,
         settings: VideoSettings,
         signal: &Signal,
+        animate_journey: bool,
     ) -> Result<(), String> {
         if signal.cancelled() {
             return Ok(());
@@ -195,11 +207,11 @@ impl Flight {
                     sample_size[0],
                     sample_size[1],
                     &mut stars,
-                    Motion::new(self.clock),
+                    Motion::for_travel(self.clock, &self.camera, self.travel_optimization),
                 );
                 renderer.prepare_studio(sample_size, &stars, None)?;
             }
-        } else if !self.journey.is_active() {
+        } else if animate_journey && !self.journey.is_active() {
             self.journey.toggle(&self.camera);
         }
         let timestep = 1.0 / f64::from(settings.fps);
@@ -213,11 +225,10 @@ impl Flight {
             let start = Instant::now();
             let dt = if index == 0 { 0.0 } else { timestep };
             if !studio_visible && dt > 0.0 {
-                let speed = self
-                    .field
-                    .as_ref()
-                    .map(|field| field.speed_scale(&self.camera));
-                advance_journey(&mut self.camera, &mut self.journey, speed, dt);
+                if animate_journey {
+                    let speed = self.field.as_ref().map(FormationField::speed_scale);
+                    advance_journey(&mut self.camera, &mut self.journey, speed, dt);
+                }
                 self.clock += dt;
                 if let Some((_, time)) = &mut self.placement {
                     *time += dt;
@@ -262,7 +273,8 @@ impl Flight {
                 custom.append_distant(&self.camera, size, &mut distant);
                 let mut previews = custom.previews(&self.camera, size);
                 previews.extend(placed.as_ref().copied());
-                field = Some(field_layers(previews, &distant, &mut stars));
+                let layers = field_layers(previews, &distant, &mut stars);
+                field = Some(layers);
             } else {
                 let sky = self
                     .catalog
@@ -273,7 +285,7 @@ impl Flight {
                     width,
                     height,
                     &mut stars,
-                    Motion::new(self.clock),
+                    Motion::for_travel(self.clock, &self.camera, self.travel_optimization),
                 );
                 sky_count = if let Some((preview, depth)) = &placed {
                     stars.sort_unstable_by(|first, second| second.depth.total_cmp(&first.depth));
@@ -336,8 +348,7 @@ fn prepare_volumes(
         if let Some(error) = field.error() {
             return Err(error.into());
         }
-        let (ready, required) = field.progress();
-        if field.ready() && ready == required {
+        if field.frame_prepared() {
             return Ok(true);
         }
         if Instant::now() >= deadline {
@@ -566,6 +577,7 @@ mod tests {
             field: Some(field.capture_copy()),
             placement: None,
             clock: 0.0,
+            travel_optimization: 0,
             viewport: Viewport { size, controls },
             scene: Scene::Space,
         };
@@ -673,6 +685,143 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires native Direct3D, Media Foundation and a custom capture source"]
+    fn custom_field_motion_captures_fixed_and_traveling_views() {
+        let directory = std::path::PathBuf::from(
+            std::env::var_os("PIXSHELL_CAPTURE_REVIEW_DIR")
+                .expect("Provide a capture review directory"),
+        );
+        std::fs::create_dir_all(&directory).unwrap();
+        let source = std::env::var_os("PIXSHELL_CAPTURE_SOURCE")
+            .expect("Provide the custom Deep field library to record");
+        let library = Arc::new(pixshell_formation::DeepField::load(source).unwrap());
+        let camera = Camera::default();
+        let seed = 71;
+        let size = [1280, 720];
+        let settings = VideoSettings {
+            size,
+            fps: 24,
+            bitrate: 16_000_000,
+            seconds: 5,
+            controls: false,
+        };
+        let signal = Signal {
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+            frames: std::sync::atomic::AtomicU32::new(0),
+            total: settings.seconds * settings.fps,
+        };
+        let mut field = FormationField::seeded(library, &camera, seed);
+        field.update(&camera, size, 0.0);
+        assert!(prepare_volumes(&mut field, &camera, &signal).unwrap());
+        let make_flight = |size| Flight {
+            mode: ExecutionMode::Gpu,
+            camera: camera.clone(),
+            journey: Journey::new(seed),
+            catalog: None,
+            field: Some(field.capture_copy()),
+            placement: None,
+            clock: 0.0,
+            travel_optimization: 0,
+            viewport: Viewport {
+                size,
+                controls: Vec::new(),
+            },
+            scene: Scene::Space,
+        };
+        let path = directory.join("Deep field motion from a fixed camera.mp4");
+        assert!(
+            !path.try_exists().unwrap(),
+            "Choose a new capture review folder"
+        );
+        make_flight(size)
+            .render_scene(&path, settings, &signal, false)
+            .unwrap();
+
+        let count = size[0] as usize * size[1] as usize;
+        let mut settled = Vec::new();
+        let fps = u64::from(settings.fps);
+        observe_recording(&path, size, settings.fps, signal.total, |index, pixels| {
+            if index == fps {
+                settled.extend_from_slice(&pixels[..count]);
+            } else if index == 3 * fps || index + 1 == u64::from(signal.total) {
+                let differences = settled
+                    .iter()
+                    .zip(pixels)
+                    .map(|(&first, &second)| first.abs_diff(second));
+                let mut peak = 0;
+                let mut changed = 0;
+                let mut substantial = 0;
+                for difference in differences {
+                    peak = peak.max(difference);
+                    changed += usize::from(difference >= 4);
+                    substantial += usize::from(difference >= 16);
+                }
+                println!(
+                    "Fixed camera frame {index}: {changed} pixels changed by at least 4 luma levels, {substantial} by at least 16 levels, peak {peak}"
+                );
+            }
+        })
+        .unwrap();
+
+        let travel_settings = VideoSettings {
+            size: [1920, 1080],
+            fps: 30,
+            bitrate: 24_000_000,
+            seconds: 8,
+            controls: false,
+        };
+        let travel_signal = Signal {
+            frames: std::sync::atomic::AtomicU32::new(0),
+            total: travel_settings.fps * travel_settings.seconds,
+            ..signal
+        };
+        let path = directory.join("Deep field travel.mp4");
+        assert!(
+            !path.try_exists().unwrap(),
+            "Choose a new capture review folder"
+        );
+        make_flight(travel_settings.size)
+            .render(&path, travel_settings, &travel_signal)
+            .unwrap();
+        let [width, height] = travel_settings.size;
+        let count = width as usize * height as usize;
+        let mut previous: Vec<u8> = Vec::new();
+        let mut largest_change = (0, 0);
+        let mut large_changes = 0;
+        observe_recording(
+            &path,
+            travel_settings.size,
+            travel_settings.fps,
+            travel_signal.total,
+            |index, pixels| {
+                let luma = &pixels[..count];
+                if index > 0 {
+                    let changed = previous
+                        .iter()
+                        .zip(luma)
+                        .filter(|&(&first, &second)| first.abs_diff(second) >= 32)
+                        .count();
+                    if changed > largest_change.1 {
+                        largest_change = (index, changed);
+                    }
+                    large_changes += usize::from(changed * 100 >= count);
+                }
+                previous.clear();
+                previous.extend_from_slice(luma);
+            },
+        )
+        .unwrap();
+        println!(
+            "Travel: max large luma change at frame {} across {} of {count} pixels; {large_changes} frames affected at least 1% of the image",
+            largest_change.0, largest_change.1
+        );
+        assert!(
+            largest_change.1 > 0,
+            "The recorded travel image stayed still"
+        );
+    }
+
+    #[test]
     #[ignore = "requires native Direct3D, Media Foundation and PIXSHELL_CAPTURE_REVIEW_DIR"]
     fn studio_recording_matches_the_live_view_and_only_animates_the_preview() {
         let directory = std::path::PathBuf::from(
@@ -767,6 +916,7 @@ mod tests {
             field: Some(field.capture_copy()),
             placement: None,
             clock: 0.0,
+            travel_optimization: 0,
             viewport: Viewport { size, controls },
             scene: Scene::Studio {
                 viewport: Some(rect),

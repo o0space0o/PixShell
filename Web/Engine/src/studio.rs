@@ -108,6 +108,18 @@ impl PreviewChannel {
 }
 
 impl Bridge {
+    fn reply(&mut self, result: Result<Value, String>) -> u32 {
+        let (response, success) = match result {
+            Ok(value) => (value, true),
+            Err(error) => (Value::String(error), false),
+        };
+        self.output.clear();
+        if serde_json::to_writer(&mut self.output, &response).is_err() {
+            return 0;
+        }
+        u32::from(success)
+    }
+
     fn run(&mut self, command: u32) -> Result<Value, String> {
         let payload = serde_json::from_slice::<Value>(&self.input).map_err(message)?;
         match command {
@@ -181,11 +193,16 @@ impl Bridge {
             }
             11 => with_live(|engine| {
                 let journey = &engine.journey;
+                let speed_label = if engine.field.is_some() || !journey.is_active() {
+                    journey.relative_speed_label()
+                } else {
+                    journey.speed_label()
+                };
                 Ok(json!({
-                    "speedLabel": journey.speed_label(),
+                    "speedLabel": speed_label,
                     "routeLabel": journey.style().label(),
                     "angleLabel": journey.view_angle().label(),
-                    "maxGear": crate::journey::Journey::max_gear(),
+                    "travelOptimization": engine.travel_optimization,
                     "styleCount": crate::journey::RouteStyle::ALL.len(),
                     "angleCount": crate::journey::CameraAngle::ALL.len()
                 }))
@@ -195,6 +212,25 @@ impl Bridge {
                 engine.placement = None;
                 Ok(Value::Null)
             }),
+            14 if payload.get("first_flight").and_then(Value::as_bool) == Some(true) => {
+                encode_field(pixshell_formation::catalog::library(true).map_err(message)?)
+            }
+            14 => match payload.get("id").and_then(Value::as_str) {
+                Some(id) => {
+                    let entry = pixshell_formation::catalog::get(id)
+                        .ok_or("That formation type is unavailable.")?;
+                    let seed =
+                        parse_seed(payload["seed"].as_str().ok_or("Choose a formation seed.")?)?;
+                    let mut recipe = entry.recipe(seed);
+                    let stem = &entry.id[..entry.id.len().min(47)];
+                    recipe.id = format!("{}-{seed:016x}", stem.trim_end_matches('-'));
+                    recipe.validate().map_err(message)?;
+                    serde_json::to_value(recipe).map_err(message)
+                }
+                None => {
+                    serde_json::to_value(pixshell_formation::catalog::entries()).map_err(message)
+                }
+            },
             _ => Err("The requested Studio command is unsupported.".into()),
         }
     }
@@ -399,15 +435,26 @@ pub extern "C" fn pixshell_request(command: u32) -> u32 {
     BRIDGE.with_borrow_mut(|bridge| {
         let result = bridge.run(command);
         bridge.input.clear();
-        let (response, success) = match result {
-            Ok(value) => (value, true),
-            Err(error) => (Value::String(error), false),
-        };
-        bridge.output.clear();
-        if serde_json::to_writer(&mut bridge.output, &response).is_err() {
-            return 0;
-        }
-        u32::from(success)
+        bridge.reply(result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pixshell_init_field(seed_low: u32, seed_high: u32) -> u32 {
+    let seed = u64::from(seed_low) | (u64::from(seed_high) << 32);
+    BRIDGE.with_borrow_mut(|bridge| {
+        let bytes = std::mem::take(&mut bridge.input);
+        let result = DeepField::from_bytes(&bytes).map_err(message).and_then(|field| {
+            if field.formations.is_empty() {
+                return Err("The default Deep Field has no formations.".into());
+            }
+            let summary = json!({
+                "name": field.name, "count": field.formations.len(), "seed": format!("{seed:016x}")
+            });
+            ENGINE.with_borrow_mut(|engine| *engine = Some(Engine::new(seed, Some(field))));
+            Ok(summary)
+        });
+        bridge.reply(result)
     })
 }
 

@@ -20,8 +20,9 @@ pub(crate) fn document(link: UiLink) -> UiDocument {
 const DOCUMENTATION: &[&str] = &[
     "PixShell opens with a curved journey and a looping guide. You can pause, step forward or backward, replay from the beginning, or skip to Travel while the journey continues.",
     "Open Travel to set journey speed, stop or restart the journey, or return to your starting position. A stopped journey leaves you in manual control.",
-    "Travel → Navigation provides nine speed levels for manual and automatic travel. Route style and camera angle let you change how the automated journey moves and where you look. The current world seed appears there when a library is loaded.",
-    "Universe → Deep field loads a saved field for travel. Universe → Formation studio lets you inspect and edit individual formations. The studio pauses travel and shows the softened space view through the preview. The Identifier field stores the exact name used in files and command-line tools.",
+    "Faster and Slower keep increasing or decreasing speed beyond the named settings in manual and automatic travel. Travel → Navigation shows the speed, route style, camera angle, and current world seed when a library is loaded.",
+    "Travel → Navigation has a Travel optimization slider from 0% to 100%. Drag it or use Tab and Enter to choose a level. Higher settings prioritize visible space while you travel. The slider starts at 0% and saves your choice on this device.",
+    "Universe → Deep field loads a saved field for travel. In Formation studio, choose Catalog to search by category or name. Add a formation to edit it, or select Load first 40 to open the initial collection. Studio pauses travel while you inspect a formation.",
     "Open Capture from the main menu to save a PNG screenshot or generate a video. Screenshots use the current window size. Ctrl+F8 opens the screenshot save dialog from the space view and Formation studio.",
     "Set Capture → Controls to Included or Space only. Captures leave out the operating-system pointer. With controls included, the video keeps the particle interface from the starting view.",
     "Set a video duration from 5 to 120 seconds, choose the resolution, frame rate, and quality, then select Export MP4. Press Ctrl+F9 to open the MP4 save dialog from any native view. The silent H.264 video uses the selected route in travel or the current preview playback in Formation studio.",
@@ -42,9 +43,9 @@ const DOCUMENTATION: &[&str] = &[
 ];
 
 const PRIVACY: &[&str] = &[
-    "The desktop universe, camera movement, and graphics run on this device. You can explore space in the desktop app without an account. PixShell stores your shortcuts and Windows interface scale under your local Windows profile.",
+    "The desktop universe, camera movement, and graphics run on this device. You can explore space in the desktop app without an account. PixShell stores your shortcuts, interface scale, and travel optimization level under your local Windows profile.",
     "Builds configured for the official live edition request its public version marker over HTTPS. The check sends ordinary connection information and the PixShell user agent. It leaves out shortcut settings and travel data.",
-    "Live PixShell uses a separate Microsoft Edge WebView2 profile on this device. It keeps site data such as the web interface scale. The browser edition stores that choice in its own browser profile. The official live host receives ordinary web connection information when it opens.",
+    "Live PixShell uses a separate Microsoft Edge WebView2 profile on this device. It keeps site data such as the web interface scale and travel optimization level. The browser edition stores these choices in its own browser profile. The official live host receives ordinary web connection information when it opens.",
     "Community opens the PixShell community page in your browser. The GitHub and Store buttons open external services that handle activity under their own published terms. Read privacy notice online opens the PixShell policy.",
 ];
 

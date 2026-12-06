@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::io::Read;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
@@ -14,6 +15,18 @@ pub(crate) use crate::formation_projection::{FieldLayer, Placement, Preview, ren
 use crate::sky::universe_seed;
 
 const PREVIEW_GRID: usize = 96;
+
+pub(crate) fn opening_library() -> Result<Arc<DeepField>, String> {
+    let asset = include_bytes!("../Assets/PixShell photographic deep field.deepfield.gz");
+    let mut contents = Vec::new();
+    flate2::read::GzDecoder::new(asset.as_slice())
+        .take(pixshell_formation::format::MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut contents)
+        .map_err(|error| format!("Could not decompress the opening Deep Field. {error}"))?;
+    DeepField::from_bytes(&contents)
+        .map(Arc::new)
+        .map_err(|error| format!("Could not load the opening Deep Field. {error}"))
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Action {
@@ -383,48 +396,54 @@ impl Selection {
 }
 
 pub(crate) fn choose_file(hwnd: HWND, save: bool) -> Result<Option<PathBuf>, String> {
-    choose_path(hwnd, save, false, false)
+    choose_path(hwnd, save, FileKind::DeepField)
 }
 
 pub(crate) fn choose_baseline(hwnd: HWND) -> Result<Option<PathBuf>, String> {
-    choose_path(hwnd, true, true, false)
+    choose_path(hwnd, true, FileKind::Baseline)
 }
 
 pub(crate) fn choose_studio_input(hwnd: HWND) -> Result<Option<PathBuf>, String> {
-    choose_path(hwnd, false, false, true)
+    choose_path(hwnd, false, FileKind::Studio)
 }
 
-fn choose_path(
-    hwnd: HWND,
-    save: bool,
-    baseline: bool,
-    inspection: bool,
-) -> Result<Option<PathBuf>, String> {
+pub(crate) fn choose_plan(hwnd: HWND) -> Result<Option<PathBuf>, String> {
+    choose_path(hwnd, false, FileKind::Plan)
+}
+
+#[derive(Clone, Copy)]
+enum FileKind {
+    DeepField,
+    Baseline,
+    Studio,
+    Plan,
+}
+
+fn choose_path(hwnd: HWND, save: bool, kind: FileKind) -> Result<Option<PathBuf>, String> {
     let mut path = vec![0_u16; 32_768];
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
-        lpstrFilter: if baseline {
-            w!("Baseline folder name\0*\0")
-        } else if inspection {
-            w!(
+        lpstrFilter: match kind {
+            FileKind::Baseline => w!("Baseline folder name\0*\0"),
+            FileKind::Studio => w!(
                 "Formation files (*.deepfield, *.json)\0*.deepfield;*.json\0Deep field files\0*.deepfield\0Saved inspection\0*.json\0"
-            )
-        } else {
-            w!("Deep field files (*.deepfield)\0*.deepfield\0")
+            ),
+            FileKind::Plan => w!("Formation plans (*.json)\0*.json\0"),
+            FileKind::DeepField => w!("Deep field files (*.deepfield)\0*.deepfield\0"),
         },
         nFilterIndex: 1,
         lpstrFile: PWSTR(path.as_mut_ptr()),
         nMaxFile: path.len() as u32,
-        lpstrDefExt: if baseline {
-            Default::default()
-        } else {
-            w!("deepfield")
+        lpstrDefExt: match kind {
+            FileKind::Baseline => Default::default(),
+            FileKind::Plan => w!("json"),
+            FileKind::Studio | FileKind::DeepField => w!("deepfield"),
         },
-        lpstrTitle: if baseline {
-            w!("Choose a new baseline folder name")
-        } else {
-            Default::default()
+        lpstrTitle: match kind {
+            FileKind::Baseline => w!("Choose a new baseline folder name"),
+            FileKind::Plan => w!("Open a formation plan"),
+            FileKind::Studio | FileKind::DeepField => Default::default(),
         },
         Flags: OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST,
         ..Default::default()
@@ -450,7 +469,7 @@ fn choose_path(
         Ok(None)
     } else {
         Err(format!(
-            "The deep field file dialog failed (0x{:04x}).",
+            "The formation file dialog failed (0x{:04x}).",
             extended.0
         ))
     }
@@ -459,6 +478,19 @@ fn choose_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_packaged_opening_field_loads_the_complete_photographic_library() {
+        let field = opening_library().unwrap();
+        assert_eq!(field.name, "PixShell resolved photographic deep field");
+        assert_eq!(field.formations.len(), 32_768);
+        assert!(
+            field
+                .formations
+                .iter()
+                .all(|recipe| recipe.generator_revision == 4)
+        );
+    }
 
     #[test]
     fn a_placed_formation_stays_in_world_space_and_can_be_removed() {

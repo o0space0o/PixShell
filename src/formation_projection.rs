@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pixshell_formation::Recipe;
 use pixshell_formation::volume::{Projection, Volume};
+use pixshell_formation::{Family, Recipe};
 
 use crate::astronomy::HALF_VERTICAL_FOV;
 use crate::camera::{Camera, SECTOR_SIZE, dot};
@@ -14,6 +14,17 @@ use crate::render::{ProjectedStar, stabilize_compact_emitters};
 pub(crate) fn render_revision() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A resolved disk takes over only where the detector can start showing arm
+/// structure. Both representations use this transition at the same camera pose.
+pub(crate) fn detail_visibility(family: Family, pixel_radius: f64, _height: u32) -> f32 {
+    let visibility = if matches!(family, Family::Spiral | Family::BarredSpiral) {
+        ((pixel_radius - 1.5) / 4.0).clamp(0.0, 1.0) as f32
+    } else {
+        ((pixel_radius - 0.6) / 1.4).clamp(0.0, 1.0) as f32
+    };
+    visibility * visibility * (3.0 - 2.0 * visibility)
 }
 
 #[derive(Clone, Copy)]
@@ -30,6 +41,55 @@ pub(crate) struct FieldLayer<'a> {
     pub(crate) preview: Preview<'a>,
     pub(crate) start: usize,
     pub(crate) end: usize,
+}
+
+pub(crate) fn field_layers<'a>(
+    mut previews: Vec<(Preview<'a>, f32)>,
+    distant: &[ProjectedStar],
+    stars: &mut Vec<ProjectedStar>,
+) -> Vec<FieldLayer<'a>> {
+    previews.sort_by(|first, second| second.1.total_cmp(&first.1));
+    let mut next = 0;
+    let mut layers = Vec::with_capacity(previews.len());
+    for (preview, depth) in previews {
+        // A disc's residual unresolved light shares its volume's depth. Add
+        // it in front of that volume so extinction does not darken it twice.
+        let boundary = next + distant[next..].partition_point(|object| object.depth > depth);
+        stars.extend_from_slice(&distant[next..boundary]);
+        let start = stars.len();
+        preview.append_stars(stars);
+        layers.push(FieldLayer {
+            preview,
+            start,
+            end: stars.len(),
+        });
+        next = boundary;
+    }
+    stars.extend_from_slice(&distant[next..]);
+    layers
+}
+
+pub(crate) struct FormationFrustum {
+    slopes: [f64; 2],
+    plane_lengths: [f64; 2],
+}
+
+impl FormationFrustum {
+    pub(crate) fn new(slopes: [f64; 2]) -> Self {
+        Self {
+            slopes,
+            plane_lengths: slopes.map(|slope| slope.hypot(1.0)),
+        }
+    }
+
+    pub(crate) fn intersects(&self, center: [f64; 3], radius: f64) -> bool {
+        // Test a sphere against the perspective planes in camera space.
+        // Dividing by forward depth can give a sideways body an unbounded
+        // projected rectangle as its center approaches the camera's horizon.
+        (0..2).all(|axis| {
+            center[axis].abs() <= self.slopes[axis] * center[2] + radius * self.plane_lengths[axis]
+        })
+    }
 }
 
 impl Preview<'_> {
@@ -128,11 +188,11 @@ impl Placement {
         let radius = f64::from(self.recipe.scale_light_years);
         let world_relative: [f64; 3] = std::array::from_fn(|axis| {
             let sector_delta = i128::from(self.sector[axis]) - i128::from(sector[axis]);
-            sector_delta as f64 * SECTOR_SIZE
-                + (self.anchor[axis] - local[axis])
+            (sector_delta as f64 * SECTOR_SIZE + self.anchor[axis]) - local[axis]
                 + self.offset[axis]
                 + f64::from(pose.orbit_offset_light_years[0]) * self.axes[0][axis]
                 + f64::from(pose.orbit_offset_light_years[1]) * self.axes[1][axis]
+                + f64::from(pose.orbit_offset_light_years[2]) * self.axes[2][axis]
         });
         let camera_axes = [camera_view.right, camera_view.up, camera_view.forward];
         let encounter = Encounter::new(camera_axes.map(|axis| dot(world_relative, axis)), radius);
@@ -144,15 +204,20 @@ impl Placement {
         }
         let focal = f64::from(height) * 0.5 / HALF_VERTICAL_FOV.tan();
         let pixel_radius = focal * apparent_radius / depth;
-        let visibility = ((pixel_radius - 0.6) / 1.4).clamp(0.0, 1.0) as f32;
+        let visibility = detail_visibility(self.recipe.family, pixel_radius, height);
         if visibility == 0.0 {
+            return None;
+        }
+        let half = [f64::from(width) * 0.5, f64::from(height) * 0.5];
+        let enclosing_radius = apparent_radius * 3.0_f64.sqrt();
+        let frustum = FormationFrustum::new(half.map(|edge| edge / focal));
+        if !frustum.intersects(encounter.center, enclosing_radius) {
             return None;
         }
         let center = [
             f64::from(width) * 0.5 + focal * encounter.center[0] / depth,
             f64::from(height) * 0.5 - focal * encounter.center[1] / depth,
         ];
-        let enclosing_radius = apparent_radius * 3.0_f64.sqrt();
         let extent = focal
             * enclosing_radius
             * (1.0 + encounter.center[0].abs().max(encounter.center[1].abs()) / depth)
@@ -191,10 +256,73 @@ impl Placement {
                 volume: &self.volume,
                 projection,
                 bounds,
-                intensity: weight * visibility * visibility * (3.0 - 2.0 * visibility),
+                intensity: weight * visibility,
                 exposure: 1.0,
             },
             depth as f32,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_volume_does_not_extinguish_its_own_unresolved_light() {
+        let camera = Camera::default();
+        let recipe = Recipe::elliptical("layer-order", 71);
+        let volume =
+            Arc::new(Volume::build(&pixshell_formation::compile(&recipe).unwrap(), 24).unwrap());
+        let placement = Placement::beside_route(recipe, volume, 0, &camera);
+        let (preview, depth) = placement.project(&camera, [640, 360], 0.0).unwrap();
+        let particles = [depth * 2.0, depth, depth * 0.5].map(|depth| {
+            let mut projected = ProjectedStar::gaussian([320.0, 180.0], [1.0; 2], [1.0; 3]);
+            projected.depth = depth;
+            projected
+        });
+        let mut ordered = Vec::new();
+        let layers = field_layers(vec![(preview, depth)], &particles, &mut ordered);
+        assert_eq!(layers[0].start, 1);
+        assert!(layers[0].end - layers[0].start > 1);
+        assert!(
+            ordered[layers[0].start]
+                .color
+                .iter()
+                .any(|&value| value > 0.0)
+        );
+        assert_eq!(ordered[layers[0].end].depth, depth);
+    }
+
+    #[test]
+    fn perspective_tracks_the_third_local_orbit_axis() {
+        let mut recipe = Recipe::elliptical("orbital-projection", 80);
+        recipe.scale_light_years = 1_000.0;
+        recipe.motion.orbit_period_seconds = 20.0;
+        recipe.motion.orbit_radius_light_years = 3_000.0;
+        recipe.motion.orbit_axis_ratio = 0.5;
+        recipe.motion.orbit_inclination_radians = std::f32::consts::FRAC_PI_2;
+        let volume =
+            Arc::new(Volume::build(&pixshell_formation::compile(&recipe).unwrap(), 24).unwrap());
+        let mut camera = Camera::default();
+        camera.look(0.7, -0.45);
+        let view = camera.view();
+        let object = Placement::from_offset(
+            recipe,
+            volume,
+            0,
+            camera.sector_position(),
+            view.forward.map(|component| component * 100_000.0),
+            [view.right, view.up, view.forward],
+        );
+        for (time, expected_depth) in [
+            (0.0, 100_000.0),
+            (5.0, 101_500.0),
+            (15.0, 98_500.0),
+            (20.0, 100_000.0),
+        ] {
+            let (_, depth) = object.project(&camera, [1920, 1080], time).unwrap();
+            assert_eq!(depth, expected_depth);
+        }
     }
 }

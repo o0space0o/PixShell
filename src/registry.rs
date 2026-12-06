@@ -59,6 +59,11 @@ pub const RESOURCES: &[Resource] = &[
         owner: "Deep field",
     },
     Resource {
+        id: "astronomy/photographic-opening-field",
+        kind: "Environment",
+        owner: "Deep field",
+    },
+    Resource {
         id: "astronomy/formation-field",
         kind: "Environment",
         owner: "Deep field",
@@ -92,6 +97,11 @@ pub const RESOURCES: &[Resource] = &[
         id: "render/galaxy-volume",
         kind: "Rendering resource",
         owner: "Galaxy volume",
+    },
+    Resource {
+        id: "render/cloud-density",
+        kind: "Rendering resource",
+        owner: "Formation",
     },
     Resource {
         id: "render/diffraction",

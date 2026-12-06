@@ -2,7 +2,9 @@ pub(crate) const SECTOR_SIZE: f64 = 1024.0;
 const REGION_SECTORS: i64 = 1 << 21;
 pub(crate) const REGION_SIZE: f64 = SECTOR_SIZE * REGION_SECTORS as f64;
 const HALF_SECTOR: f64 = SECTOR_SIZE / 2.0;
+const MAX_SECTOR_OFFSET: f64 = HALF_SECTOR.next_down();
 const TRAVEL_SPEED: f64 = 36.0;
+const MAX_TRAVEL_SCALE: f64 = f64::MAX / (64.0 * TRAVEL_SPEED);
 const TURN_SPEED: f64 = 1.65;
 const TRAVEL_RESPONSE: f64 = 0.22;
 const TURN_RESPONSE: f64 = 0.085;
@@ -15,18 +17,56 @@ const REST_ANGLE: f64 = 1e-8;
 struct Position {
     sector: [i64; 3],
     offset: [f64; 3],
+    rounding: [f64; 3],
 }
 
 impl Position {
     fn translate(&mut self, movement: [f64; 3]) {
         for (axis, distance) in movement.into_iter().enumerate() {
-            let offset = self.offset[axis] + distance;
-            let shift = ((offset + HALF_SECTOR) / SECTOR_SIZE).floor();
-            self.sector[axis] = self.sector[axis]
-                .checked_add(shift as i64)
-                .expect("camera exceeded the coordinate range");
-            self.offset[axis] = offset - shift * SECTOR_SIZE;
+            if distance == 0.0 || distance.is_nan() {
+                continue;
+            }
+            // Separate whole sectors before adding a wide jump so that the
+            // camera's fractional offset survives. Track rounding error when
+            // adding the remainder so small motion can accumulate at low speeds.
+            let span = u64::MAX as f64;
+            let whole = (distance / SECTOR_SIZE).trunc().clamp(-span, span) as i128;
+            let remainder = if distance.is_finite() {
+                distance % SECTOR_SIZE
+            } else {
+                0.0
+            };
+            let local = self.offset[axis];
+            let delta = remainder - self.rounding[axis];
+            let offset = local + delta;
+            let carry = if offset >= HALF_SECTOR {
+                1
+            } else if offset < -HALF_SECTOR {
+                -1
+            } else {
+                0
+            };
+            let sector = i128::from(self.sector[axis]) + whole + i128::from(carry);
+            let bounded = sector.clamp(i128::from(i64::MIN), i128::from(i64::MAX));
+            self.sector[axis] = bounded as i64;
+            (self.offset[axis], self.rounding[axis]) = if sector > bounded {
+                (MAX_SECTOR_OFFSET, 0.0)
+            } else if sector < bounded {
+                (-HALF_SECTOR, 0.0)
+            } else {
+                (
+                    offset - f64::from(carry) * SECTOR_SIZE,
+                    (offset - local) - delta,
+                )
+            };
         }
+    }
+
+    fn at_limit(&self, axis: usize, direction: f64) -> bool {
+        (direction > 0.0 && self.sector[axis] == i64::MAX && self.offset[axis] == MAX_SECTOR_OFFSET)
+            || (direction < 0.0
+                && self.sector[axis] == i64::MIN
+                && self.offset[axis] == -HALF_SECTOR)
     }
 
     fn origin(self) -> [f64; 3] {
@@ -149,10 +189,13 @@ impl Camera {
         seconds: f64,
         world_translation: bool,
     ) {
-        if seconds <= 0.0 || !seconds.is_finite() {
+        if seconds <= 0.0 || !seconds.is_finite() || speed_scale.is_nan() {
             return;
         }
-        let travel_target = input_velocity(translation, TRAVEL_SPEED * speed_scale);
+        let travel_target = input_velocity(
+            translation,
+            TRAVEL_SPEED * speed_scale.clamp(0.0, MAX_TRAVEL_SCALE),
+        );
         let turn_target = input_velocity(local_rotation, TURN_SPEED);
         let mut velocity = if world_translation {
             self.orientation.rotate(self.velocity)
@@ -194,7 +237,18 @@ impl Camera {
                 self.orientation = midpoint.compose(half_turn);
             }
         }
-        self.velocity = if world_translation {
+        let at_world_limit = self.coordinate_limit_reached();
+        if at_world_limit && !world_translation {
+            velocity = self.orientation.rotate(velocity);
+        }
+        if at_world_limit {
+            for (axis, speed) in velocity.iter_mut().enumerate() {
+                if self.position.at_limit(axis, *speed) {
+                    *speed = 0.0;
+                }
+            }
+        }
+        self.velocity = if world_translation || at_world_limit {
             self.orientation.unrotate(velocity)
         } else {
             velocity
@@ -218,6 +272,15 @@ impl Camera {
 
     pub fn is_moving(&self) -> bool {
         self.velocity != [0.0; 3] || !self.turning.at_rest() || !self.pointer.at_rest()
+    }
+
+    pub(crate) fn travel_speed(&self) -> f64 {
+        let [x, y, z] = self.velocity;
+        x.hypot(y).hypot(z)
+    }
+
+    pub(crate) fn coordinate_limit_reached(&self) -> bool {
+        (0..3).any(|axis| self.position.at_limit(axis, 1.0) || self.position.at_limit(axis, -1.0))
     }
 
     pub(crate) fn stop_motion(&mut self) {
@@ -357,6 +420,7 @@ mod tests {
             position: Position {
                 sector: [large_region * REGION_SECTORS, -REGION_SECTORS, 0],
                 offset: [-0.25, 0.5, -0.75],
+                ..Position::default()
             },
             ..Camera::default()
         };
@@ -430,6 +494,7 @@ mod tests {
         let mut position = Position {
             sector: [8_000_000_000, -8_000_000_000, 0],
             offset: [511.999_999, -511.999_999, 0.0],
+            ..Position::default()
         };
         position.translate([0.000_002, -0.000_002, 0.000_002]);
         assert_eq!(position.sector, [8_000_000_001, -8_000_000_001, 0]);
@@ -442,6 +507,38 @@ mod tests {
             camera.view().relative_to_camera(position.origin()),
             [511.999_999, -511.999_999, -0.000_002],
         );
+    }
+
+    #[test]
+    fn very_wide_jumps_and_tiny_steps_preserve_local_position() {
+        let mut position = Position {
+            offset: [4.0, -0.75, 0.0],
+            ..Position::default()
+        };
+        let sectors = 1_i64 << 55;
+        let distance = sectors as f64 * SECTOR_SIZE;
+        position.translate([distance, -distance, 0.0]);
+        assert_eq!(position.sector, [sectors, -sectors, 0]);
+        assert_eq!(position.offset, [4.0, -0.75, 0.0]);
+        for _ in 0..1_000 {
+            position.translate([1e-16, 0.0, 0.0]);
+        }
+        assert!((position.offset[0] - 4.0 - 1e-13).abs() < 1e-15);
+    }
+
+    #[test]
+    fn camera_stops_at_signed_coordinate_limits_and_can_travel_back() {
+        for sign in [1.0, -1.0] {
+            let mut camera = Camera::default();
+            camera.step([0.0, 0.0, sign], [0.0; 3], f64::MAX, 1.0);
+            let boundary = if sign > 0.0 { i64::MAX } else { i64::MIN };
+            assert_eq!(camera.sector_position().0, [0, 0, boundary]);
+            assert!(camera.coordinate_limit_reached());
+            assert_eq!(camera.travel_speed(), 0.0);
+            camera.step([0.0, 0.0, -sign], [0.0; 3], 1.0, 1.0);
+            assert!(!camera.coordinate_limit_reached());
+            assert!(camera.travel_speed() > 0.0);
+        }
     }
 
     #[test]

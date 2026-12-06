@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use pixshell_formation::batch::Batch;
-use pixshell_formation::{DeepField, Family, Profile, Recipe, Winding};
+use pixshell_formation::{
+    CloudShape, DeepField, Family, Profile, Recipe, Winding, catalog::CatalogEntry,
+};
 
 pub(crate) const SEED_STUDIES: usize = 16;
 pub(crate) const SOLAR_RADIUS_LIGHT_YEARS: f32 = 7.353_56e-8;
@@ -40,16 +42,28 @@ impl Panel {
                 Temperature,
                 Scale,
             ],
+            Self::Shape if family == pixshell_formation::Family::Cloud => &[
+                Family,
+                CloudShape,
+                CloudAxisRatio,
+                CloudCavity,
+                CloudThickness,
+                CloudStructure,
+                Scale,
+            ],
             Self::Shape => &[
                 Family, Winding, Arms, Pitch, ArmWidth, DiskHeight, Bulge, Warp, Asymmetry, Scale,
             ],
             Self::Light if family == pixshell_formation::Family::Elliptical => {
-                &[StellarColor, StellarLight]
+                &[StellarColor, StellarLight, Dust]
             }
             Self::Light if family == pixshell_formation::Family::GlobularCluster => {
                 &[StellarColor, YoungColor, StellarLight]
             }
             Self::Light if family == pixshell_formation::Family::Star => &[PhotosphericLight],
+            Self::Light if family == pixshell_formation::Family::Cloud => {
+                &[GasColor, GasLight, CloudColor, CloudLight, Dust]
+            }
             Self::Light => &[
                 StellarColor,
                 YoungColor,
@@ -63,6 +77,10 @@ impl Panel {
                 Spin,
                 OrbitPeriod,
                 OrbitRadius,
+                OrbitDirection,
+                OrbitAxisRatio,
+                OrbitTilt,
+                OrbitHeading,
                 Phase,
                 Duration,
                 FadeIn,
@@ -96,6 +114,10 @@ pub(crate) enum Field {
     Spin,
     OrbitPeriod,
     OrbitRadius,
+    OrbitDirection,
+    OrbitAxisRatio,
+    OrbitTilt,
+    OrbitHeading,
     Phase,
     Duration,
     FadeIn,
@@ -115,6 +137,13 @@ pub(crate) enum Field {
     Granulation,
     Activity,
     PhotosphericLight,
+    CloudShape,
+    CloudAxisRatio,
+    CloudCavity,
+    CloudThickness,
+    CloudStructure,
+    CloudColor,
+    CloudLight,
 }
 
 impl Field {
@@ -142,6 +171,10 @@ impl Field {
             Self::Spin => "Spin (rad/s)",
             Self::OrbitPeriod => "Orbit period (s)",
             Self::OrbitRadius => "Orbit radius (ly)",
+            Self::OrbitDirection => "Orbit direction",
+            Self::OrbitAxisRatio => "Orbit axis ratio",
+            Self::OrbitTilt => "Orbit tilt (degrees)",
+            Self::OrbitHeading => "Orbit heading (degrees)",
             Self::Phase => "Phase (radians)",
             Self::Duration => "Duration (s)",
             Self::FadeIn => "Fade in (s)",
@@ -161,6 +194,13 @@ impl Field {
             Self::Granulation => "Granulation",
             Self::Activity => "Active regions",
             Self::PhotosphericLight => "Photospheric light",
+            Self::CloudShape => "Cloud shape",
+            Self::CloudAxisRatio => "Cloud axis ratio",
+            Self::CloudCavity => "Cavity radius",
+            Self::CloudThickness => "Shell thickness",
+            Self::CloudStructure => "Density structure",
+            Self::CloudColor => "Secondary emission RGB",
+            Self::CloudLight => "Secondary emission",
         }
     }
 
@@ -174,6 +214,7 @@ impl Field {
                 Family::Elliptical => "Elliptical",
                 Family::GlobularCluster => "Globular cluster",
                 Family::Star => "Star",
+                Family::Cloud => "Gas and dust cloud",
             }
             .into(),
             Self::Winding => match recipe.shape.winding {
@@ -182,6 +223,14 @@ impl Field {
             }
             .into(),
             Self::Arms => recipe.shape.arms.to_string(),
+            Self::OrbitDirection => if recipe.motion.orbit_retrograde {
+                "Retrograde"
+            } else {
+                "Prograde"
+            }
+            .into(),
+            Self::OrbitTilt => number(recipe.motion.orbit_inclination_radians.to_degrees()),
+            Self::OrbitHeading => number(recipe.motion.orbit_ascending_node_radians.to_degrees()),
             Self::StellarPreset => StellarPreset::of(recipe)
                 .map_or("Custom", StellarPreset::name)
                 .into(),
@@ -206,7 +255,8 @@ impl Field {
                     Family::BarredSpiral => Recipe::elliptical(id, seed),
                     Family::Elliptical => Recipe::globular_cluster(id, seed),
                     Family::GlobularCluster => Recipe::star(id, seed),
-                    Family::Star => Recipe::spiral(id, seed),
+                    Family::Star => Recipe::cloud(id, seed),
+                    Family::Cloud => Recipe::spiral(id, seed),
                 };
                 next.motion = recipe.motion.clone();
                 *recipe = next;
@@ -216,6 +266,19 @@ impl Field {
                     Winding::Logarithmic => Winding::VariablePitch,
                     Winding::VariablePitch => Winding::Logarithmic,
                 };
+            }
+            Self::OrbitDirection => {
+                recipe.motion.orbit_retrograde = !recipe.motion.orbit_retrograde
+            }
+            Self::CloudShape => {
+                let Some(Profile::Cloud { shape, .. }) = &mut recipe.profile else {
+                    return false;
+                };
+                let index = CloudShape::ALL
+                    .iter()
+                    .position(|sample| sample == shape)
+                    .unwrap_or(0);
+                *shape = CloudShape::ALL[(index + 1) % CloudShape::ALL.len()];
             }
             Self::StellarPreset if recipe.family == Family::Star => {
                 StellarPreset::of(recipe)
@@ -228,13 +291,20 @@ impl Field {
     }
 
     pub(crate) const fn is_choice(self) -> bool {
-        matches!(self, Self::Family | Self::Winding | Self::StellarPreset)
+        matches!(
+            self,
+            Self::Family
+                | Self::Winding
+                | Self::StellarPreset
+                | Self::OrbitDirection
+                | Self::CloudShape
+        )
     }
 
     fn color(self, recipe: &Recipe) -> Option<[f32; 3]> {
         match self {
             Self::StellarColor => Some(recipe.appearance.stellar_color),
-            Self::YoungColor => Some(recipe.appearance.young_color),
+            Self::YoungColor | Self::CloudColor => Some(recipe.appearance.young_color),
             Self::GasColor => Some(recipe.appearance.gas_color),
             _ => None,
         }
@@ -250,12 +320,13 @@ impl Field {
             Self::Asymmetry => &recipe.shape.asymmetry,
             Self::Scale => &recipe.scale_light_years,
             Self::StellarLight | Self::PhotosphericLight => &recipe.appearance.stellar_light,
-            Self::ArmLight => &recipe.appearance.arm_light,
+            Self::ArmLight | Self::CloudLight => &recipe.appearance.arm_light,
             Self::GasLight => &recipe.appearance.gas_light,
             Self::Dust => &recipe.appearance.dust_density,
             Self::Spin => &recipe.motion.rotation_radians_per_second,
             Self::OrbitPeriod => &recipe.motion.orbit_period_seconds,
             Self::OrbitRadius => &recipe.motion.orbit_radius_light_years,
+            Self::OrbitAxisRatio => &recipe.motion.orbit_axis_ratio,
             Self::Phase => &recipe.motion.phase_radians,
             Self::Duration => &recipe.motion.duration_seconds,
             Self::FadeIn => &recipe.motion.fade_in_seconds,
@@ -280,6 +351,11 @@ impl Field {
                 | Self::LimbDarkening
                 | Self::Granulation
                 | Self::Activity
+                | Self::CloudShape
+                | Self::CloudAxisRatio
+                | Self::CloudCavity
+                | Self::CloudThickness
+                | Self::CloudStructure
         )
     }
 
@@ -321,6 +397,11 @@ impl Field {
             }
             (Self::Granulation, Profile::Star { granulation, .. }) => Some(number(*granulation)),
             (Self::Activity, Profile::Star { activity, .. }) => Some(number(*activity)),
+            (Self::CloudShape, Profile::Cloud { shape, .. }) => Some(shape.label().into()),
+            (Self::CloudAxisRatio, Profile::Cloud { axis_ratio, .. }) => Some(number(*axis_ratio)),
+            (Self::CloudCavity, Profile::Cloud { cavity, .. }) => Some(number(*cavity)),
+            (Self::CloudThickness, Profile::Cloud { thickness, .. }) => Some(number(*thickness)),
+            (Self::CloudStructure, Profile::Cloud { structure, .. }) => Some(number(*structure)),
             _ => None,
         }
     }
@@ -375,6 +456,12 @@ impl Field {
             }
             (Self::Granulation, Profile::Star { granulation, .. }) => *granulation = scalar(input)?,
             (Self::Activity, Profile::Star { activity, .. }) => *activity = scalar(input)?,
+            (Self::CloudAxisRatio, Profile::Cloud { axis_ratio, .. }) => {
+                *axis_ratio = scalar(input)?
+            }
+            (Self::CloudCavity, Profile::Cloud { cavity, .. }) => *cavity = scalar(input)?,
+            (Self::CloudThickness, Profile::Cloud { thickness, .. }) => *thickness = scalar(input)?,
+            (Self::CloudStructure, Profile::Cloud { structure, .. }) => *structure = scalar(input)?,
             _ => return Err("The parameter belongs to a different formation family.".into()),
         }
         Ok(())
@@ -388,14 +475,18 @@ impl Field {
                 recipe.seed = u64::from_str_radix(input.trim_start_matches("0x"), 16)
                     .map_err(|_| "A seed uses up to 16 hexadecimal digits.".to_owned())?;
             }
-            Self::Family | Self::Winding | Self::StellarPreset => {
+            Self::Family
+            | Self::Winding
+            | Self::StellarPreset
+            | Self::OrbitDirection
+            | Self::CloudShape => {
                 return Err("Use the selector to change this option.".into());
             }
             Self::Arms => {
                 recipe.shape.arms = input.parse().map_err(|_| "Enter a whole arm count.")?;
             }
             Self::StellarColor => recipe.appearance.stellar_color = color(input)?,
-            Self::YoungColor => recipe.appearance.young_color = color(input)?,
+            Self::YoungColor | Self::CloudColor => recipe.appearance.young_color = color(input)?,
             Self::GasColor => recipe.appearance.gas_color = color(input)?,
             Self::Pitch => recipe.shape.pitch_degrees = scalar(input)?,
             Self::ArmWidth => recipe.shape.arm_width = scalar(input)?,
@@ -407,12 +498,19 @@ impl Field {
             Self::StellarLight | Self::PhotosphericLight => {
                 recipe.appearance.stellar_light = scalar(input)?
             }
-            Self::ArmLight => recipe.appearance.arm_light = scalar(input)?,
+            Self::ArmLight | Self::CloudLight => recipe.appearance.arm_light = scalar(input)?,
             Self::GasLight => recipe.appearance.gas_light = scalar(input)?,
             Self::Dust => recipe.appearance.dust_density = scalar(input)?,
             Self::Spin => recipe.motion.rotation_radians_per_second = scalar(input)?,
             Self::OrbitPeriod => recipe.motion.orbit_period_seconds = scalar(input)?,
             Self::OrbitRadius => recipe.motion.orbit_radius_light_years = scalar(input)?,
+            Self::OrbitAxisRatio => recipe.motion.orbit_axis_ratio = scalar(input)?,
+            Self::OrbitTilt => {
+                recipe.motion.orbit_inclination_radians = scalar(input)?.to_radians()
+            }
+            Self::OrbitHeading => {
+                recipe.motion.orbit_ascending_node_radians = scalar(input)?.to_radians()
+            }
             Self::Phase => recipe.motion.phase_radians = scalar(input)?,
             Self::Duration => recipe.motion.duration_seconds = scalar(input)?,
             Self::FadeIn => recipe.motion.fade_in_seconds = scalar(input)?,
@@ -435,8 +533,17 @@ impl Field {
             Self::LimbDarkening | Self::Granulation | Self::Activity => {
                 "Enter a value between zero and one."
             }
-            Self::StellarColor | Self::YoungColor | Self::GasColor => {
+            Self::StellarColor | Self::YoungColor | Self::GasColor | Self::CloudColor => {
                 "Enter three linear RGB values from 0 to 1, separated by commas."
+            }
+            Self::OrbitAxisRatio => {
+                "Enter 1 for a circle or a value down to 0.1 for a narrower ellipse."
+            }
+            Self::OrbitTilt => {
+                "Enter an angle from 0 to 180 degrees relative to the formation plane."
+            }
+            Self::OrbitHeading => {
+                "Enter a heading from −360 to 360 degrees in the formation plane."
             }
             _ => "Enter the value. Press Enter to apply or Escape to cancel.",
         }
@@ -646,6 +753,18 @@ impl Project {
         ))
     }
 
+    pub(crate) fn from_plan(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let authored = pixshell_formation::author::Plan::load(path)?.generate()?;
+        authored.field.to_bytes()?;
+        Ok(Self::from_generated(authored.field))
+    }
+
+    pub(crate) fn from_generated(field: DeepField) -> Self {
+        let mut project = Self::with_pack(field, None);
+        project.dirty = true;
+        project
+    }
+
     fn with_pack(pack: DeepField, path: Option<PathBuf>) -> Self {
         let base_seed = pack.formations[0].seed;
         Self {
@@ -737,6 +856,7 @@ impl Project {
             Family::Elliptical => "elliptical",
             Family::GlobularCluster => "globular-cluster",
             Family::Star => "star",
+            Family::Cloud => "cloud",
         };
         let id = format!("{prefix}-{seed:016x}");
         let recipe = if inherit {
@@ -750,8 +870,21 @@ impl Project {
                 Family::Elliptical => Recipe::elliptical(id, seed),
                 Family::GlobularCluster => Recipe::globular_cluster(id, seed),
                 Family::Star => Recipe::star(id, seed),
+                Family::Cloud => Recipe::cloud(id, seed),
             }
         };
+        self.add_recipe(recipe)
+    }
+
+    pub(crate) fn add_catalog_type(&mut self, entry: &CatalogEntry) -> Result<(), String> {
+        let seed = RandomState::new().hash_one(SystemTime::now());
+        let mut recipe = entry.recipe(seed);
+        let stem = &entry.id[..entry.id.len().min(47)];
+        recipe.id = format!("{}-{seed:016x}", stem.trim_end_matches('-'));
+        self.add_recipe(recipe)
+    }
+
+    fn add_recipe(&mut self, recipe: Recipe) -> Result<(), String> {
         self.pack.formations.push(recipe);
         if let Err(error) = self.pack.validate() {
             self.pack.formations.pop();

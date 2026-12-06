@@ -5,7 +5,7 @@ resolver = "3"
 
 [package]
 name = "pixshell"
-version = "0.15.0"
+version = "0.17.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A native astronomical particle environment"
@@ -13,6 +13,7 @@ license = "MIT"
 publish = false
 
 [target.'cfg(windows)'.dependencies]
+flate2 = "1.1"
 pixshell-formation = { path = "Formation" }
 png = "0.18"
 serde = { version = "1.0", features = ["derive"] }

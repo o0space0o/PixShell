@@ -13,6 +13,7 @@ struct Particle
     float3 axis : AXIS;
     uint surface : SURFACE;
     float3 volume : VOLUME;
+    uint4 compactPalette : COMPACT_PALETTE;
 };
 
 struct Fragment
@@ -24,6 +25,7 @@ struct Fragment
     nointerpolation float3 axis : AXIS;
     nointerpolation uint surface : SURFACE;
     nointerpolation float3 volume : VOLUME;
+    nointerpolation uint4 compactPalette : COMPACT_PALETTE;
 };
 
 Fragment StellarVertex(Particle particle, uint vertex : SV_VertexID)
@@ -52,6 +54,7 @@ Fragment StellarVertex(Particle particle, uint vertex : SV_VertexID)
     fragment.axis = particle.axis;
     fragment.surface = particle.surface;
     fragment.volume = particle.volume;
+    fragment.compactPalette = particle.compactPalette;
     return fragment;
 }
 
@@ -108,23 +111,394 @@ float2 SpiralHarmonic(float2 p, float r2, uint count)
     }
     if (count == 4u)
         return float2(squared.x * squared.x - squared.y * squared.y, 2.0 * squared.x * squared.y);
+    if (count > 4u)
+    {
+        float2 radial = p / sqrt(denominator);
+        float2 harmonic = squared;
+        [loop]
+        for (uint exponent = 3u; exponent <= count; ++exponent)
+        {
+            harmonic = float2(harmonic.x * radial.x - harmonic.y * radial.y,
+                harmonic.y * radial.x + harmonic.x * radial.y);
+        }
+        return harmonic;
+    }
     return squared;
 }
 
+float3 DecodeCompactColor(uint packed)
+{
+    return float3(packed & 1023u, (packed >> 10) & 1023u, (packed >> 20) & 1023u)
+        * (1.0 / 1023.0);
+}
+
+float CloudFill(float2 p, float radius)
+{
+    float ratio = dot(p, p) / (radius * radius);
+    return sqrt(max(1.0 - ratio, 0.0)) * (1.0 - CubicWeight((ratio - 0.49) / 0.51));
+}
+
+float CloudShell(float offset, float radius, float width)
+{
+    float outer = radius + width * 0.83;
+    float inner = max(radius - width * 0.79, 0.0);
+    float distance = offset * offset;
+    float thickness = outer * outer - inner * inner;
+    float column = sqrt(max(outer * outer - distance, 0.0))
+        - sqrt(max(inner * inner - distance, 0.0));
+    float taper = 1.0 - CubicWeight((offset - radius + 0.20 * width) / width);
+    return column * taper / sqrt(thickness);
+}
+
+float CloudArcWeight(float sector)
+{
+    return 0.055 + 0.945 * CubicWeight((sector + 0.16) / 0.50);
+}
+
+float3 CloudArc(float offset, float radius, float width, float sector)
+{
+    float warpedRadius = max(radius + 0.17 * sector, 0.08);
+    width *= 0.88 + 0.33 * sector;
+    float impact = CloudArcWeight(sector);
+    float edge = CloudShell(offset, warpedRadius + 0.25 * width, width * 0.64);
+    float cool = CloudShell(offset, max(warpedRadius - 0.65 * width, 0.07), width * 1.49);
+    return float3((0.92 * edge + 0.13 * cool) * impact, 0.84 * cool * impact, 0.63 * cool);
+}
+
+float3 CloudShock(float normal, float width, float fade)
+{
+    float heated = CloudFill(float2(normal, 0.0), width * 0.61);
+    float cooling = CloudFill(float2(normal + width * 0.88, 0.0), width * 1.04);
+    return float3(0.92 * heated + 0.12 * cooling, 0.89 * cooling, 0.19 * cooling) * fade;
+}
+
+float3 CloudLobes(float x, float y, float cavity, float width)
+{
+    float axial = abs(y);
+    float span = 0.105 + axial * (0.71 - 0.28 * cavity) - 0.15 * axial * axial;
+    float crosswind = x - y * (0.08 + 0.19 * axial);
+    float wall = (abs(crosswind) - span) / (1.0 + axial * 0.43);
+    float interior = CloudFill(float2(crosswind, 0.0), span * 1.04);
+    float envelope = CubicWeight((axial - 0.028) / 0.18)
+        * (1.0 - CubicWeight((axial - 0.62) / 0.30));
+    float shell = CloudFill(float2(wall, 0.0), 0.054 + 0.56 * width);
+    float offAxis = CloudFill(float2(crosswind - y * (0.54 - 0.30 * axial), 0.0), 0.031 + 0.50 * width);
+    float waist = CloudFill(float2(x, 2.9 * y), 0.29 + 0.50 * width);
+    float opening = CubicWeight((0.42 - crosswind * y) / 0.42);
+    return float3(
+        envelope * (0.51 * shell * opening + 0.25 * interior),
+        envelope * (0.70 * offAxis + 0.19 * shell + 0.12 * interior),
+        2.30 * waist + 0.36 * interior * envelope);
+}
+
+float3 CloudPillar(float x, float y, float center, float tip, float thickness)
+{
+    float progress = saturate((y + 0.72) / (tip + 0.72));
+    float width = (0.127 + thickness * 0.45) * (1.0 - 0.51 * progress);
+    x -= center + (0.12 + 0.27 * center) * progress * progress;
+    float top = tip - 0.51 * x * x / width;
+    float head = y - top;
+    float cap = CloudFill(float2(x, 0.0), width * 1.24)
+        * CloudFill(float2(head, 0.0), 0.032 + 0.32 * thickness);
+    float limb = CloudFill(float2(x - 0.78 * width, 0.0), width * 0.48);
+    float core = CloudFill(float2(x, 0.0), width) * (1.0 - CubicWeight((head + 0.10) / 0.120));
+    float litSide = limb * (0.25 + 0.75 * progress) * (1.0 - CubicWeight((head + 0.07) / 0.126));
+    float evaporating = CloudFill(float2(x - 0.22 * width, 0.0), width * 1.42)
+        * CloudFill(float2(head - 0.05, 0.0), 0.066 + 0.33 * thickness);
+    return float3(0.59 * cap + 0.50 * litSide + 0.09 * core, 0.73 * evaporating + 0.23 * litSide, 2.6 * core);
+}
+
+float3 CloudReflection(float2 p, float width)
+{
+    float along = -0.75 * p.x + 0.66 * p.y;
+    float across = 0.66 * p.x + 0.75 * p.y;
+    float fold = across - 0.12 * along * along + 0.095 * along;
+    float sheet = CloudFill(float2(fold + 0.07, 0.59 * (along + 0.08)), 0.50 + width * 0.32);
+    float shoulder = CloudFill(float2(fold - 0.19, 0.51 * (along - 0.15)), 0.32 + width * 0.43);
+    float ridge = CloudFill(float2(fold + 0.16 - 0.085 * along, 0.0), 0.045 + 0.74 * width);
+    float column = 0.71 * sheet + 0.43 * shoulder;
+    float2 distance = p + float2(0.69, -0.58);
+    float light = 1.0 / (0.70 + 1.27 * dot(distance, distance));
+    return float3(
+        light * column * (0.68 + 0.23 * ridge),
+        light * (0.63 * shoulder + 0.38 * ridge * sheet),
+        0.82 * column + 0.25 * ridge * sheet);
+}
+
+float3 CloudDiffuse(float density)
+{
+    float luminous = min(density, 1.0);
+    return density * float3(0.27 + 0.73 * luminous, 0.91 - 0.53 * luminous, 1.0);
+}
+
+float3 CloudKeyhole(float2 p, float cavity, float width)
+{
+    float z = (0.07 - 0.3883228 * p.x - 0.43597 * p.y) / 0.8335616;
+    float u = 0.8192 * p.x - 0.5736 * z;
+    float v = 0.9397 * p.y - 0.3420 * (0.5736 * p.x + 0.8192 * z);
+    float radius = 0.15 + 0.36 * (cavity - 0.66);
+    float2 upper = float2((u - 0.13 + 0.22 * (v - 0.09)) / radius, (v - 0.09) / (radius * 1.06));
+    float2 lower = float2((u - 0.26 - 0.30 * (v + 0.12)) / (radius * 0.73), (v + 0.12) / (radius * 0.84));
+    float upper2 = dot(upper, upper);
+    float lower2 = dot(lower, lower);
+    float overlap = max(0.40 - abs(upper2 - lower2), 0.0);
+    float distance = min(upper2, lower2) - 0.625 * overlap * overlap;
+    float material = CubicWeight((distance - 0.6084) / 0.646);
+    float veil = CloudFill(float2(u + 0.07 - 0.15 * v, v * 0.79), 0.86 + 0.11 * width);
+    float fold = CloudFill(float2(u + 0.34 + 0.25 * v, v - 0.17), 0.47 + 0.33 * width);
+    float column = material * (0.77 * veil + 0.31 * fold);
+    float2 source = float2(u + 0.27, v - 0.12);
+    float light = 1.0 / (0.64 + 2.15 * dot(source, source));
+    return float3(0.79 * column * light, material * light * (0.41 * fold + 0.21 * veil), 0.81 * column);
+}
+
+float3 CloudColumns(float2 p, uint mode, float cavity, float width, float3 sectors, float reflection)
+{
+    float x = p.x;
+    float y = p.y;
+    float radius = length(p);
+    float axial = abs(y);
+    float density;
+    switch (mode)
+    {
+        case 0u:
+        {
+            float keyhole = CubicWeight((cavity - 0.66) / 0.17);
+            if (keyhole == 1.0)
+                return CloudKeyhole(p, cavity, width);
+            float core = 1.0 - CubicWeight(radius / (0.36 + 0.44 * cavity));
+            density = 0.54 * CloudFill(p, 0.82 + width * 0.36) * (0.78 + 0.22 * core)
+                + 0.31 * CloudFill(p + float2(0.33, -0.15), 0.43 + width)
+                + 0.21 * CloudFill(p + float2(-0.28, 0.24), 0.36 + width);
+            if (keyhole == 0.0)
+                return CloudDiffuse(density);
+            return lerp(CloudDiffuse(density), CloudKeyhole(p, cavity, width), keyhole);
+        }
+        case 1u:
+            return CloudArc(radius, 0.44 + 0.40 * cavity, width, sectors.x);
+        case 2u:
+        {
+            float outer = 0.49 + 0.40 * cavity;
+            float band = min(0.61 * width, 0.083);
+            return 0.74 * CloudArc(radius, outer, band, sectors.x)
+                + 0.66 * CloudArc(length(p + float2(0.091, -0.060)), outer * 0.67, band * 0.89, sectors.y)
+                + 0.51 * CloudArc(length(p + float2(-0.045, 0.108)), outer * 0.39, band * 0.81, sectors.z);
+        }
+        case 3u:
+            return CloudLobes(x, y, cavity, width);
+        case 4u:
+            return 0.83 * CloudLobes(x, y, cavity, width)
+                + 0.49 * CloudLobes(0.50 * x - 0.866 * y, 0.866 * x + 0.50 * y, cavity, width);
+        case 5u:
+        {
+            float majorRadius = 0.22 + 0.48 * cavity + 0.14 * sectors.x;
+            density = CloudFill(float2(radius - majorRadius, 0.0), width * 1.25) * CloudArcWeight(sectors.x);
+            break;
+        }
+        case 6u:
+        {
+            float wall = CloudShell(abs(x), 0.23 + cavity * 0.24 + 0.15 * y * y, width);
+            density = wall * (1.0 - CubicWeight((axial - 0.58) / 0.30))
+                * (0.68 + 0.32 * CloudFill(float2(axial - 0.57, 0.0), 0.21));
+            break;
+        }
+        case 7u:
+        {
+            float curvature = 1.06 + 0.95 * cavity;
+            float front = 0.28 + 0.28 * cavity - curvature * x * x;
+            float normal = sqrt(1.0 + 4.0 * curvature * curvature * x * x);
+            float fade = CubicWeight((y + 0.88) / 0.58) * (1.0 - CubicWeight((x * x - 0.24) / 0.51));
+            return CloudShock((y - front) / normal, width, fade);
+        }
+        case 8u:
+        {
+            if (reflection == 1.0)
+                return CloudReflection(p, width);
+            float filamentWidth = 0.023 + width * 0.40;
+            float spread = 0.12 + 0.28 * cavity;
+            float fade = 1.0 - CubicWeight((axial - 0.53) / 0.37);
+            float track = x - 0.34 * y;
+            float curvature = y * y;
+            float3 shock = CloudShock(track + spread - 0.38 * curvature, filamentWidth, fade * 0.74)
+                + CloudShock(track + 0.32 * curvature, filamentWidth, fade * 0.92)
+                + CloudShock(track - spread + 0.41 * curvature, filamentWidth, fade * 0.69);
+            if (reflection == 0.0)
+                return shock;
+            return lerp(shock, CloudReflection(p, width), reflection);
+        }
+        case 9u:
+        {
+            float separation = 0.21 + cavity * 0.17;
+            float3 towers = CloudPillar(x, y, -separation, 0.61, width)
+                + 0.84 * CloudPillar(x, y, 0.0, 0.39, width)
+                + 0.70 * CloudPillar(x, y, separation, 0.22, width);
+            float roots = CloudFill(float2(x, 2.1 * (y + 0.71)), 0.72);
+            return towers * CubicWeight((y + 0.84) / 0.24) + float3(0.14, 0.16, 1.14) * roots;
+        }
+        case 10u:
+        {
+            float shift = x - (0.08 + 0.17 * cavity) * y * axial;
+            float jetWidth = 0.036 + width * 0.36 + axial * 0.052;
+            float terminal = CloudFill(float2(axial - 0.71, 0.0), 0.071);
+            float beam = (0.46 + 0.54 * CloudFill(float2(axial - 0.68, 0.0), 0.13))
+                * (1.0 - CubicWeight((axial - 0.77) / 0.18));
+            density = beam * CloudFill(float2(shift, 0.0), jetWidth)
+                + 0.42 * terminal * CloudFill(float2(abs(shift) - jetWidth * 0.74, 0.0), jetWidth);
+            break;
+        }
+        default:
+            density = 0.77 * CloudFill(p, 0.38 + width * 0.6)
+                + 0.27 * CloudFill(float2(x * 0.92, y), 0.62 + 0.31 * cavity);
+            break;
+    }
+    return CloudDiffuse(density);
+}
+
+// Match the CPU's compact projected gas and dust field.
+float3 CloudTexture(float2 p, uint surface, float detail, float minor, uint4 palette)
+{
+    float3 gas = DecodeCompactColor(palette.x);
+    float3 filaments = DecodeCompactColor(palette.y);
+    float dust = DecodeCompactColor(palette.z).x;
+    uint mode = (surface >> 3) & 15u;
+    float cavity = 0.08 + ((surface >> 7) & 31u) * (0.82 / 31.0);
+    float width = 0.02 + ((surface >> 12) & 31u) * (0.33 / 31.0);
+    float detailStrength = ((surface >> 17) & 31u) * (1.0 / 31.0);
+    float reflection = mode == 8u ? 1.0 - CubicWeight((cavity - 0.24) / 0.19) : 0.0;
+    bool thin = (mode >= 1u && mode <= 8u) || mode == 10u;
+    float transition = thin ? lerp(7.1 - 8.0 * width, 3.8, reflection) : 3.8;
+    detail *= CubicWeight((minor - 1.0) / transition);
+    float integrated = 0.31 * exp(-0.91 * dot(p, p)) * (1.0 - detail);
+    p *= 0.49;
+    float r2 = dot(p, p);
+    float rim = 1.0 - CubicWeight((r2 - 0.61) / 0.39);
+    float body = 0.0;
+    float excited = 0.0;
+    [branch]
+    if (detail > 0.0 && rim > 0.0)
+    {
+        float footprint = CubicWeight((minor - 2.0) / 6.0);
+        float textureStrength = (0.46 + 0.54 * detailStrength) * footprint;
+        float coarse = TextureNoise(float2(3.8 * p.x + 1.6 * p.y, 4.5 * p.y - 0.9 * p.x), surface);
+        float drift = TextureNoise(float2(2.9 * p.x - 1.1 * p.y, 3.6 * p.y + p.x), surface ^ 0x958a54e1u);
+        float filamentNoise = TextureNoise(float2(10.8 * p.x - 4.1 * p.y, 16.9 * p.y + 3.3 * p.x),
+            surface ^ 0x6cb38479u);
+        float fine = filamentNoise;
+        if (minor > 8.0)
+        {
+            float grain = TextureNoise(float2(25.7 * p.x + 17.3 * p.y, 24.9 * p.y - 18.1 * p.x),
+                surface ^ 0xdb256e43u);
+            fine = lerp(filamentNoise, grain, 0.39 * CubicWeight((minor - 8.0) / 8.0));
+        }
+        float displacement = (0.23 + 0.36 * width) * textureStrength;
+        float2 warped = p + displacement * (float2(coarse, drift) - 0.5);
+        float3 sectors = 0.0;
+        [branch]
+        if (mode == 1u || mode == 2u || mode == 5u)
+        {
+            float2 bearing = p / sqrt(max(r2, 0.035));
+            [unroll]
+            for (uint index = 0u; index < 3u; ++index)
+            {
+                float frequency = 2.15 + 0.61 * index;
+                float offset = index * 2.21;
+                sectors[index] = (2.0 * TextureNoise(bearing * frequency + float2(offset, -offset), surface) - 1.0)
+                    * (0.58 + 0.42 * textureStrength);
+            }
+        }
+        float3 columns = CloudColumns(warped, mode, cavity, width, sectors, reflection);
+        float comb = 0.54 * coarse + 0.46 * fine;
+        float strands = CubicWeight((comb - 0.36) / 0.34);
+        float knots = CubicWeight((0.63 * fine + 0.37 * drift - 0.41) / 0.35);
+        float fragmented = mode == 7u || mode == 8u || mode == 10u
+            ? lerp(strands * strands, 0.41 + 0.59 * strands, reflection) : strands;
+        float emission = lerp(1.0, 0.07 + fragmented, textureStrength);
+        float opticalDepth = dust * columns.z;
+        body = 0.62 * rim * columns.x * emission / (1.0 + 1.8 * opticalDepth);
+        excited = 0.59 * rim * columns.y * emission
+            * lerp(1.0, 0.54 + 1.18 * knots, textureStrength) / (1.0 + 0.63 * opticalDepth);
+    }
+    return (0.76 * gas + 0.24 * filaments) * integrated + detail * (gas * body + filaments * excited);
+}
+
+float SmoothStellarSystem(float r2, uint surface, float detail, float minor)
+{
+    float unresolved = exp(-0.58 * r2);
+    if (detail == 0.0)
+        return unresolved;
+    uint morphology = surface & 7u;
+    float profile = ((surface >> 17) & 31u) * (1.0 / 31.0);
+    float extent = ((surface >> 22) & 63u) * (1.0 / 63.0);
+    float resolved;
+    if (morphology == 7u)
+    {
+        float sersic = 0.75 + 7.25 * profile;
+        float effectiveRadius = 0.07 + 0.58 * extent;
+        float units = 0.49 * clamp(1.6 * effectiveRadius + 0.38, 0.56, 1.20) / effectiveRadius;
+        float seeing = max(0.32 / max(minor, 0.34), 0.10) * units;
+        float seeing2 = seeing * seeing;
+        float index = 0.5 / sersic;
+        float exponent = 2.0 * sersic - 0.327;
+        float radialProfile = pow(r2 * units * units + seeing2, index) - pow(seeing2, index);
+        resolved = 0.96 * exp(-exponent * max(radialProfile, 0.0))
+            * (1.0 - CubicWeight((r2 - 4.0) / 5.0));
+    }
+    else
+    {
+        float outerRadius = 0.48 + 0.46 * profile;
+        float coreRadius = 0.075 + 0.345 * extent;
+        float ratio = outerRadius / coreRadius;
+        float edge = rsqrt(1.0 + ratio * ratio);
+        float size = 0.49 * ratio;
+        float radius2 = r2 * size * size;
+        float enclosed = max((rsqrt(1.0 + radius2) - edge) / (1.0 - edge), 0.0);
+        resolved = 0.94 * enclosed * enclosed;
+    }
+    return lerp(unresolved, resolved, detail);
+}
+
 // Keep this material in step with the software implementation in galaxy_texture.rs.
-float3 GalaxyTexture(float2 p, uint surface, float detail, float minor)
+float3 GalaxyTexture(float2 p, uint surface, float detail, float minor, uint4 compactPalette)
 {
     float x = p.x;
     float y = p.y;
     float r2 = x * x + y * y;
     if (r2 >= 9.0 && detail == 1.0)
         return 0.0;
+    [branch]
+    if ((surface & 0x003fffffu) == 8u)
+    {
+        if (compactPalette.w == 0u)
+            return 0.0;
+        // Match the unresolved stellar and gas populations in galaxy_texture.rs.
+        // Angular structure is rendered only by the recipe's volume.
+        float3 old = DecodeCompactColor(compactPalette.x);
+        float3 young = DecodeCompactColor(compactPalette.y);
+        float3 gas = DecodeCompactColor(compactPalette.z);
+        float radius = sqrt(r2);
+        float concentration = 10.0 + ((surface >> 22) & 63u) * (11.0 / 64.0);
+        float bulge = 0.88 * exp(-concentration * r2);
+        float rim = 1.0 - CubicWeight((radius - 1.65) / 0.65);
+        float disk = (0.25 + 0.30 * CubicWeight(radius / 0.82)) * exp(-1.58 * radius) * rim;
+        float unresolved = exp(-0.5 * r2) * (1.0 - detail);
+        float3 mixColor = 0.72 * old + 0.26 * young + 0.045 * gas;
+        float3 envelope = old * (bulge + 0.42 * disk) + young * (0.58 * disk) + gas * (0.10 * disk);
+        return mixColor * unresolved + envelope * detail;
+    }
+    uint morphology = surface & 7u;
+    [branch]
+    if (morphology == 5u)
+        return CloudTexture(p, surface, detail, minor, compactPalette);
+    [branch]
+    if (morphology >= 6u)
+        return SmoothStellarSystem(r2, surface, detail, minor);
     float r = sqrt(r2);
     float base = detail == 1.0 ? 0.0 : exp(-0.5 * r2) * (1.0 - detail);
-    uint morphology = surface & 7u;
     uint subtype = (surface >> 28) & 3u;
+    bool authored = compactPalette.w != 0u;
+    bool authoredBarred = authored && morphology == 2u && subtype == 1u;
     float concentration = 10.0 + ((surface >> 22) & 63u) * (11.0 / 64.0);
-    float coreRadius = subtype == 1u && (morphology == 2u || morphology == 4u)
+    float coreRadius = subtype == 1u && (morphology == 2u || morphology == 4u) && !authoredBarred
         ? 0.39 * x * x + 1.33 * y * y : r2;
     float bulge = exp(-concentration * coreRadius);
     float rim = 1.0 - CubicWeight((r - 1.8) / 1.2);
@@ -143,6 +517,7 @@ float3 GalaxyTexture(float2 p, uint surface, float detail, float minor)
     float mottle = 1.0 + 0.65 * (coarse - 0.5) + fineWeight * 0.55 * (fine - 0.5);
     float skew = 1.0 + 0.36 * clamp(hand * x, -1.0, 1.0);
 
+    float stellarBar = 0.0;
     float nucleus, body, knots;
     if (morphology == 1u)
     {
@@ -157,22 +532,79 @@ float3 GalaxyTexture(float2 p, uint surface, float detail, float minor)
     {
         float phase = ((surface >> 3) & 255u) * (6.28318530718 / 256.0);
         float twist = 0.90 + ((surface >> 11) & 31u) * (0.75 / 32.0);
-        uint count = ArmCount(subtype, surface >> 30);
+        uint count = authored ? clamp(compactPalette.w & 15u, 1u, 8u)
+            : ArmCount(subtype, surface >> 30);
         float winding = count * (1.0 - 0.13 * max(float(count) - 2.0, 0.0));
-        float bend = r / (1.0 + 0.32 * r) * twist * winding;
+        float windingRadius = authoredBarred ? max(r - 0.51, 0.0) : r;
+        float bend = windingRadius / (1.0 + 0.32 * windingRadius) * twist * winding;
+        float windingRadius2 = windingRadius * windingRadius;
+        if (authored && (compactPalette.w & (1u << 20)) != 0u)
+            bend += (0.36 * twist * winding) * (windingRadius2 / (1.0 + windingRadius2));
+        float angle = phase + hand * bend;
+        float asymmetry = 0.0;
+        if (authored)
+        {
+            asymmetry = ((compactPalette.w >> 12) & 255u) * (1.0 / 255.0);
+            float directionalShift = asymmetry * 0.52 * (x - 0.47 * y) / (r + 0.32);
+            if (authoredBarred)
+            {
+                directionalShift *= CubicWeight((r - 0.52) / 0.55);
+                float barSine, barCosine;
+                sincos(phase / count, barSine, barCosine);
+                float along = x * barCosine + y * barSine;
+                float across = y * barCosine - x * barSine;
+                float reach = abs(along);
+                float waist = 0.16 - 0.047 * CubicWeight(reach / 0.63);
+                float offset = hand * clamp(along * 5.0, -1.0, 1.0)
+                    * (0.075 - 0.049 * CubicWeight(reach / 0.64));
+                float laneOffset = (across - offset) / 0.045;
+                float lane = exp(-laneOffset * laneOffset);
+                float obscured = 1.0 - 0.25 * lane * CubicWeight((reach - 0.13) / 0.26);
+                float crossBar = across / waist;
+                stellarBar = 0.96 * CubicWeight((minor - 0.48) / 1.8) * (1.0 - CubicWeight((reach - 0.31) / 0.42))
+                    * exp(-0.9 * reach - 0.5 * crossBar * crossBar) * obscured;
+            }
+            angle += directionalShift;
+        }
         float sine, cosine;
-        sincos(phase + hand * bend, sine, cosine);
+        sincos(angle, sine, cosine);
         float2 harmonic = SpiralHarmonic(p, r2, count);
         float resolution = count > 2u
             ? 0.55 + 0.45 * CubicWeight((minor - count * 0.36) / 1.20) : 1.0;
         float angular = dot(harmonic, float2(cosine, sine)) * resolution;
         float acrossArm = dot(harmonic, float2(-sine, cosine)) * resolution;
-        float ridge = max(0.50 + 0.50 * angular, 0.0);
-        ridge = ridge * ridge * ridge;
+        if (authoredBarred && count != 2u)
+        {
+            float outer = CubicWeight((r - 0.71) / 0.56);
+            sincos(angle * (2.0 / count), sine, cosine);
+            float2 roots = SpiralHarmonic(p, r2, 2u);
+            angular = lerp(dot(roots, float2(cosine, sine)), angular, outer);
+            acrossArm = lerp(dot(roots, float2(-sine, cosine)), acrossArm, outer);
+        }
+        float ridgeBase = max(0.50 + 0.50 * angular, 0.0);
+        float ridge;
+        if (authored)
+        {
+            float ridgeSquared = ridgeBase * ridgeBase;
+            float widthScale = ((compactPalette.w >> 4) & 255u) * (1.0 / 255.0);
+            ridge = lerp(ridgeSquared * ridgeSquared * ridgeSquared, ridgeSquared, widthScale);
+        }
+        else
+            ridge = ridgeBase * ridgeBase * ridgeBase;
         float pattern = subtype < 2u ? 1.0
             : subtype == 2u ? 0.33 + 1.54 * coarse * coarse + fineWeight * (fine - 0.5)
             : 0.43 + 0.78 * CubicWeight(0.52 + x * 0.74 * hand);
-        float arms = CubicWeight(r * 1.8) * ridge * skew * pattern;
+        float start = authoredBarred ? CubicWeight((r - 0.38) / 0.28) : CubicWeight(r * 1.8);
+        if (authored)
+        {
+            float fragmentation = CubicWeight((asymmetry - 0.24) / 0.72) * coarseWeight;
+            float manyArms = 0.50 + 0.50 * CubicWeight((float(count) - 2.0) / 4.0);
+            float sector = CubicWeight(0.52 + hand * (x + 0.64 * y) / (r + 0.38) * 0.48);
+            float structure = CubicWeight((0.66 * coarse + 0.34 * fine - 0.29) / 0.51);
+            float litSegment = 0.16 + 1.20 * (0.77 * structure + 0.23 * sector);
+            pattern *= lerp(1.0, litSegment, manyArms * fragmentation * CubicWeight((r - 0.4) / 0.95));
+        }
+        float arms = start * ridge * skew * pattern;
         float lane = max(0.43 - abs(acrossArm + 0.34 * hand), 0.0);
         float opacity = 0.62 + ((surface >> 17) & 31u) * (0.35 / 32.0);
         float diskLight = 1.0 - opacity * lane * CubicWeight(angular * 1.45) * CubicWeight(r);
@@ -203,6 +635,17 @@ float3 GalaxyTexture(float2 p, uint surface, float detail, float minor)
         nucleus = subtype == 1u ? 0.82 : 0.62;
         body = disk * skew * outline * (0.29 + 0.72 * patches) + companion;
         knots = 1.35 * disk * patches * coarseWeight + 1.5 * companion;
+    }
+    [branch]
+    if (authored)
+    {
+        float3 old = DecodeCompactColor(compactPalette.x);
+        float3 young = DecodeCompactColor(compactPalette.y);
+        float3 gas = DecodeCompactColor(compactPalette.z);
+        float3 unresolved = old * 0.72 + young * 0.26 + gas * 0.045;
+        float3 resolved = old * (nucleus * bulge + body * 0.30 + stellarBar)
+            + young * (body * 0.70) + gas * (knots * 0.28);
+        return base * unresolved + detail * resolved;
     }
     float3 galaxy = nucleus * bulge * float3(1.08, 1.0, 0.86)
         + body * float3(0.90, 0.97, 1.11) + knots * float3(0.16, 0.09, 0.24);
@@ -409,7 +852,8 @@ float4 StellarPixel(Fragment fragment) : SV_Target
         float4 color = 0.0;
         [branch]
         if (fragment.volume.x < 1.0)
-            color.rgb = GalaxyTexture(p, fragment.surface, fragment.axis.z, minor);
+            color.rgb = GalaxyTexture(p, fragment.surface, fragment.axis.z, minor,
+                fragment.compactPalette);
         [branch]
         if (fragment.volume.x > 0.0)
         {
@@ -457,7 +901,7 @@ cbuffer FormationProjection : register(b1)
     float formationExposure;
     float formationPhotosphereFaceSize;
     float formationLimbDarkening;
-    float formationPadding;
+    float formationDiskHalfHeight;
 };
 
 Texture3D<float4> formationCoefficients : register(t1);
@@ -561,28 +1005,65 @@ float4 FormationPixel(float4 screen : SV_Position) : SV_Target
         }
     }
 
-    // Sample the same voxel centers and integrate the same local box as volume.rs.
-    float span = exit - entry;
+    // The thin disk uses the middle half of the same volume texture. Split the
+    // ray at both physical boundaries to sample that layer at its own spacing.
+    const float diskGridCore = 0.5;
+    float halfHeight = formationDiskHalfHeight;
+    float4 breaks = float4(entry, exit, exit, exit);
+    if (halfHeight > 0.0 && abs(direction.z) >= 1e-8)
+    {
+        float first = (-halfHeight - formationEye.z) / direction.z;
+        float second = (halfHeight - formationEye.z) / direction.z;
+        breaks.y = clamp(min(first, second), entry, exit);
+        breaks.z = clamp(max(first, second), entry, exit);
+    }
+
     float intervals = formationResolution - 1.0;
-    uint samples = uint(ceil(intervals * span * 0.68));
-    float spacing = span / float(max(samples, 1u));
-    float3 stride = direction * spacing;
-    float3 localPosition = formationEye + direction * (entry + 0.5 * spacing);
     float3 radiance = 0.0;
     float3 transmission = 1.0;
     const float3 extinction = float3(0.73, 1.0, 1.29);
     [loop]
-    for (uint sampleIndex = 0u; sampleIndex < samples; ++sampleIndex)
+    for (uint segment = 0u; segment < 3u; ++segment)
     {
-        float3 texel = (saturate(localPosition * 0.5 + 0.5) * intervals + 0.5) / formationResolution;
-        float4 medium = formationCoefficients.SampleLevel(formationSampler, texel, 0.0);
-        float3 depth = spacing * medium.a * extinction;
-        float3 attenuation = exp(-depth);
-        float3 escape = lerp(1.0 - 0.5 * depth, (1.0 - attenuation) / max(depth, 1e-5),
-            step(1e-5, depth));
-        radiance += transmission * medium.rgb * spacing * escape;
-        transmission *= attenuation;
-        localPosition += stride;
+        float start = breaks[segment];
+        float span = breaks[segment + 1u] - start;
+        if (span <= 0.0)
+            continue;
+        float midpointZ = formationEye.z + direction.z * (start + 0.5 * span);
+        float vertical = 1.0;
+        if (halfHeight > 0.0)
+        {
+            vertical = abs(midpointZ) <= halfHeight
+                ? diskGridCore / halfHeight
+                : (1.0 - diskGridCore) / (1.0 - halfHeight);
+        }
+        float density = sqrt(1.0 + (vertical * vertical - 1.0) * direction.z * direction.z);
+        uint samples = uint(ceil(intervals * span * 0.68 * density));
+        float spacing = span / float(max(samples, 1u));
+        float3 stride = direction * spacing;
+        float3 texturePosition = formationEye + direction * (start + 0.5 * spacing);
+        if (halfHeight > 0.0)
+        {
+            float height = abs(texturePosition.z);
+            float mapped = height <= halfHeight
+                ? height * diskGridCore / halfHeight
+                : diskGridCore + (height - halfHeight) * (1.0 - diskGridCore) / (1.0 - halfHeight);
+            texturePosition.z = mapped * sign(texturePosition.z);
+            stride.z *= vertical;
+        }
+        [loop]
+        for (uint sampleIndex = 0u; sampleIndex < samples; ++sampleIndex)
+        {
+            float3 texel = (saturate(texturePosition * 0.5 + 0.5) * intervals + 0.5) / formationResolution;
+            float4 medium = formationCoefficients.SampleLevel(formationSampler, texel, 0.0);
+            float3 depth = spacing * medium.a * extinction;
+            float3 attenuation = exp(-depth);
+            float3 escape = lerp(1.0 - 0.5 * depth, (1.0 - attenuation) / max(depth, 1e-5),
+                step(1e-5, depth));
+            radiance += transmission * medium.rgb * spacing * escape;
+            transmission *= attenuation;
+            texturePosition += stride;
+        }
     }
     float opacity = saturate(1.0 - (transmission.r + transmission.g + transmission.b) / 3.0);
     return float4(radiance * formationExposure, opacity) * formationIntensity;

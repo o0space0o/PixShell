@@ -1,16 +1,34 @@
 use std::f64::consts::TAU;
 
-use crate::camera::{cross, dot};
+use crate::camera::{Camera, REGION_SIZE, cross, dot};
 
 /// The playhead for seeded galaxy motion, in display seconds.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Motion {
     seconds: f64,
+    cache_pressure: f32,
 }
 
 impl Motion {
     pub(crate) fn new(seconds: f64) -> Self {
-        Self { seconds }
+        Self {
+            seconds,
+            cache_pressure: 0.0,
+        }
+    }
+
+    pub(crate) fn for_travel(seconds: f64, camera: &Camera, level: u8) -> Self {
+        let mut motion = Self::new(seconds);
+        if level > 0 {
+            let regions_per_second = camera.travel_speed() / REGION_SIZE;
+            let t = ((regions_per_second - 3.0) / 3.0).clamp(0.0, 1.0) as f32;
+            motion.cache_pressure = t * t * (3.0 - 2.0 * t) * (f32::from(level.min(100)) / 100.0);
+        }
+        motion
+    }
+
+    pub(crate) fn cache_pressure(self) -> f32 {
+        self.cache_pressure
     }
 
     pub(crate) fn is_static(self) -> bool {

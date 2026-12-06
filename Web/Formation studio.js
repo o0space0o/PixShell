@@ -1,16 +1,22 @@
-import {exportBaseline, exportLibrary, readInspection, readStudioFiles} from "./Studio files.js";
+import {exportBaseline, exportLibrary, readFormationPlan, readInspection, readStudioFiles} from "./Studio files.js";
 
-const tabs = ["Library", "Shape", "Light", "Motion", "Variants", "View", "Universe"];
+const tabs = ["Library", "Catalog", "Shape", "Light", "Motion", "Variants", "View", "Universe"];
 const families = {
   spiral: "Spiral",
   barred_spiral: "Barred spiral",
   elliptical: "Elliptical",
   globular_cluster: "Globular cluster",
   star: "Star",
+  cloud: "Gas and dust cloud",
 };
 const layers = ["Rendered", "Skeleton", "Stars", "Gas", "Dust"];
 const angles = [["Face-on", 0, 90], ["Oblique", 18.3346, 52.1392], ["Edge-on", 0, 0]];
 const winding = {logarithmic: "Logarithmic", variable_pitch: "Variable pitch"};
+const cloudShapes = {
+  diffuse: "Diffuse cloud", shell: "Shell", nested_shell: "Nested shells", bipolar: "Bipolar lobes",
+  quadrupolar: "Quadrupolar lobes", torus: "Torus", barrel: "Open barrel", bow_shock: "Bow shock",
+  filaments: "Filaments", pillars: "Pillars", jets: "Collimated jets", filled_center: "Filled center",
+};
 const rowsPerPage = 4;
 const libraryLimit = 32_768;
 const defaultView = () => ({azimuth: 0, elevation: 90, exposure: 1, distance: 3.2, channels: "rendered", bounds: false, follow: true});
@@ -42,10 +48,20 @@ const profileRows = {
     ["Temperature (K)", "profile.temperature_kelvin"], ["Limb darkening", "profile.limb_darkening"],
     ["Granulation", "profile.granulation"], ["Active regions", "profile.activity"],
   ],
+  cloud: [
+    ["Cloud axis ratio", "profile.axis_ratio"], ["Cavity radius", "profile.cavity"],
+    ["Shell thickness", "profile.thickness"], ["Density structure", "profile.structure"],
+  ],
 };
-const motionRows = [
+const motionBasics = [
   ["Spin (rad/s)", "motion.rotation_radians_per_second"], ["Orbit period (s)", "motion.orbit_period_seconds"],
-  ["Orbit radius (ly)", "motion.orbit_radius_light_years"], ["Phase (radians)", "motion.phase_radians"],
+  ["Orbit radius (ly)", "motion.orbit_radius_light_years"],
+];
+const motionDetails = [
+  ["Orbit axis ratio", "motion.orbit_axis_ratio", "orbit-ratio", 1],
+  ["Orbit tilt (degrees)", "motion.orbit_inclination_radians", "orbit-tilt", 0],
+  ["Orbit heading (degrees)", "motion.orbit_ascending_node_radians", "orbit-heading", 0],
+  ["Phase (radians)", "motion.phase_radians"],
   ["Duration (s)", "motion.duration_seconds"], ["Fade in (s)", "motion.fade_in_seconds"],
   ["Fade out (s)", "motion.fade_out_seconds"],
 ];
@@ -99,8 +115,11 @@ function numeric(text, min, max, whole = false) {
 
 function inputValue(text, kind) {
   if (kind === "seed") return seed(text);
-  if (kind === "text") return text;
+  if (kind === "text" || kind === "query") return text;
   if (kind === "whole") return numeric(text, 0, Number.MAX_SAFE_INTEGER, true);
+  if (kind === "orbit-ratio") return numeric(text, 0.1, 1);
+  if (kind === "orbit-tilt") return numeric(text, 0, 180) * Math.PI / 180;
+  if (kind === "orbit-heading") return numeric(text, -360, 360) * Math.PI / 180;
   if (kind === "rgb") {
     const values = text.split(",");
     if (values.length !== 3) throw new Error("Enter three linear RGB values separated by commas.");
@@ -113,8 +132,12 @@ function fieldHint(kind) {
   return {
     seed: "Enter up to 16 hexadecimal digits.",
     text: "Use lowercase letters, digits and hyphens.",
+    query: "Enter part of a name or identifier. Clear it to show every type in the selected group.",
     whole: "Enter a whole number.",
     rgb: "Enter three linear RGB values from 0 to 1, separated by commas.",
+    "orbit-ratio": "Enter 1 for a circle or a value down to 0.1 for a narrower ellipse.",
+    "orbit-tilt": "Enter an angle from 0 to 180 degrees relative to the formation plane.",
+    "orbit-heading": "Enter a heading from −360 to 360 degrees in the formation plane.",
   }[kind] ?? "Enter a finite decimal value.";
 }
 
@@ -170,6 +193,7 @@ function headerMarkup() {
     </div>
     <p id="studio-notice" role="status" data-particle-text></p>
     <input id="studio-file-input" type="file" accept=".deepfield,.json,.zip" multiple hidden>
+    <input id="studio-plan-input" type="file" accept=".json,application/json" hidden>
   `;
 }
 
@@ -179,9 +203,17 @@ export function createFormationStudio({panel, request, onClose, onUseField, onPl
   const canvas = element("preview-image");
   const context = canvas.getContext("2d", {alpha: true});
   const fileInput = element("file-input");
+  const planInput = element("plan-input");
   const settings = element("settings");
   const tabList = element("tabs");
   let library;
+  let catalog;
+  let catalogCategory = "";
+  let catalogGroup = "";
+  let catalogQuery = "";
+  let catalogIndex = 0;
+  let libraryEdited = false;
+  let pendingReplacement;
   let presets;
   let selected = 0;
   let section = tabs[0];
@@ -217,6 +249,15 @@ export function createFormationStudio({panel, request, onClose, onUseField, onPl
     element("preview-status").hidden = !message;
   };
   const atTab = (name) => tabList.querySelector('[data-studio-action="tab-' + name + '"]');
+  const inCatalogCategory = (entry) => !catalogCategory || entry.category === catalogCategory;
+  const catalogMatches = () => {
+    const query = catalogQuery.toLowerCase();
+    return (catalog ?? []).filter((entry) => inCatalogCategory(entry)
+      && (!catalogGroup || entry.subcategory === catalogGroup)
+      && (!query || entry.id.includes(query) || entry.name.toLowerCase().includes(query)));
+  };
+  const catalogChoice = () => catalogMatches()[catalogIndex];
+  const nextChoice = (choices, current) => choices[(choices.indexOf(current) + 1) % choices.length];
 
   for (const name of tabs) {
     const tab = button(name, "tab-" + name, {role: "tab", "aria-controls": settings.id});
@@ -331,6 +372,7 @@ export function createFormationStudio({panel, request, onClose, onUseField, onPl
   function install(field, inspection = null) {
     if (!field.formations.length) throw new Error("A Studio library needs at least one formation.");
     library = field;
+    libraryEdited = false;
     removal = undefined;
     select(0, inspection);
   }
@@ -341,6 +383,7 @@ export function createFormationStudio({panel, request, onClose, onUseField, onPl
     }
     const canonical = await request("validate-recipe", {recipe: next});
     library.formations[selected] = canonical;
+    libraryEdited = true;
     if (resetSeed) {
       baseSeed = canonical.seed;
       study = 0;
@@ -359,9 +402,10 @@ export function createFormationStudio({panel, request, onClose, onUseField, onPl
   const valueField = (label, value, apply, kind = "decimal") => ({label, value, apply, kind});
   const choiceField = (label, value, choose) => ({label, value, choose});
 
-  function recipeField([label, path, kind = "decimal"]) {
+  function recipeField([label, path, kind = "decimal", defaultValue]) {
     const [parent, child] = path.split(".");
-    const value = child ? recipe()[parent][child] : recipe()[parent];
+    let value = (child ? recipe()[parent][child] : recipe()[parent]) ?? defaultValue;
+    if (kind === "orbit-tilt" || kind === "orbit-heading") value *= 180 / Math.PI;
     return valueField(label, Array.isArray(value) ? value.map(number).join(", ") :
       typeof value === "number" ? number(value) : value, async (text) => {
       const next = structuredClone(recipe());
@@ -386,6 +430,30 @@ export function createFormationStudio({panel, request, onClose, onUseField, onPl
       if (["azimuth", "elevation"].includes(key)) angle = -1;
       invalidate();
     });
+    if (section === "Catalog") {
+      if (!catalog) return [];
+      const categories = ["", ...new Set(catalog.map((entry) => entry.category))];
+      const groups = ["", ...new Set(catalog.filter(inCatalogCategory).map((entry) => entry.subcategory))];
+      const matches = catalogMatches();
+      const entry = matches[catalogIndex];
+      return [
+        choiceField("Category", catalogCategory || "All categories", () => {
+          catalogCategory = nextChoice(categories, catalogCategory);
+          catalogGroup = "";
+          catalogIndex = 0;
+        }),
+        choiceField("Group", catalogGroup || "All groups", () => {
+          catalogGroup = nextChoice(groups, catalogGroup);
+          catalogIndex = 0;
+        }),
+        valueField("Find type", catalogQuery, (text) => {
+          catalogQuery = text;
+          catalogIndex = 0;
+        }, "query"),
+        choiceField("Formation type", entry ? `${entry.name} · ${catalogIndex + 1} / ${matches.length}` : "No matching types",
+          () => moveCatalog(1)),
+      ];
+    }
     if (section === "Library") {
       const fields = [valueField("Formation number", String(selected + 1),
         (text) => select(numeric(text, 1, library.formations.length, true) - 1), "whole"),
@@ -413,19 +481,31 @@ export function createFormationStudio({panel, request, onClose, onUseField, onPl
           ...current, shape: {...current.shape, winding: nextKey(winding, current.shape.winding)},
         })));
       }
+      if (current.family === "cloud") {
+        fields.push(choiceField("Cloud shape", cloudShapes[current.profile.shape], () => replace({
+          ...current, profile: {...current.profile, shape: nextKey(cloudShapes, current.profile.shape)},
+        })));
+      }
       return [...fields, ...from(profileRows[current.family] ?? spiralRows), recipeField(["Radius (light-years)", "scale_light_years"])];
     }
     if (section === "Light") {
       const light = {
-        elliptical: [stellarColor, starlight],
+        elliptical: [stellarColor, starlight, ...(current.generator_revision >= 4 ? [["Dust extinction", "appearance.dust_density"]] : [])],
         globular_cluster: [stellarColor, youngColor, starlight],
         star: [["Photospheric light", "appearance.stellar_light"]],
+        cloud: [
+          ["Gas RGB", "appearance.gas_color", "rgb"], ["Gas emission", "appearance.gas_light"],
+          ["Secondary emission RGB", "appearance.young_color", "rgb"],
+          ["Secondary emission", "appearance.arm_light"], ["Dust extinction", "appearance.dust_density"],
+        ],
       }[current.family] ?? [stellarColor, youngColor, ["Gas RGB", "appearance.gas_color", "rgb"], starlight,
         ["Arm starlight", "appearance.arm_light"], ["Gas emission", "appearance.gas_light"], ["Dust extinction", "appearance.dust_density"]];
       return [...from(light), viewField("Preview exposure", "exposure", .05, 8)];
     }
     if (section === "Motion") {
-      return [...from(motionRows), valueField("Timeline time (seconds)", number(time),
+      const direction = choiceField("Orbit direction", current.motion.orbit_retrograde ? "Retrograde" : "Prograde",
+        () => replace({...current, motion: {...current.motion, orbit_retrograde: !current.motion.orbit_retrograde}}));
+      return [...from(motionBasics), direction, ...from(motionDetails), valueField("Timeline time (seconds)", number(time),
         (text) => setTime(numeric(text, 0, duration())))];
     }
     if (section === "Variants") {
@@ -557,7 +637,10 @@ export function createFormationStudio({panel, request, onClose, onUseField, onPl
             [removal ? "Undo removal" : "Remove", "remove"], ["Presets", "presets"], ["Import", "import"],
             ["Export", "export"], ["Use field", "use-field"], ["Seed ‹", "seed-back", "Previous seed study"],
             ["Seed ›", "seed-next", "Next seed study"]],
-          Variants: [["Generate variants", "variants"]],
+          Variants: [["Generate variants", "variants"], ["Open plan", "open-plan"]],
+          Catalog: [["‹ Type", "catalog-back", "Previous formation type"],
+            ["Type ›", "catalog-next", "Next formation type"], ["Add formation", "add-catalog-type"],
+            ["Load first 40", "load-first-flight"]],
           Universe: [["New universe", "new-universe"]],
         }[section] ?? [];
         for (const [label, action, description] of choices) actions.append(button(label, action, description ? {"aria-label": description} : {}));
@@ -589,7 +672,8 @@ export function createFormationStudio({panel, request, onClose, onUseField, onPl
         continue;
       }
       node.removeAttribute("aria-disabled");
-      node.disabled = !formation || (["baseline", "place"].includes(action) && !shownFrame);
+      node.disabled = !formation || (["baseline", "place"].includes(action) && !shownFrame)
+        || (["catalog-back", "catalog-next", "add-catalog-type"].includes(action) && !catalogChoice());
     }
   }
 
@@ -599,6 +683,21 @@ export function createFormationStudio({panel, request, onClose, onUseField, onPl
     edit = undefined;
     populate();
     if (focus) atTab(section).focus({preventScroll: true});
+    if (next === "Catalog" && !catalog) void transact(async () => {
+      catalog = await request("catalog", {});
+      if (section === "Catalog") {
+        populate();
+        tell(`${catalog.length} formation types.`);
+      }
+    });
+  }
+
+  function moveCatalog(offset) {
+    const matches = catalogMatches();
+    if (!matches.length) return;
+    catalogIndex = (catalogIndex + matches.length + offset) % matches.length;
+    populate(true);
+    tell(matches[catalogIndex].description);
   }
 
   async function addFormation(inherit, revision) {
@@ -610,6 +709,7 @@ export function createFormationStudio({panel, request, onClose, onUseField, onPl
     const next = inherit ? {...current, id} : {...structuredClone(template), id, seed: nonce};
     if (revision !== undefined) next.generator_revision = revision;
     library.formations.push(await request("validate-recipe", {recipe: next}));
+    libraryEdited = true;
     select(library.formations.length - 1);
   }
 
@@ -621,6 +721,7 @@ export function createFormationStudio({panel, request, onClose, onUseField, onPl
     if (!additions.length) throw new Error("The library already contains this batch. Change the batch seed to add more variants.");
     const index = library.formations.length;
     library.formations.push(...additions);
+    libraryEdited = true;
     select(index);
     tell(`Added ${additions.length} seeded variants.`);
   }
@@ -638,12 +739,45 @@ export function createFormationStudio({panel, request, onClose, onUseField, onPl
     tell("Baseline downloaded.");
   }
 
+  function allowReplacement(action, label) {
+    if (libraryEdited && pendingReplacement !== action) {
+      pendingReplacement = action;
+      tell(`Export changes, or select ${label} again to replace them.`);
+      return false;
+    }
+    pendingReplacement = undefined;
+    return true;
+  }
+
   const commands = {
     close: onClose,
     previous: () => select((selected - 1 + library.formations.length) % library.formations.length),
     next: () => select((selected + 1) % library.formations.length),
     new: () => transact(() => addFormation(false)),
     duplicate: () => transact(() => addFormation(true)),
+    "catalog-back": () => moveCatalog(-1),
+    "catalog-next": () => moveCatalog(1),
+    "load-first-flight": () => {
+      if (!allowReplacement("load-first-flight", "Load first 40")) return;
+      return transact(async () => {
+        const field = await request("catalog", {first_flight: true});
+        changeTab("Library");
+        install(field);
+        libraryEdited = true;
+        tell("Loaded the first 40 formation types.");
+      });
+    },
+    "add-catalog-type": () => transact(async () => {
+      const entry = catalogChoice();
+      if (!entry) return;
+      if (library.formations.length >= libraryLimit) throw new Error("The library already has the maximum number of formations.");
+      const formation = await request("catalog", {id: entry.id, seed: freshSeed()});
+      library.formations.push(formation);
+      libraryEdited = true;
+      select(library.formations.length - 1);
+      changeTab("Shape");
+      tell(`Added ${entry.name}.`);
+    }),
     remove: () => transact(async () => {
       if (removal) {
         if (library.formations.some((item) => item.id === removal.item.id)) throw new Error("That identifier is in use.");
@@ -655,12 +789,17 @@ export function createFormationStudio({panel, request, onClose, onUseField, onPl
         removal = {index: selected, item: library.formations.splice(selected, 1)[0]};
         select(Math.min(selected, library.formations.length - 1));
       }
+      libraryEdited = true;
       populate();
     }),
     presets: () => { install(structuredClone(presets)); tell("Formation presets loaded."); },
     import: () => fileInput.click(),
+    "open-plan": () => {
+      if (allowReplacement("open-plan", "Open plan")) planInput.click();
+    },
     export: () => transact(async () => {
       exportLibrary(await request("validate", library));
+      libraryEdited = false;
       tell("Deep field downloaded.");
     }),
     "use-field": () => transact(async () => {
@@ -690,7 +829,9 @@ export function createFormationStudio({panel, request, onClose, onUseField, onPl
       invalidate();
     },
     layer: () => {
-      const available = recipe().profile ? layers.slice(0, 3) : layers;
+      const available = recipe().family === "cloud"
+        ? ["Rendered", "Gas", "Dust"]
+        : recipe().profile ? layers.slice(0, 3) : layers;
       view.channels = available[(available.indexOf(title(view.channels)) + 1) % available.length].toLowerCase();
       updateStatus();
       invalidate();
@@ -757,6 +898,7 @@ export function createFormationStudio({panel, request, onClose, onUseField, onPl
   panel.addEventListener("click", (event) => {
     const action = event.target.closest("button[data-studio-action]")?.dataset.studioAction;
     if (!action || (busy && action !== "close" && !action.startsWith("tab-"))) return;
+    if (action !== pendingReplacement) pendingReplacement = undefined;
     if (action.startsWith("tab-")) changeTab(action.slice(4));
     else if (rowActions.has(action)) rowActions.get(action)();
     else commands[action]?.();
@@ -781,6 +923,19 @@ export function createFormationStudio({panel, request, onClose, onUseField, onPl
     void transact(async () => {
       const {library, inspection} = await readStudioFiles(files);
       await importLibrary(library, inspection);
+    });
+  });
+  planInput.addEventListener("change", () => {
+    const [file] = planInput.files;
+    planInput.value = "";
+    if (!file) return;
+    void transact(async () => {
+      tell("Generating formations from the plan…");
+      const field = await request("author", await readFormationPlan(file));
+      changeTab("Library");
+      install(field);
+      libraryEdited = true;
+      tell(`Generated ${field.formations.length} formations from the plan.`);
     });
   });
   canvas.addEventListener("pointerdown", (event) => {

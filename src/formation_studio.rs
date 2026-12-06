@@ -5,12 +5,17 @@ mod project;
 use std::sync::{Arc, mpsc};
 
 use pixshell_formation::volume::{Channels, View, Volume};
-use pixshell_formation::{DeepField, Family, Formation, Recipe, compile};
+use pixshell_formation::{
+    DeepField, Family, Formation, Recipe,
+    catalog::{self, CatalogEntry},
+    compile,
+};
 use windows::Win32::Foundation::HWND;
 
 use crate::camera::Camera;
 use crate::deep_field::{
-    Library, Preview, choose_baseline, choose_file, choose_studio_input, render_revision,
+    Library, Preview, choose_baseline, choose_file, choose_plan, choose_studio_input,
+    render_revision,
 };
 use crate::formation_commands::{self, Inspection, formation_guides};
 use crate::interface::UiRect;
@@ -24,6 +29,7 @@ const GRID: usize = 112;
 pub(crate) enum Tab {
     #[default]
     Library,
+    Catalog,
     Shape,
     Light,
     Motion,
@@ -33,8 +39,9 @@ pub(crate) enum Tab {
 }
 
 impl Tab {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Library,
+        Self::Catalog,
         Self::Shape,
         Self::Light,
         Self::Motion,
@@ -46,6 +53,7 @@ impl Tab {
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Library => "Library",
+            Self::Catalog => "Catalog",
             Self::Shape => "Shape",
             Self::Light => "Light",
             Self::Motion => "Motion",
@@ -72,6 +80,11 @@ pub(crate) enum Action {
     Export,
     UseField,
     GenerateVariants,
+    OpenPlan,
+    CatalogBack,
+    CatalogNext,
+    AddCatalogType,
+    LoadFirstFlight,
     SeedBack,
     SeedNext,
     Angle,
@@ -134,6 +147,73 @@ enum FieldTarget {
     CameraElevation,
     FollowOrbit,
     GeneratorRevision,
+    CatalogCategory,
+    CatalogGroup,
+    CatalogQuery,
+    CatalogType,
+}
+
+#[derive(Default)]
+struct CatalogSelection {
+    category: Option<&'static str>,
+    group: Option<&'static str>,
+    query: String,
+    index: usize,
+}
+
+impl CatalogSelection {
+    fn matches(&self) -> impl Iterator<Item = &'static CatalogEntry> + '_ {
+        let query = self.query.to_lowercase();
+        catalog::entries().iter().filter(move |entry| {
+            self.category
+                .is_none_or(|category| entry.category == category)
+                && self.group.is_none_or(|group| entry.subcategory == group)
+                && (query.is_empty()
+                    || entry.id.contains(&query)
+                    || entry.name.to_lowercase().contains(&query))
+        })
+    }
+
+    fn category(&mut self, change_group: bool) {
+        let mut choices = vec![None];
+        for entry in catalog::entries() {
+            let choice = if change_group {
+                if self
+                    .category
+                    .is_some_and(|category| category != entry.category)
+                {
+                    continue;
+                }
+                Some(entry.subcategory)
+            } else {
+                Some(entry.category)
+            };
+            if !choices.contains(&choice) {
+                choices.push(choice);
+            }
+        }
+        let selected = if change_group {
+            &mut self.group
+        } else {
+            &mut self.category
+        };
+        let index = choices
+            .iter()
+            .position(|choice| choice == selected)
+            .unwrap_or(0);
+        *selected = choices[(index + 1) % choices.len()];
+        if !change_group {
+            self.group = None;
+        }
+        self.index = 0;
+    }
+
+    fn step(&mut self, offset: isize) {
+        let count = self.matches().count();
+        if count > 0 {
+            self.index = (self.index as isize + offset).rem_euclid(count as isize) as usize;
+        }
+    }
 }
 
 struct Edit {
@@ -173,6 +253,13 @@ impl Layer {
     }
 
     fn next(self, family: Family) -> Self {
+        if family == Family::Cloud {
+            return match self {
+                Self::Rendered => Self::Gas,
+                Self::Gas => Self::Dust,
+                _ => Self::Rendered,
+            };
+        }
         let nebular = matches!(family, Family::Spiral | Family::BarredSpiral);
         match self {
             Self::Rendered => Self::Skeleton,
@@ -235,15 +322,21 @@ impl Recording {
 
 type BakeResult = Result<Prepared, String>;
 
+enum OperationResult {
+    BaselineSaved,
+    PlanGenerated(Project),
+}
+
 #[derive(Default)]
 pub(crate) struct Studio {
     project: Option<Project>,
+    catalog: CatalogSelection,
     tab: Tab,
     page: usize,
     edit: Option<Edit>,
     prepared: Option<Prepared>,
     baking: Option<mpsc::Receiver<BakeResult>>,
-    operation: Option<mpsc::Receiver<Result<(), String>>>,
+    operation: Option<mpsc::Receiver<Result<OperationResult, String>>>,
     request: u64,
     scheduled: u64,
     notice: String,
@@ -336,10 +429,16 @@ impl Studio {
             }
         }
         if let Some(result) = ready(&mut self.operation) {
-            self.notice = match result {
-                Ok(()) => "Visual baseline saved.".into(),
-                Err(error) => error,
-            };
+            match result {
+                Ok(OperationResult::BaselineSaved) => self.notice = "Visual baseline saved.".into(),
+                Ok(OperationResult::PlanGenerated(project)) => {
+                    let count = project.pack.formations.len();
+                    self.install(project);
+                    self.tab = Tab::Library;
+                    self.notice = format!("Generated {count} formations from the plan.");
+                }
+                Err(error) => self.notice = error,
+            }
         }
         if active
             && self.baking.is_none()
@@ -423,13 +522,35 @@ impl Studio {
                 self.project().remove_or_undo()?;
                 self.reset_formation_view();
             }
-            Action::LoadOffline | Action::Import => {
+            Action::LoadOffline | Action::Import | Action::OpenPlan | Action::LoadFirstFlight => {
                 if self.project().dirty && previous_confirmation != Some(action) {
                     self.replace_confirmation = Some(action);
                     return Err("Export changes, or select again to replace them.".into());
                 }
                 if action == Action::LoadOffline {
                     self.install(Project::new().map_err(|error| error.to_string())?);
+                } else if action == Action::LoadFirstFlight {
+                    let field = catalog::library(true).map_err(|error| error.to_string())?;
+                    self.install(Project::from_generated(field));
+                    self.tab = Tab::Library;
+                    self.notice = "Loaded the first 40 formation types.".into();
+                } else if action == Action::OpenPlan {
+                    if self.operation.is_none()
+                        && let Some(path) = choose_plan(hwnd)?
+                    {
+                        let (send, receive) = mpsc::sync_channel(1);
+                        std::thread::Builder::new()
+                            .name("PixShell formation plan".into())
+                            .spawn(move || {
+                                let result = Project::from_plan(&path)
+                                    .map(OperationResult::PlanGenerated)
+                                    .map_err(|error| error.to_string());
+                                let _ = send.send(result);
+                            })
+                            .map_err(|error| error.to_string())?;
+                        self.operation = Some(receive);
+                        self.notice = "Generating formations from the plan…".into();
+                    }
                 } else if let Some(path) = choose_studio_input(hwnd)? {
                     self.open_path(path)?;
                 }
@@ -450,6 +571,21 @@ impl Studio {
                 let count = self.project().generate_batch()?;
                 self.reset_formation_view();
                 self.notice = format!("Added {count} seeded variants.");
+            }
+            Action::CatalogBack | Action::CatalogNext => {
+                self.catalog
+                    .step(if action == Action::CatalogBack { -1 } else { 1 });
+            }
+            Action::AddCatalogType => {
+                let entry = self
+                    .catalog
+                    .matches()
+                    .nth(self.catalog.index)
+                    .ok_or("Choose a formation type to add.")?;
+                self.project().add_catalog_type(entry)?;
+                self.tab = Tab::Shape;
+                self.reset_formation_view();
+                self.notice = format!("Added {}.", entry.name);
             }
             Action::SeedBack | Action::SeedNext => {
                 self.project()
@@ -527,7 +663,11 @@ impl Studio {
                                 inspection,
                                 [1920, 1080],
                             );
-                            let _ = send.send(result.map_err(|error| error.to_string()));
+                            let _ = send.send(
+                                result
+                                    .map(|()| OperationResult::BaselineSaved)
+                                    .map_err(|error| error.to_string()),
+                            );
                         })
                         .map_err(|error| error.to_string())?;
                     self.operation = Some(receive);
@@ -604,6 +744,18 @@ impl Studio {
         let Some((target, row)) = self.fields().into_iter().nth(index) else {
             return Ok(());
         };
+        match target {
+            FieldTarget::CatalogCategory | FieldTarget::CatalogGroup => {
+                self.catalog
+                    .category(matches!(target, FieldTarget::CatalogGroup));
+                return Ok(());
+            }
+            FieldTarget::CatalogType => {
+                self.catalog.step(1);
+                return Ok(());
+            }
+            _ => {}
+        }
         if let FieldTarget::Recipe(field) = target {
             let mut recipe = self.project().active().clone();
             if field.toggle(&mut recipe) {
@@ -644,6 +796,12 @@ impl Studio {
             }
             FieldTarget::GeneratorRevision => {
                 unreachable!("A generator upgrade copies the original recipe")
+            }
+            FieldTarget::CatalogQuery => {
+                "Enter part of a name or identifier. Clear it to show every type in the selected group."
+            }
+            FieldTarget::CatalogCategory | FieldTarget::CatalogGroup | FieldTarget::CatalogType => {
+                unreachable!("Catalog choices use their particle controls")
             }
         };
         self.edit = Some(Edit {
@@ -703,6 +861,13 @@ impl Studio {
             FieldTarget::GeneratorRevision => {
                 unreachable!("A generator upgrade copies the original recipe")
             }
+            FieldTarget::CatalogQuery => {
+                self.catalog.query = value;
+                self.catalog.index = 0;
+            }
+            FieldTarget::CatalogCategory | FieldTarget::CatalogGroup | FieldTarget::CatalogType => {
+                unreachable!("Catalog choices use their particle controls")
+            }
         }
         self.edit = None;
         self.notice.clear();
@@ -728,6 +893,41 @@ impl Studio {
             )
         };
         let mut rows: Vec<_> = match self.tab {
+            Tab::Catalog => {
+                let entries: Vec<_> = self.catalog.matches().collect();
+                let title = entries.get(self.catalog.index).map_or_else(
+                    || "No matching types".into(),
+                    |entry| {
+                        format!(
+                            "{} · {} / {}",
+                            entry.name,
+                            self.catalog.index + 1,
+                            entries.len()
+                        )
+                    },
+                );
+                [
+                    (
+                        FieldTarget::CatalogCategory,
+                        "Category",
+                        format!("{} ›", self.catalog.category.unwrap_or("All categories")),
+                    ),
+                    (
+                        FieldTarget::CatalogGroup,
+                        "Group",
+                        format!("{} ›", self.catalog.group.unwrap_or("All groups")),
+                    ),
+                    (
+                        FieldTarget::CatalogQuery,
+                        "Find type",
+                        self.catalog.query.clone(),
+                    ),
+                    (FieldTarget::CatalogType, "Formation type", title),
+                ]
+                .into_iter()
+                .map(|(target, label, value)| (target, Row { label, value }))
+                .collect()
+            }
             Tab::Library => vec![
                 (
                     FieldTarget::FormationNumber,
@@ -791,6 +991,12 @@ impl Studio {
                 .fields(recipe.family)
                 .iter()
                 .copied()
+                .filter(|&field| {
+                    field != Field::Dust
+                        || recipe.family != Family::Elliptical
+                        || recipe.generator_revision
+                            >= pixshell_formation::ELLIPTICAL_STRUCTURE_REVISION
+                })
                 .map(recipe_row)
                 .collect(),
             Tab::Motion => Panel::Motion
@@ -864,6 +1070,11 @@ impl Studio {
             "Rendering baseline…".into()
         } else if baking {
             "Preparing formation…".into()
+        } else if self.tab == Tab::Catalog {
+            self.catalog
+                .matches()
+                .nth(self.catalog.index)
+                .map_or_else(String::new, |entry| entry.description.into())
         } else {
             String::new()
         };

@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::{Formation, Photosphere, Sample, StarPoint, point_spread};
+use crate::{Family, Formation, Photosphere, Sample, StarPoint, point_spread};
 
 const MAX_RESOLUTION: usize = 160;
 const MAX_PREVIEW_PIXELS: usize = 7680 * 4320;
@@ -11,6 +11,7 @@ const HALF_VERTICAL_FOV_TANGENT: f32 = 0.364_029_23;
 const DETECTOR_SIGMA: f32 = 0.47;
 const POINT_EXTENT: f32 = point_spread::SUPPORT * DETECTOR_SIGMA + 0.5;
 const TILE_SIDE: usize = 16;
+const DISK_GRID_CORE: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Channels {
@@ -160,14 +161,13 @@ impl Projection {
         }
     }
 
-    fn project(self, point: StarPoint) -> Option<ProjectedPoint> {
+    fn project(self, point: StellarKernel, squared_basis: [f32; 2]) -> Option<ProjectedPoint> {
         let relative = std::array::from_fn(|axis| point.position[axis] - self.eye[axis]);
         let depth = dot(relative, self.forward);
         if depth <= 1e-5 || !depth.is_finite() {
             return None;
         }
-        let right_squared = dot(self.right_per_pixel, self.right_per_pixel);
-        let up_squared = dot(self.up_per_pixel, self.up_per_pixel);
+        let [right_squared, up_squared] = squared_basis;
         let center = [
             self.center[0] + dot(relative, self.right_per_pixel) / (depth * right_squared),
             self.center[1] + dot(relative, self.up_per_pixel) / (depth * up_squared),
@@ -180,8 +180,23 @@ impl Projection {
         Some(ProjectedPoint {
             center,
             sigma: DETECTOR_SIGMA,
-            color: point.flux().map(|value| (value * peak).min(65_000.0)),
+            color: point.flux.map(|value| (value * peak).min(65_000.0)),
         })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StellarKernel {
+    position: [f32; 3],
+    flux: [f32; 3],
+}
+
+impl From<StarPoint> for StellarKernel {
+    fn from(point: StarPoint) -> Self {
+        Self {
+            position: point.position,
+            flux: point.flux(),
+        }
     }
 }
 
@@ -217,8 +232,9 @@ impl std::error::Error for VolumeError {}
 /// requested spatial resolution. View, viewport and time are separate inputs.
 pub struct Volume {
     resolution: usize,
+    disk_half_height: f32,
     samples: Vec<Sample>,
-    points: Vec<StarPoint>,
+    points: Vec<StellarKernel>,
     surface: Option<SurfaceMap>,
 }
 
@@ -240,11 +256,18 @@ impl Volume {
         {
             return Ok(Self {
                 resolution,
+                disk_half_height: 0.0,
                 samples: Vec::new(),
                 points: Vec::new(),
                 surface: Some(SurfaceMap::build(photosphere, resolution)?),
             });
         }
+        let recipe = formation.recipe();
+        let disk_half_height = if matches!(recipe.family, Family::Spiral | Family::BarredSpiral) {
+            (2.1 * recipe.shape.disk_height + recipe.shape.warp).clamp(0.085, DISK_GRID_CORE)
+        } else {
+            0.0
+        };
         let count = resolution.pow(3);
         let mut samples = Vec::new();
         samples
@@ -255,7 +278,12 @@ impl Volume {
         let spacing = 2.0 / (resolution - 1) as f32;
         let generate = |slabs: &mut [Sample], z_start: usize| {
             for (layer, slab) in slabs.chunks_exact_mut(side).enumerate() {
-                let z = (z_start + layer) as f32 * spacing - 1.0;
+                let coordinate = (z_start + layer) as f32 * spacing - 1.0;
+                let z = if disk_half_height > 0.0 {
+                    remap_axis(coordinate, DISK_GRID_CORE, disk_half_height)
+                } else {
+                    coordinate
+                };
                 for (y, row) in slab.chunks_exact_mut(resolution).enumerate() {
                     let y = y as f32 * spacing - 1.0;
                     for (x, sample) in row.iter_mut().enumerate() {
@@ -286,10 +314,11 @@ impl Volume {
             points
                 .try_reserve_exact(formation.stars().len())
                 .map_err(|_| VolumeError::Allocation)?;
-            points.extend_from_slice(formation.stars());
+            points.extend(formation.stars().iter().copied().map(StellarKernel::from));
         }
         Ok(Self {
             resolution,
+            disk_half_height,
             samples,
             points,
             surface: None,
@@ -298,6 +327,12 @@ impl Volume {
 
     pub fn resolution(&self) -> usize {
         self.resolution
+    }
+
+    /// Physical half-height covered by the central half of the Z texture.
+    /// Zero indicates the uniform grid used for other formation families.
+    pub fn disk_sampling_half_height(&self) -> f32 {
+        self.disk_half_height
     }
 
     /// Coefficients in x-major order for a matching device volume texture.
@@ -313,9 +348,11 @@ impl Volume {
         &self,
         projection: Projection,
     ) -> impl Iterator<Item = ProjectedPoint> + '_ {
+        let squared_basis =
+            [projection.right_per_pixel, projection.up_per_pixel].map(|axis| dot(axis, axis));
         self.points
             .iter()
-            .filter_map(move |&point| projection.project(point))
+            .filter_map(move |&point| projection.project(point, squared_basis))
     }
 
     pub fn trace(&self, ray: Ray, channels: Channels) -> [f32; 3] {
@@ -343,36 +380,69 @@ impl Volume {
         let Some((near, far)) = intersect_box(ray.origin, direction) else {
             return Light::CLEAR;
         };
-        let distance = far - near;
-        let steps = ((self.resolution - 1) as f32 * distance * 0.68).ceil() as usize;
-        let step = distance / steps.max(1) as f32;
-        let stride = direction.map(|value| value * step);
-        let first = near + 0.5 * step;
-        let mut position = std::array::from_fn(|axis| ray.origin[axis] + direction[axis] * first);
+        let half_height = self.disk_half_height;
+        let mut breaks = [near, far, far, far];
+        if half_height > 0.0 && direction[2].abs() >= 1e-8 {
+            let first = (-half_height - ray.origin[2]) / direction[2];
+            let second = (half_height - ray.origin[2]) / direction[2];
+            breaks[1] = first.min(second).clamp(near, far);
+            breaks[2] = first.max(second).clamp(near, far);
+        }
         let mut light = Light::CLEAR;
-        for _ in 0..steps {
-            let sample = self.interpolate(position);
-            for axis in 0..3 {
-                let emitted = match channels {
-                    Channels::Composite => sample.stars[axis] + sample.gas[axis],
-                    Channels::Stars => sample.stars[axis],
-                    Channels::Gas => sample.gas[axis],
-                    Channels::Dust => 0.0,
-                };
-                if matches!(channels, Channels::Composite | Channels::Dust) && sample.dust > 0.0 {
-                    let optical_depth = step * sample.dust * EXTINCTION[axis];
-                    let lost = -(-optical_depth).exp_m1();
-                    let escape = if optical_depth > 1e-5 {
-                        lost / optical_depth
-                    } else {
-                        1.0 - 0.5 * optical_depth
-                    };
-                    light.radiance[axis] += light.transmission[axis] * emitted * step * escape;
-                    light.transmission[axis] *= 1.0 - lost;
+        for segment in breaks.windows(2) {
+            let [entry, exit] = [segment[0], segment[1]];
+            if entry >= exit {
+                continue;
+            }
+            let distance = exit - entry;
+            let midpoint_z = ray.origin[2] + direction[2] * (entry + 0.5 * distance);
+            // Count samples along the actual ray through the finer Z cells.
+            // The optical step remains a world distance, including at the split.
+            let vertical = if half_height > 0.0 {
+                if midpoint_z.abs() <= half_height {
+                    DISK_GRID_CORE / half_height
                 } else {
-                    light.radiance[axis] += light.transmission[axis] * emitted * step;
+                    (1.0 - DISK_GRID_CORE) / (1.0 - half_height)
                 }
-                position[axis] += stride[axis];
+            } else {
+                1.0
+            };
+            let density = (1.0 + (vertical * vertical - 1.0) * direction[2] * direction[2]).sqrt();
+            let steps = ((self.resolution - 1) as f32 * distance * 0.68 * density).ceil() as usize;
+            let step = distance / steps.max(1) as f32;
+            let mut stride = direction.map(|value| value * step);
+            let first = entry + 0.5 * step;
+            let mut position =
+                std::array::from_fn(|axis| ray.origin[axis] + direction[axis] * first);
+            if half_height > 0.0 {
+                position[2] = remap_axis(position[2], half_height, DISK_GRID_CORE);
+                stride[2] *= vertical;
+            }
+            for _ in 0..steps {
+                let sample = self.interpolate(position);
+                for axis in 0..3 {
+                    let emitted = match channels {
+                        Channels::Composite => sample.stars[axis] + sample.gas[axis],
+                        Channels::Stars => sample.stars[axis],
+                        Channels::Gas => sample.gas[axis],
+                        Channels::Dust => 0.0,
+                    };
+                    if matches!(channels, Channels::Composite | Channels::Dust) && sample.dust > 0.0
+                    {
+                        let optical_depth = step * sample.dust * EXTINCTION[axis];
+                        let lost = -(-optical_depth).exp_m1();
+                        let escape = if optical_depth > 1e-5 {
+                            lost / optical_depth
+                        } else {
+                            1.0 - 0.5 * optical_depth
+                        };
+                        light.radiance[axis] += light.transmission[axis] * emitted * step * escape;
+                        light.transmission[axis] *= 1.0 - lost;
+                    } else {
+                        light.radiance[axis] += light.transmission[axis] * emitted * step;
+                    }
+                    position[axis] += stride[axis];
+                }
             }
         }
         light
@@ -512,6 +582,17 @@ impl Volume {
         }
         sample
     }
+}
+
+// An invertible piecewise-linear map between the dense disk slab and texture Z.
+fn remap_axis(position: f32, source_core: f32, target_core: f32) -> f32 {
+    let distance = position.abs();
+    let mapped = if distance <= source_core {
+        distance * target_core / source_core
+    } else {
+        target_core + (distance - source_core) * (1.0 - target_core) / (1.0 - source_core)
+    };
+    mapped.copysign(position)
 }
 
 const SURFACE_COLUMNS: usize = 3;
@@ -847,6 +928,7 @@ mod tests {
         let resolution: usize = 24;
         let volume = Volume {
             resolution,
+            disk_half_height: 0.0,
             samples: (0..resolution.pow(3))
                 .map(|_| Sample {
                     stars: [1.0; 3],
@@ -877,6 +959,50 @@ mod tests {
             ),
             [0.0; 3]
         );
+    }
+
+    #[test]
+    fn concentrated_disk_grid_preserves_thin_dust_optical_depth() {
+        let resolution: usize = 48;
+        let horizontal_samples = resolution * resolution;
+        let sigma = 0.005_f32;
+        let peak = 35.0;
+        let ray = Ray {
+            origin: [0.0, 0.0, 3.0],
+            direction: [0.0, 0.0, -1.0],
+        };
+        let integrate = |disk_half_height: f32| {
+            let samples = (0..resolution)
+                .flat_map(|layer| {
+                    let coordinate = 2.0 * layer as f32 / (resolution - 1) as f32 - 1.0;
+                    let z = if disk_half_height > 0.0 {
+                        remap_axis(coordinate, DISK_GRID_CORE, disk_half_height)
+                    } else {
+                        coordinate
+                    };
+                    std::iter::repeat_n(
+                        Sample {
+                            dust: peak * (-0.5 * (z / sigma).powi(2)).exp(),
+                            ..Sample::default()
+                        },
+                        horizontal_samples,
+                    )
+                })
+                .collect();
+            let volume = Volume {
+                resolution,
+                disk_half_height,
+                samples,
+                points: Vec::new(),
+                surface: None,
+            };
+            -volume.transport(ray, Channels::Dust).transmission[1].ln()
+        };
+        let analytic_depth = peak * sigma * std::f32::consts::TAU.sqrt();
+        let uniform = integrate(0.0);
+        let concentrated = integrate(0.10);
+        assert!((uniform - analytic_depth).abs() > 0.70 * analytic_depth);
+        assert!((concentrated - analytic_depth).abs() < 0.10 * analytic_depth);
     }
 
     #[test]

@@ -1,20 +1,47 @@
 # PixShell
 
-PixShell is a Windows and web app for exploring a procedurally generated universe. Travel freely or follow the guided journey as distant stars change and galaxies orbit and rotate. Particle menus sit over the view of space. [Explore in your browser](https://o0space0o.app/) · [Join the PixShell community](https://o0space0o.app/community)
+PixShell is a free, open-source app for exploring a procedurally generated universe. Follow a guided journey through changing star fields, steer the camera yourself, or build a field of your own in Formation studio.
 
-PixShell preloads its 137.4-billion-light-year-wide starting survey. You can travel beyond it in any direction as the generator extends the survey through adjoining regions. Each launch creates one time-seeded universe. Returning to a region in that session recovers its layout.
+[Explore in your browser](https://o0space0o.app/) · [Install from the Microsoft Store](https://apps.microsoft.com/detail/9MZ6WTZ6CT1P) · [Join the community](https://o0space0o.app/community)
 
-## Build and run
+![PixShell's photographic deep field showing spiral and elliptical galaxies among thousands of stars](<Studio/Images/Deep field.png>)
 
-Use the native ARM64 or x64 MSVC Rust toolchain (Rust 1.88 or later), Visual Studio C++ Build Tools for the target architecture, and the Windows SDK. [Microsoft's Rust setup guide](https://learn.microsoft.com/en-us/windows/dev-environment/rust/setup)
+## Get started
 
-```powershell
-cargo build --release --locked
-.\target\release\pixshell.exe --mode gpu
-.\target\release\pixshell.exe --mode cpu
-```
+1. Open the website or install PixShell from the Microsoft Store. Both editions start in the bundled **PixShell photographic deep field**. The journey and looping guide begin together. Use **Guide → Skip** to go straight to Travel.
+2. Open **Travel → Navigation** to change speed, route, camera angle, or the travel optimization level. Use the movement keys to take over, or use the on-screen flight controls on a touch device.
+3. Use **Display** to adjust interface scale. Hide the controls for an unobstructed view and restore them from the title bar.
+4. Open **Universe → Formation studio → Catalog** to find a formation and add it to your library. Open **Capture** to save a PNG or export a silent MP4 on a supported device.
 
-`gpu` is the default and requires a hardware Direct3D 11 adapter with feature level 11.0 or higher. `cpu` renders the space scene and interface in software and presents the resulting image through Windows GDI. A renderer failure exits with an error in the selected mode. Use `--resources` to list registered components and execution modes, `--version` to identify the build, or `--help` to display launch options and controls.
+The Store app supports Windows 11 build 22621 or later on ARM64 and x64. The release targets 8 GB of RAM and recommends 16 GB. The default GPU mode requires Direct3D 11 feature level 11.0 or higher. A separately selectable CPU mode renders in software. Live PixShell in the Windows app uses the Microsoft Edge WebView2 Runtime and an internet connection.
+
+## PixShell 0.17.0
+
+- The bundled photographic field contains 32,768 distinct recipes spanning 112 catalog types and 12 cloud geometries. Its seed varies each time you launch, and the engine generates additional regions as you travel.
+- The **Travel optimization** slider runs from 0% to 100%. The renderer keeps prepared detail through turns and reuses GPU textures as visible models change. Large fields generate more stars in new regions.
+- Formation studio supports three-dimensional orbits, editable generation plans, and the fourth recipe revision for elliptical galaxies. [Formation studio guide](Studio/README.md) · [Observation references](Studio/Catalog.md#compare-rendered-studies-with-observations)
+
+## Explore a deep field
+
+In **Universe → Deep field**, use **Import** to load an existing `.deepfield` file. In **Formation studio**, use **Library → Use field** to fly through the library you have open. The active library supplies the formations for that journey. The format stores each recipe’s shape, light, and motion and accepts up to 32,768 recipes per file, with a 64 MiB limit. Export the library to keep editing it on Windows or the web.
+
+On Windows, `pixshell --deep-field "My deep field.deepfield" --journey` opens a saved field and starts the survey. The survey curve changes yaw, pitch, and roll through smoothly joined waypoints. Use `--universe-seed HEX_SEED` to replay the layout and route. The generator reads recipe revisions 1–4 and preserves the revision saved in each library.
+
+Deep Field travel uses a stable Cruise scale for each library. Very close formations fade continuously on approach. Small authored objects sit at larger distances in mixed galaxy surveys, and the renderer retains distant stellar light. At extreme speeds each frame samples the camera’s new position in the seeded field.
+
+Libraries with at least 4,096 recipes can show larger, inclined spiral galaxies on both sides of the starting route when they contain suitable dust-rich models. Newly visited regions can also contain large disks. Their positions stay fixed in space and their light fades gradually on close or fast approaches. The travel camera keeps its field of view.
+
+The engine checks which formations intersect the viewing frustum before allocating resolved volume slots. Dense fields reserve detail for the strongest visible member of each available family. Nearby volumes use 120 samples per axis. Prominent disks can use 160, with half the vertical samples concentrated through the disk so thin dust lanes absorb light precisely.
+
+An unresolved formation contributes a detector-sized trace of its emitted light. The resolved recipe supplies the visible shape, dust, and stellar structure as the camera approaches. The detector footprint stays small even while a volume is preparing. Small changes in ranking keep the current volume visible. Pausing the scene also pauses the visibility transition, while preparation can continue in the background.
+
+Deep Fields with at least 16,384 recipes can resolve up to 208 formations at once on Windows and up to 24 in the browser. Small formations use 32-, 48-, or 64-sample grids chosen by their projected size in physical pixels. Refinement blends two samplings of the same volume at the same animated pose. Smaller libraries use six visible volumes. Every field has two preparation slots.
+
+Formation studio opens with eight starter presets. The **Catalog** tab has 112 selectable studies of galaxies, globular clusters, stellar photospheres, and nebulae and clouds. Use **Category**, **Group**, or **Find type**, then select **Add formation** to add an editable copy. **Load first 40** opens a collection spanning all six generator families and all 12 cloud geometries. [Formation catalog and first-flight list](Studio/Catalog.md)
+
+The inspector shows up to four settings per page. Use **Page ›** in Windows or **Next settings page** on the web to see more. Under **Shape**, select **Formation** to change the generator family. Use **Catalog** to select a specific type such as an E6 elliptical, an M6 V star, or the Helix Nebula study. [Formation studio guide](Studio/README.md)
+
+Travel generates adjoining regions from one seed. A fresh launch or field import takes a new seed from the current date and time. Returning to a region with the same seed recovers its layout. The engine draws on the active library when generating those regions.
 
 ## Window and guide
 
@@ -49,9 +76,13 @@ In **Display**, select **Interface scale** to cycle between 85%, 100%, 125%, and
 
 During a close pass, PixShell bends the apparent light of nearby galaxies outward from the center of the view. Their apparent size and intensity are bounded, and the crossed source fades near its center and returns as you move away. The effect acts on projection while the camera continues along its route. Distant stars shift with camera position and gradually give way to new sources. The field of view is fixed.
 
-The journey starts in the direction you are looking. Open **Travel → Navigation** to choose among nine speed levels, five route styles, and five camera angles. Cruise is the default level. The journey continues until you stop it. Launch with `--manual` to take the controls from the start. Minimizing or opening the embedded website pauses native travel until you return to it.
+The journey starts in the direction you are looking. Use **Faster** and **Slower** for manual or automatic travel. Cruise is the starting speed. Beyond the named speeds, each press doubles or halves the selected rate until numeric precision or the world coordinate range is reached. Open **Travel → Navigation** for the selected rate, five route styles, and five camera angles. The journey continues until you stop it. Launch with `--manual` to take the controls from the start. Minimizing or opening the embedded website pauses native travel until you return to it.
+
+**Travel optimization** in **Travel → Navigation** runs from 0% to 100% and saves its level on the current device. Higher settings let imported fields reuse the visible formation selection for longer between frames. Sharp turns, large moves, and viewport changes refresh the selection immediately. All levels continue rendering the current position, lighting, and motion of every visible formation. The built-in catalog can trim spare region storage at high speeds without changing galaxy shading.
 
 ## Capture screenshots and video
+
+![PixShell's Capture panel showing resolution, duration, frame rate, quality, and export controls](<Studio/Images/Capture controls.png>)
 
 Open **Capture** on the website, in Live PixShell, or in the installed app. **Screenshot** saves a lossless PNG at the current viewport size. Use **Ctrl+F8** from the current view. **Controls** offers **Included** or **Space only** for both formats. Exports leave out the operating-system pointer.
 
@@ -73,22 +104,34 @@ Thienpont Kevin owns the original code and publishes it under the MIT License. T
 
 ## Browser edition
 
-The website, Live PixShell, and the installed release use **Guide**, **Travel**, **Universe**, **Capture**, **Controls**, **Display**, and **About**. Travel shares the Windows speed table, routes, and camera angles. Formation studio and Deep Field libraries use the same Rust generation, validation, and rendering code. The browser builds signed regions on demand in a bounded cache. The installed edition preloads its starting survey and supports Direct3D. **Display** shows the physical viewport, rendered frame, and canvas presentation. Maximum pixels is the default, with a limit of 8,294,400 pixels per frame and 5,120 per axis. Full HD and Balanced offer smaller render budgets. [Official PixShell homepage](https://o0space0o.app/) · [Web engine build and checks](Web/Engine/README.md)
+The website, Live PixShell, and the installed release share the same menu sections, travel controls, formation recipes, and library format. The web engine runs the shared Rust software renderer as WebAssembly and builds signed regions on demand in a bounded cache. **Display** shows the physical viewport, rendered frame, and canvas presentation. Maximum pixels is the default, with a limit of 8,294,400 pixels per frame and 5,120 per axis. Full HD and Balanced offer smaller render budgets. [Web engine build and checks](Web/Engine/README.md)
 
 **Display → Interface scale** offers 85%, 100%, 125%, and 150% independently of render resolution. The browser saves both display preferences locally. The space view requires at least 384 × 360 CSS pixels. A smaller view shows the current size and the requirement, and the menus return once the view fits. Open **Controls → Keyboard** to manage shortcuts or **Controls → Mouse** for mouse and touch instructions. Live PixShell in Windows uses a separate browser profile for site data.
 
 The web space view requires WebAssembly and module workers. Browsers without worker canvas support start in Standard canvas mode. It uses the same engine with frame presentation on the main thread. If worker canvas initialization fails, **Use standard canvas** is available as a separate action. Privacy and Community pages can be read with JavaScript disabled. [OffscreenCanvas browser support](https://developer.mozilla.org/en-US/docs/Web/API/HTMLCanvasElement/transferControlToOffscreen)
 
-Install the `wasm32-unknown-unknown` Rust target and Node.js. From the project root, run `& './Tools/Build web release.ps1'` in PowerShell. The script validates the release marker and engine. It prints a new directory containing only the PixShell publication assets.
+## Build and run
 
-For `o0space0o.app` production builds, run the script with `-IncludeCompanionPolicy` from the deployment workspace containing the companion policy files. This packages the existing companion notice at `/Privacy.html` alongside PixShell’s own `/pixshell-privacy` page. Preview the journey, guide, and policies before deploying through the existing `o0space0o` Cloudflare Pages project. Verify that `/release.json` reports the deployed version and that the homepage boots the same WebAssembly build. Cloudflare keeps prior deployments in release history.
+Use the native ARM64 or x64 MSVC Rust toolchain (Rust 1.88 or later), Visual Studio C++ Build Tools for the target architecture, and the Windows SDK. [Microsoft's Rust setup guide](https://learn.microsoft.com/en-us/windows/dev-environment/rust/setup)
 
-Publish verified releases on `o0space0o.app` first and submit the corresponding Windows build to the Microsoft Store afterward. During certification, users of the installed app can choose **About → Live PixShell** for the newest release and **Return to PixShell** for their installed build. The Windows build setting `PIXSHELL_LIVE_URL=https://o0space0o.app/` enables the official `release.json` check at startup and when opening About or Live PixShell. The app verifies the product and compares its version with the one installed.
+```powershell
+cargo build --release --locked -p pixshell
+.\target\release\pixshell.exe --mode gpu
+.\target\release\pixshell.exe --mode cpu
+```
+
+In CPU mode the app presents through Windows GDI. If the selected renderer fails, PixShell reports the error. Use `--version` to identify the build, `--resources` to list the registered components and execution modes, and `--help` for launch options.
+
+### Build the browser edition
+
+Install the `wasm32-unknown-unknown` Rust target and Node.js. From the project root, run `& './Tools/Build web release.ps1'` in PowerShell. The script validates the release marker and engine, then prints the path to the completed web assets. [Web engine build and checks](Web/Engine/README.md)
+
+For official site releases, `-IncludeCompanionPolicy` expects the deployment workspace’s separate companion policy files. It packages the existing `/Privacy.html` beside PixShell’s `/pixshell-privacy`. Verify the homepage and `/release.json` after publication. The Windows build setting `PIXSHELL_LIVE_URL=https://o0space0o.app/` enables the official release check at startup and in **About**. The app checks the product and compares the published version with its installed version. [Store packaging](Store/Packaging.md)
 
 ## Engine
 
 - `camera` stores position in signed 1,024-light-year sectors with double-precision local offsets. A normalized quaternion represents orientation. Critically damped mouse and keyboard turns soften changes in angular velocity. Quaternion midpoint integration follows the camera arc in increments at most 1/120 second at display frame intervals.
-- `journey` continuously steers toward a heading with seeded yaw, pitch, and bank that vary on two timescales. The heading stays within a forward cone around the starting direction. Speed changes ease toward the selected gear.
+- `journey` continuously steers toward a heading with seeded yaw, pitch, and bank that vary on two timescales. The heading stays within a forward cone around the starting direction. Speed changes ease toward the selected rate.
 - `sky` combines distant starlight, galaxy populations, and lensing clusters. It hashes launch time with process randomness once per session. The layers use a camera-relative 60° vertical field of view with horizontal coverage set by the viewport aspect ratio. Projection preserves subpixel positions and uses physical pixels.
 - `astronomy` generates distant stars from the launch seed and signed world cells. It projects each visible star relative to the camera. Smooth distance fades keep the view continuous as new stars appear and keep them away from the travel corridor.
 - `cosmos` constructs the starting survey in contiguous slabs across up to eight CPU workers. It generates additional visible regions from their signed Cartesian coordinates and keeps a bounded, reusable cache around the camera. Local galaxy positions use half-light-year steps. Region culling accounts for orbits, and projection uses integer region differences to retain precision during long flights.
@@ -103,7 +146,9 @@ Publish verified releases on `o0space0o.app` first and submit the corresponding 
 - `interface` owns radial navigation, the guided tour, and page transitions. Its font module samples glyph coverage and places screen-space particles along the resulting shapes. The interface renders after the world in both native modes.
 - `shortcuts` validates key assignments and updates local settings atomically. `accessibility` publishes native control semantics independently of the particle layer. `official` manages the separate browser surface and the verified public destinations.
 
-## What surrounds the camera
+## Procedural survey generator
+
+The built-in survey engine also supplies the native scene export used by Blender. The following distances describe that survey's catalogs. Custom and bundled Deep Fields use their own recipe scales and regional spacing.
 
 The stellar renderer uses a viewing shell from about 10.3 to 42.1 billion light-years. Stars are seeded by world position, so retracing a route recovers the same stellar population. As the camera advances, nearer sources fade before reaching the travel corridor and new sources fade in from farther regions. Two viewpoints over 84.2 billion light-years apart sample disjoint stellar populations. Bright sources retain short four-point diffraction spikes and compact cores. [Stellar brightness and distance](https://openstax.org/books/astronomy-2e/pages/17-1-the-brightness-of-stars) · [Hubble deep-field optics](https://science.nasa.gov/asset/hubble/hubble-deep-field-south-unveils-myriad-galaxies/)
 
@@ -119,7 +164,7 @@ Resolved galaxy light uses finite profiles distributed in three dimensions. Clos
 
 ## Formation reference
 
-Open **Universe → Formation studio** in PixShell for particle-based authoring, seeded variants, 3D inspection, and editable `.deepfield` libraries. **Library → Use field** loads the whole library as a space environment you can travel through. The same executable uses `--formations` to build a library from a seeded authoring plan and render review images from it. [Formation studio guide](Studio/README.md)
+The shared `pixshell-formation` library generates shape, density, and detail from a versioned recipe in local coordinates. The editor, command line, and web engine use the same recipe validation and seed handling. Their generator families cover spirals, barred spirals, ellipticals, globular clusters, stellar photospheres, and gas and dust clouds. [Formation studio guide](Studio/README.md)
 
 Keep optional visual studies and generated formation maps in your local `Reference` folder. A fresh clone contains the procedural model and the tools needed to build and test it.
 
@@ -134,7 +179,7 @@ NASA's 6200 × 6200 Hubble Ultra Deep Field was checked independently. The local
 | Irregular | Clumpy, unequal companion, lopsided, tidal fan |
 | Inclined disk | Narrow dust lane, thick lenticular, warped, knotty |
 
-Native spiral profiles use a seeded angular harmonic with one to four arms, a radial twist that changes the winding, and an offset dust lane. Barred spirals pair two arms with an elongated nucleus. The renderer attenuates fine contrast when the projected disk is too small to resolve it. [Hubble's Whirlpool Galaxy](https://science.nasa.gov/mission/hubble/science/explore-the-night-sky/hubble-messier-catalog/messier-51/) · [Hubble's flocculent Sunflower Galaxy](https://science.nasa.gov/mission/hubble/science/explore-the-night-sky/hubble-messier-catalog/messier-63/)
+Built-in spiral profiles use a seeded angular harmonic, a radial twist that changes the winding, and an offset dust lane. Formation studio recipes support one to eight arms for spirals and two to eight for barred spirals. Compact projections preserve arm count, width, and asymmetry from the recipe and attenuate fine contrast as the apparent disk shrinks. [Hubble's Whirlpool Galaxy](https://science.nasa.gov/mission/hubble/science/explore-the-night-sky/hubble-messier-catalog/messier-51/) · [Hubble's flocculent Sunflower Galaxy](https://science.nasa.gov/mission/hubble/science/explore-the-night-sky/hubble-messier-catalog/messier-63/)
 
 ## Blender scene
 
@@ -157,29 +202,6 @@ cargo test --release --locked hardware_renderers_agree_on_the_production_catalog
 
 The hardware test needs an interactive Windows session with a Direct3D 11 adapter. It compares GPU readback to the software raster and exercises native presentation calls from Full HD to 4K and 5120 × 1440. The flyby cases sample the approach to a generated lenticular galaxy, the center crossing, and the view back toward the galaxy after passing it. The journey cases start through Win32 keyboard dispatch, then compare frames at 48 seconds and five minutes and verify that a movement key restores manual travel. A final view moves 100 billion light-years while keeping the same orientation as at launch.
 
-See the stability audit for release changes, tested devices and browsers, and reproduction details. [Stability audit](<Stability audit.md>)
+### Hardware record
 
-## Hardware record
-
-| Field | Verified configuration |
-| --- | --- |
-| Date and version | 5 December 2026, PixShell 0.11.1 |
-| Device | Microsoft Windows Dev Kit 2023 |
-| Processor | Snapdragon Compute Platform, 8 cores, ARM64 |
-| Graphics | Qualcomm Adreno 8cx Gen 3, driver 30.0.4122.4000 |
-| Memory | 32 GiB installed |
-| Operating system | Windows 11 Pro, build 26300.10075 |
-| Display | Philips FTV, active and highest reported mode 1920 × 1080 at 60 Hz |
-| Build and execution | Optimized MSVC builds, native ARM64 and x64 under Windows emulation, CPU and Direct3D 11 modes |
-
-All 106 automated tests and the device test passed on ARM64 and x64 under Windows emulation. The software raster and Direct3D output differed by at most one 8-bit RGB level per channel over sixteen views, including the guide rendered over the space scene, 4K during the journey, a renewed same-heading stellar field, and full and mixed galaxy volumes at several inclinations. Desktop checks on ARM64 verified the single caption, maximize, hiding and restoring controls, and opening and returning from the official homepage in the embedded view. Native x64 hardware and a physical ultrawide display still need on-device verification.
-
-For 0.11.2, all 112 release tests and the separate Direct3D hardware test passed on the same ARM64 device and under x64 emulation. Edge checks covered rapid menu changes, focus, guide state, reduced motion, embedded window controls, and the Privacy and Support pages. Frame samples confirmed that the outgoing particles contracted and rotated about the dial before the next panel expanded.
-
-Seed 71 preloads 19,208,234 outer galaxies in 146,309 occupied regions using 1.15 GiB. Equivalent positions across signed faces, edges, and corners produced bit-identical projected emitters. Tests also regenerated evicted regions and compared the resulting galaxies. The current five-minute 4K capture for that seed was 522.9 billion light-years from the origin and drew 6,150 emitters.
-
-### CPU measurements
-
-Native ARM64 stellar projection at 1920 × 1080 measured 0.113 ms median and 0.338 ms maximum over 3,601 frames at the fastest journey speed. The capture covered 215.2 billion light-years. Four 4K samples at the same heading contained 754 to 780 visible star cores, with different stars emitting diffraction spikes as the route progressed.
-
-The native 4K cluster flyby at six galaxy radii used six volume emitters among 10,582 total emitters. A release capture on ARM64 measured 1.8 ms for projection and 163 ms for the software raster before window presentation. At two radii the camera maintained the shaped light while software rasterization took 200 ms.
+The current stability audit records the Windows Dev Kit 2023 configuration, test results, and browser coverage. [Stability audit](<Stability audit.md>)

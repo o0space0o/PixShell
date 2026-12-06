@@ -94,7 +94,12 @@ impl DeepField {
         let manifest = Manifest {
             format: FILE_FORMAT.to_owned(),
             schema_version: SCHEMA_VERSION,
-            generator_version: GENERATOR_VERSION,
+            generator_version: self
+                .formations
+                .iter()
+                .map(|recipe| recipe.generator_revision)
+                .max()
+                .unwrap_or(GENERATOR_VERSION),
             name: self.name.clone(),
             formations: self.formations.as_slice(),
         };
@@ -205,18 +210,20 @@ impl fmt::Display for FormatError {
             Self::Io(error) => write!(output, "Deep field file could not be accessed. {error}"),
             Self::Json(error) => write!(output, "Deep field data is invalid. {error}"),
             Self::InvalidKind => output.write_str("Choose a PixShell deep field file."),
-            Self::UnsupportedSchema(version) => {
-                write!(
-                    output,
-                    "Deep field schema version {version} is unsupported."
-                )
-            }
-            Self::UnsupportedGenerator(version) => {
-                write!(
-                    output,
-                    "Deep field generator version {version} is unsupported."
-                )
-            }
+            Self::UnsupportedSchema(0) => output.write_str(
+                "Deep field declares invalid file format version 0. Choose a fresh export.",
+            ),
+            Self::UnsupportedSchema(version) => write!(
+                output,
+                "Deep field uses file format version {version}. This PixShell build reads file format version {SCHEMA_VERSION}. Open it in a compatible PixShell build."
+            ),
+            Self::UnsupportedGenerator(0) => output.write_str(
+                "Deep field declares invalid formation generator version 0. Choose a fresh export.",
+            ),
+            Self::UnsupportedGenerator(version) => write!(
+                output,
+                "Deep field uses formation generator {version}. This PixShell build reads generators 1–{GENERATOR_VERSION}. Open it in a newer PixShell build or ask for a compatible export."
+            ),
             Self::FileTooLarge => write!(
                 output,
                 "A deep field file can contain up to {} MiB.",
@@ -308,9 +315,10 @@ mod tests {
             DeepField::from_bytes(document(2, 1).as_bytes()),
             Err(FormatError::UnsupportedSchema(2))
         ));
+        let newer = GENERATOR_VERSION + 1;
         assert!(matches!(
-            DeepField::from_bytes(document(1, 3).as_bytes()),
-            Err(FormatError::UnsupportedGenerator(3))
+            DeepField::from_bytes(document(1, newer).as_bytes()),
+            Err(FormatError::UnsupportedGenerator(version)) if version == newer
         ));
         assert!(matches!(
             DeepField::from_bytes(document(1, 1).as_bytes()),
@@ -320,6 +328,30 @@ mod tests {
             DeepField::from_bytes(b"{"),
             Err(FormatError::Json(_))
         ));
+    }
+
+    #[test]
+    fn compatibility_errors_explain_which_version_failed_and_how_to_open_the_field() {
+        let newer = GENERATOR_VERSION + 1;
+        let future = FormatError::UnsupportedGenerator(newer).to_string();
+        assert!(future.contains(&format!("formation generator {newer}")));
+        assert!(future.contains(&format!(
+            "This PixShell build reads generators 1–{GENERATOR_VERSION}"
+        )));
+        assert!(future.contains("newer PixShell build"));
+
+        let different_schema = FormatError::UnsupportedSchema(SCHEMA_VERSION + 1).to_string();
+        assert!(different_schema.contains(&format!("reads file format version {SCHEMA_VERSION}")));
+        assert!(different_schema.contains("compatible PixShell build"));
+
+        for invalid in [
+            FormatError::UnsupportedGenerator(0),
+            FormatError::UnsupportedSchema(0),
+        ] {
+            let message = invalid.to_string();
+            assert!(message.contains("invalid"));
+            assert!(message.contains("fresh export"));
+        }
     }
 
     #[test]
@@ -338,6 +370,12 @@ mod tests {
             .remove("generator_revision");
         let loaded = DeepField::from_bytes(&serde_json::to_vec(&legacy).unwrap()).unwrap();
         assert_eq!(loaded.formations[0].generator_revision, 1);
+        assert_eq!(
+            serde_json::from_slice::<Header>(&loaded.to_bytes().unwrap())
+                .unwrap()
+                .generator_version,
+            1
+        );
         assert_eq!(
             loaded,
             DeepField::from_bytes(&loaded.to_bytes().unwrap()).unwrap()

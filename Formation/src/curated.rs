@@ -24,9 +24,10 @@ pub fn library() -> Result<DeepField, FormatError> {
         granulation: 0.18,
         activity: 0.0,
     });
+    let cloud = Recipe::cloud("emission-nebula-study", 0x7ae1_45c6_190d_7b55);
     DeepField::new(
         "PixShell formation studies",
-        vec![spiral, barred, elliptical, cluster, sun, cool, hot],
+        vec![spiral, barred, elliptical, cluster, sun, cool, hot, cloud],
     )
 }
 

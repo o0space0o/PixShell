@@ -24,7 +24,9 @@ mod interface_studio;
 use interface_documents::document;
 
 use interface_font::ParticleFont;
-pub(crate) use interface_settings::InterfaceScale;
+pub(crate) use interface_settings::{
+    InterfaceScale, load_travel_optimization, save_travel_optimization,
+};
 
 const TEXT: [f32; 3] = [0.99, 0.97, 0.92];
 const SECONDARY: [f32; 3] = [0.74, 0.76, 0.75];
@@ -210,6 +212,7 @@ pub(crate) enum UiAction {
     Faster,
     CycleRoute,
     CycleCameraAngle,
+    SetTravelOptimization(u8),
     Reset,
     ReplayGuide,
     PauseGuide,
@@ -245,6 +248,7 @@ pub(crate) enum UiCommand {
     Faster,
     CycleRoute,
     CycleCameraAngle,
+    SetTravelOptimization(u8),
     Reset,
     Rebind(usize),
     ResetBindings,
@@ -269,6 +273,10 @@ pub(crate) struct UiDocument {
 pub(crate) struct UiStatus {
     pub(crate) journey_active: bool,
     pub(crate) speed_label: String,
+    pub(crate) travel_optimization: u8,
+    pub(crate) travel_optimization_preview: Option<u8>,
+    pub(crate) travel_coordinate_limit: bool,
+    pub(crate) travel_settings_notice: Option<&'static str>,
     pub(crate) route_label: String,
     pub(crate) camera_angle_label: String,
     pub(crate) field_seed: Option<String>,
@@ -371,6 +379,7 @@ enum ControlDesign {
     SecondaryRadial,
     SecondaryAnchor,
     Rail,
+    OptimizationStep,
     Button,
     Primary,
     Binding,
@@ -469,6 +478,18 @@ impl UiLayout {
             .iter()
             .rev()
             .find(|control| control.rect.contains(point))
+            .map(|control| control.action)
+    }
+
+    pub(crate) fn travel_optimization_at(&self, x: f32) -> Option<UiAction> {
+        self.controls
+            .iter()
+            .filter(|control| control.design == ControlDesign::OptimizationStep)
+            .min_by(|first, second| {
+                (first.rect.center()[0] - x)
+                    .abs()
+                    .total_cmp(&(second.rect.center()[0] - x).abs())
+            })
             .map(|control| control.action)
     }
 
@@ -661,7 +682,7 @@ const GUIDE: &[GuideStep] = &[
     },
     GuideStep {
         title: "Inspect a formation",
-        body: "Open Universe, then Formation studio, to inspect formations. Travel pauses while you work and resumes when you leave the studio.",
+        body: "Open Universe, then Formation studio. Choose Catalog to browse formation types or load the first 40. Travel pauses while you work.",
         highlight: Some(UiAction::OpenUniverse),
     },
     GuideStep {
@@ -1037,6 +1058,9 @@ impl Interface {
             UiAction::ToggleJourney => return Some(UiCommand::ToggleJourney),
             UiAction::Slower => return Some(UiCommand::Slower),
             UiAction::Faster => return Some(UiCommand::Faster),
+            UiAction::SetTravelOptimization(level) => {
+                return Some(UiCommand::SetTravelOptimization(level));
+            }
             UiAction::CycleRoute => return Some(UiCommand::CycleRoute),
             UiAction::CycleCameraAngle => return Some(UiCommand::CycleCameraAngle),
             UiAction::Reset => return Some(UiCommand::Reset),
@@ -1525,13 +1549,14 @@ impl Interface {
                 GUIDE[self.view.index].body
             ),
             Page::Flight => format!(
-                "Travel. {}. {}",
+                "Travel. {}. {}. {}",
                 if status.journey_active {
                     "Journey active"
                 } else {
                     "Manual travel"
                 },
-                status.field_label.as_deref().unwrap_or(&status.speed_label)
+                status.speed_label,
+                interface_navigation::flight_detail(status)
             ),
             Page::Navigation => interface_navigation::description(status),
             Page::Capture => interface_capture::description(&status.capture),
@@ -2214,19 +2239,26 @@ impl Interface {
             Page::Flight => {
                 paint.text([left, top + 22.0], "Travel", 29.0, TEXT, true, false)?;
                 paint.point([left + 3.0, top + 89.0], 2.4, ACCENT);
+                let mode = if status.journey_active {
+                    "Journey active"
+                } else {
+                    "Manual travel"
+                };
+                let travel = if status.speed_label.is_empty() {
+                    mode.to_owned()
+                } else {
+                    format!("{mode} · {}", status.speed_label)
+                };
+                let travel_size = paint.label_height(&travel, 17.0, width - 16.0, true)?;
                 paint.text(
                     [left + 16.0, top + 76.0],
-                    if status.journey_active {
-                        "Journey active"
-                    } else {
-                        "Manual travel"
-                    },
-                    17.0,
+                    &travel,
+                    travel_size,
                     ACCENT,
                     true,
                     false,
                 )?;
-                let detail = status.field_label.as_deref().unwrap_or(&status.speed_label);
+                let detail = interface_navigation::flight_detail(status);
                 for (line, label) in wrap(detail, width, 17.0).into_iter().take(2).enumerate() {
                     paint.text(
                         [left, top + 103.0 + line as f32 * 20.0],
@@ -2495,6 +2527,10 @@ impl Interface {
                 TEXT
             };
             let rail = if hot { ACCENT } else { shade(BORDER, 0.72) };
+            if let UiAction::SetTravelOptimization(level) = control.action {
+                interface_navigation::draw_optimization_step(&mut paint, rect, status, level, hot);
+                continue;
+            }
             paint.line(
                 [rect.left + 6.0, rect.bottom - 3.0],
                 [rect.right - 6.0, rect.bottom - 3.0],

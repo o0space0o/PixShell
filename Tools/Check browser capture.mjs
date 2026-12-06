@@ -86,7 +86,7 @@ window.captureTest = {
 };
 </script>`;
 
-const types = new Map([[".html", "text/html"], [".js", "application/javascript"], [".css", "text/css"], [".wasm", "application/wasm"]]);
+const types = new Map([[".html", "text/html"], [".js", "application/javascript"], [".css", "text/css"], [".wasm", "application/wasm"], [".gz", "application/gzip"]]);
 const releaseHeaders = release ? await readFile(resolve(release, "_headers"), "utf8") : "";
 const policy = releaseHeaders.match(/^\s*Content-Security-Policy:\s*([^\r\n]+)/m)?.[1];
 
