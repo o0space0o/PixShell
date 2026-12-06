@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "pixshell"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "pixshell-formation",
  "png",

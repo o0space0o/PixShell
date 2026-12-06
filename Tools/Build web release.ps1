@@ -29,7 +29,10 @@ if (Test-Path -LiteralPath $OutputDirectory) {
     throw "Choose a new release directory. $OutputDirectory already exists."
 }
 
-$runtimeAssets = @('Style.css', 'App.js', 'Particle labels.js', 'Shortcuts.js', 'Engine worker.js')
+$runtimeAssets = @(
+    'Style.css', 'Studio style.css', 'App.js', 'Particle labels.js', 'Shortcuts.js', 'Engine worker.js',
+    'Capture.js', 'Capture view.js', 'Video encoder.js', 'Formation studio.js', 'Deep field.js', 'Studio files.js'
+)
 $siteAssets = @('release.json', '_headers')
 if ($IncludeCompanionPolicy) {
     $siteAssets += @('Privacy.html', 'Companion policy.css', 'Companion policy.js')
@@ -115,7 +118,7 @@ foreach ($asset in $siteAssets) {
 Copy-Item -LiteralPath $runtimeFiles -Destination $runtimeDirectory
 foreach ($page in $pages.GetEnumerator()) {
     $markup = $page.Value
-    foreach ($entryAsset in @('Style.css', 'App.js')) {
+    foreach ($entryAsset in @('Style.css', 'Studio style.css', 'App.js')) {
         $attributeValue = '"./' + $entryAsset + '"'
         if (-not $markup.Contains($attributeValue)) {
             throw "The PixShell page $($page.Key) cannot find its entry asset $entryAsset."

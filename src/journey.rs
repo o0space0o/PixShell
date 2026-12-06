@@ -4,9 +4,6 @@ use crate::astronomy::Random;
 use crate::camera::{Camera, cross, dot};
 
 const CRUISE_SPEED: f64 = 50_000_000.0;
-#[cfg(target_arch = "wasm32")]
-const SPEED_SCALES: [f64; 3] = [10_000_000.0, CRUISE_SPEED, 100_000_000.0];
-#[cfg(not(target_arch = "wasm32"))]
 const SPEED_SCALES: [f64; 9] = [
     500_000.0,
     2_000_000.0,
@@ -18,7 +15,6 @@ const SPEED_SCALES: [f64; 9] = [
     100_000_000.0,
     150_000_000.0,
 ];
-#[cfg(not(target_arch = "wasm32"))]
 const SPEED_NAMES: [&str; 9] = [
     "Precision",
     "Drift",
@@ -30,10 +26,7 @@ const SPEED_NAMES: [&str; 9] = [
     "Fast",
     "Long range",
 ];
-#[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_GEAR: usize = 5;
-#[cfg(target_arch = "wasm32")]
-const DEFAULT_GEAR: usize = 1;
 const SPEED_RESPONSE: f64 = 0.95;
 const ROUTE_RESPONSE: f64 = 0.85;
 const STEERING_GAIN: f64 = 0.85;
@@ -156,30 +149,22 @@ impl Journey {
         self.gear as u32
     }
 
-    pub(crate) fn speed_label(&self) -> String {
-        #[cfg(target_arch = "wasm32")]
-        {
-            [
-                "Survey · 360 M ly/s",
-                "Cruise · 1.8 B ly/s",
-                "Fast · 3.6 B ly/s",
-            ][self.gear]
-                .into()
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let speed = SPEED_SCALES[self.gear] * 36.0;
-            let (amount, unit) = if speed >= 1.0e9 {
-                (speed / 1.0e9, "B")
-            } else {
-                (speed / 1.0e6, "M")
-            };
-            let name = SPEED_NAMES[self.gear];
-            format!("{name} · {amount} {unit} ly/s")
-        }
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) const fn max_gear() -> usize {
+        SPEED_SCALES.len() - 1
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn speed_label(&self) -> String {
+        let speed = SPEED_SCALES[self.gear] * 36.0;
+        let (amount, unit) = if speed >= 1.0e9 {
+            (speed / 1.0e9, "B")
+        } else {
+            (speed / 1.0e6, "M")
+        };
+        let name = SPEED_NAMES[self.gear];
+        format!("{name} · {amount} {unit} ly/s")
+    }
+
     pub(crate) fn relative_speed_label(&self) -> String {
         let name = SPEED_NAMES[self.gear];
         let percent = 100.0 * self.manual_speed_ratio();
@@ -198,12 +183,26 @@ impl Journey {
         self.style = RouteStyle::ALL[(self.style as usize + 1) % RouteStyle::ALL.len()];
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn select_style(&mut self, index: usize) {
+        if let Some(&style) = RouteStyle::ALL.get(index) {
+            self.style = style;
+        }
+    }
+
     pub(crate) fn view_angle(&self) -> CameraAngle {
         self.view_angle
     }
 
     pub(crate) fn cycle_view_angle(&mut self) {
         self.view_angle = CameraAngle::ALL[(self.view_angle as usize + 1) % CameraAngle::ALL.len()];
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn select_view_angle(&mut self, index: usize) {
+        if let Some(&view_angle) = CameraAngle::ALL.get(index) {
+            self.view_angle = view_angle;
+        }
     }
 
     pub(crate) fn reseed(&mut self, seed: u64) {

@@ -6,14 +6,26 @@ let height = 0;
 let image;
 let pixelAddress = -1;
 let frameBuffer;
-let elapsed = 0;
 let failed = false;
-let previousJourney;
-let previousGear;
+let previousControls;
 let presentedWidth;
 let presentedHeight;
 
 const DRAW_ERROR = "The universe stopped rendering.";
+const requests = new Map([
+  ["presets", 0], ["validate", 1], ["validate-recipe", 2], ["variants", 3],
+  ["preview", 4], ["use-field", 5], ["built-in-field", 6], ["new-universe", 6],
+  ["capture-begin", 7], ["capture-step", 8], ["capture-end", 9], ["author", 10],
+  ["place", 12], ["clear-placement", 13],
+]);
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+function currentSeed() {
+  const [low, high] = crypto.getRandomValues(new Uint32Array(2));
+  const salt = BigInt(Date.now()) ^ (BigInt(high) << 32n) ^ BigInt(low);
+  return salt.toString(16).padStart(16, "0");
+}
 
 function resize(nextWidth, nextHeight) {
   if (width === nextWidth && height === nextHeight) return true;
@@ -27,10 +39,15 @@ function resize(nextWidth, nextHeight) {
 function reportControls() {
   const journey = engine.pixshell_journey_active() === 1;
   const gear = engine.pixshell_speed_gear();
-  if (journey !== previousJourney || gear !== previousGear) {
-    previousJourney = journey;
-    previousGear = gear;
-    postMessage({type: "controls", journey, gear});
+  const route = engine.pixshell_route();
+  const angle = engine.pixshell_angle();
+  const seed = [engine.pixshell_seed_high(), engine.pixshell_seed_low()]
+    .map(word => (word >>> 0).toString(16).padStart(8, "0")).join("");
+  const controls = {journey, gear, route, angle, seed};
+  if (!previousControls || Object.keys(controls).some(key => controls[key] !== previousControls[key])) {
+    previousControls = controls;
+    const labels = engineRequest(11, null);
+    postMessage({type: "controls", ...controls, ...labels});
   }
 }
 
@@ -44,8 +61,7 @@ function draw({seconds, width: nextWidth, height: nextHeight, buffer}) {
     rejectSize();
     return;
   }
-  elapsed += seconds;
-  if (engine.pixshell_draw(seconds, elapsed) !== 1) {
+  if (engine.pixshell_draw(seconds) !== 1) {
     if (!changingSize) throw new Error(DRAW_ERROR);
     rejectSize();
     return;
@@ -90,8 +106,8 @@ async function initialize(message) {
   if (!response.ok) throw new Error("The PixShell engine file could not be loaded.");
   const {instance} = await WebAssembly.instantiate(await response.arrayBuffer(), {});
   const loaded = instance.exports;
-  const seed = crypto.getRandomValues(new Uint32Array(2));
-  if (loaded.pixshell_init(seed[0], seed[1]) !== 1) {
+  const seed = currentSeed();
+  if (loaded.pixshell_init(parseInt(seed.slice(8), 16), parseInt(seed.slice(0, 8), 16)) !== 1) {
     throw new Error("The browser did not initialize the universe.");
   }
   if (message.reducedMotion && loaded.pixshell_journey_active() === 1) {
@@ -100,6 +116,61 @@ async function initialize(message) {
   engine = loaded;
   reportControls();
   postMessage({type: "initialized"});
+}
+
+function studioRequest({id, command, payload}) {
+  try {
+    if (command === "park") {
+      engine.pixshell_park(payload?.parked ? 1 : 0);
+      postMessage({type: "studio-result", id, result: null});
+      return;
+    }
+    if (command === "screenshot") {
+      if (presentedWidth === undefined) throw new Error("Wait for the first universe frame.");
+      const buffer = copyPixels(engine.pixshell_pixels(), presentedWidth, presentedHeight);
+      postMessage({
+        type: "studio-result", id,
+        result: {width: presentedWidth, height: presentedHeight, buffer},
+      }, [buffer]);
+      return;
+    }
+    const operation = requests.get(command);
+    if (operation === undefined) throw new Error("The requested Studio command is unsupported.");
+    if (command === "use-field" || command === "built-in-field" || command === "new-universe") {
+      payload = {...payload, seed: payload?.seed ?? currentSeed()};
+    }
+    const result = engineRequest(operation, payload);
+    const transfers = [];
+    if (command === "preview" || command === "capture-step") {
+      const pixels = command === "preview" ? engine.pixshell_studio_pixels() : engine.pixshell_capture_pixels();
+      result.buffer = copyPixels(pixels, result.width, result.height);
+      transfers.push(result.buffer);
+    }
+    postMessage({type: "studio-result", id, result}, transfers);
+    reportControls();
+  } catch (error) {
+    postMessage({type: "studio-result", id, error: error instanceof Error ? error.message : "The Studio request did not complete."});
+  }
+}
+
+function engineRequest(operation, payload) {
+  const bytes = textEncoder.encode(JSON.stringify(payload ?? null));
+  const address = engine.pixshell_request_buffer(bytes.length) >>> 0;
+  if (!address) throw new Error("The Studio request exceeds the available memory.");
+  new Uint8Array(engine.memory.buffer, address, bytes.length).set(bytes);
+  const ok = engine.pixshell_request(operation) === 1;
+  const raw = new Uint8Array(
+    engine.memory.buffer,
+    engine.pixshell_reply() >>> 0,
+    engine.pixshell_reply_length() >>> 0,
+  );
+  const result = JSON.parse(textDecoder.decode(raw));
+  if (!ok) throw new Error(result);
+  return result;
+}
+
+function copyPixels(address, width, height) {
+  return new Uint8Array(engine.memory.buffer, address >>> 0, width * height * 4).slice().buffer;
 }
 
 addEventListener("message", async ({data}) => {
@@ -121,6 +192,18 @@ addEventListener("message", async ({data}) => {
         case "command":
           engine.pixshell_command(data.command);
           reportControls();
+          break;
+        case "travel-profile":
+          if (data.profile === "route" || data.profile === "angle") {
+            engine.pixshell_travel_profile(data.profile === "route" ? 0 : 1, data.index);
+            reportControls();
+          }
+          break;
+        case "park":
+          engine.pixshell_park(data.active ? 1 : 0);
+          break;
+        case "studio":
+          studioRequest(data);
           break;
       }
     }

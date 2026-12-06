@@ -1,5 +1,6 @@
 //! Native flight through one imported formation library.
 
+#[path = "formation_field/expansion.rs"]
 mod expansion;
 
 use std::collections::HashSet;
@@ -10,9 +11,9 @@ use pixshell_formation::{DeepField, Family, Profile, Recipe, SUPPORTED_FAMILIES,
 
 use crate::astronomy::HALF_VERTICAL_FOV;
 use crate::camera::{Camera, SECTOR_SIZE, View, cross, dot};
-use crate::deep_field::{Placement, Preview, render_revision};
 use crate::encounter::Encounter;
 use crate::formation::surface_code;
+use crate::formation_projection::{Placement, Preview, render_revision};
 use crate::optics::append_diffraction;
 use crate::render::{ProjectedStar, stabilize_compact_emitters, volume_basis};
 use expansion::Expansion;
@@ -229,11 +230,16 @@ struct Cached {
 type BakeResult = (Key, Result<Arc<Volume>, String>);
 
 struct Baker {
+    #[cfg(not(target_arch = "wasm32"))]
     jobs: mpsc::SyncSender<(Key, Recipe)>,
+    #[cfg(not(target_arch = "wasm32"))]
     completed: mpsc::Receiver<BakeResult>,
+    #[cfg(target_arch = "wasm32")]
+    requested: Option<(Key, Recipe)>,
 }
 
 impl Baker {
+    #[cfg(not(target_arch = "wasm32"))]
     fn new() -> Result<Self, String> {
         let (jobs, requested) = mpsc::sync_channel::<(Key, Recipe)>(1);
         let (finished, completed) = mpsc::sync_channel(1);
@@ -241,13 +247,7 @@ impl Baker {
             .name("Flight formation preparation".into())
             .spawn(move || {
                 while let Ok((key, recipe)) = requested.recv() {
-                    let result = compile(&recipe)
-                        .map_err(|error| error.to_string())
-                        .and_then(|formation| {
-                            Volume::build(&formation, GRID).map_err(|error| error.to_string())
-                        })
-                        .map(Arc::new)
-                        .map_err(|error| format!("Could not prepare {}: {error}", recipe.id));
+                    let result = Self::bake(&recipe);
                     if finished.send((key, result)).is_err() {
                         break;
                     }
@@ -255,6 +255,51 @@ impl Baker {
             })
             .map_err(|error| format!("Could not start formation preparation: {error}"))?;
         Ok(Self { jobs, completed })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn new() -> Result<Self, String> {
+        Ok(Self { requested: None })
+    }
+
+    fn bake(recipe: &Recipe) -> Result<Arc<Volume>, String> {
+        compile(recipe)
+            .map_err(|error| error.to_string())
+            .and_then(|formation| {
+                Volume::build(&formation, GRID).map_err(|error| error.to_string())
+            })
+            .map(Arc::new)
+            .map_err(|error| format!("Could not prepare {}: {error}", recipe.id))
+    }
+
+    fn submit(&mut self, job: (Key, Recipe)) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.jobs.try_send(job).is_ok()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            debug_assert!(self.requested.is_none());
+            self.requested = Some(job);
+            true
+        }
+    }
+
+    fn completed(&mut self) -> Result<Option<BakeResult>, mpsc::TryRecvError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        match self.completed.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            result => result.map(Some),
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            // The browser already prepares volumes on its rendering worker.
+            // Bound preparation to one requested formation per update.
+            Ok(self
+                .requested
+                .take()
+                .map(|(key, recipe)| (key, Self::bake(&recipe))))
+        }
     }
 }
 
@@ -459,7 +504,7 @@ impl FormationField {
 
     fn queue_preparation(&mut self, observer: Anchor, preload: impl IntoIterator<Item = Key>) {
         if self.pending.is_none()
-            && let Some(baker) = &self.baker
+            && self.baker.is_some()
             && let Some(index) = self
                 .visible
                 .iter()
@@ -468,7 +513,13 @@ impl FormationField {
                 .find(|&key| !self.failed.contains(&key) && !self.cached(key))
             && let Some(source) = self.source(index, observer)
         {
-            if baker.jobs.try_send((index, source.recipe.clone())).is_ok() {
+            let recipe = source.recipe.clone();
+            if self
+                .baker
+                .as_mut()
+                .expect("checked baker")
+                .submit((index, recipe))
+            {
                 self.pending = Some(index);
             } else {
                 self.baker = None;
@@ -668,13 +719,13 @@ impl FormationField {
     }
 
     fn collect(&mut self, observer: Anchor) {
-        let Some(baker) = &self.baker else {
+        let Some(baker) = &mut self.baker else {
             return;
         };
-        let (key, result) = match baker.completed.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
+        let (key, result) = match baker.completed() {
+            Ok(Some(result)) => result,
+            Ok(None) => return,
+            Err(_) => {
                 self.pending = None;
                 self.baker = None;
                 self.error = Some("Formation preparation stopped.".into());

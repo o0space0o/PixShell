@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) use pixshell_formation::volume::formation_guides;
 use pixshell_formation::volume::{Channels, View, Volume};
 use pixshell_formation::{
     DeepField, Recipe, SUPPORTED_FAMILIES, author::Plan, batch::Batch, compile, curated,
@@ -513,41 +514,6 @@ fn write_baseline(
     png.write_image_data(rgba)?;
     png.finish()?;
     Ok(())
-}
-
-pub(crate) fn formation_guides(
-    model: &pixshell_formation::Formation,
-    skeleton: bool,
-    bounds: bool,
-    mut point: impl FnMut([f32; 3], [f32; 3]),
-) {
-    if skeleton {
-        for arm in 0..model.arm_count() {
-            for step in 0..=96 {
-                if let Some(position) = model.arm_point(arm, step as f32 / 96.0) {
-                    point(position, [0.72, 0.54, 0.28]);
-                }
-            }
-        }
-        for star in model.stars() {
-            point(star.position, [0.48, 0.62, 0.78]);
-        }
-    }
-    if bounds || (skeleton && model.arm_count() == 0 && model.star_count() == 0) {
-        for axis in 0..3 {
-            for first in [-1.0, 1.0] {
-                for second in [-1.0, 1.0] {
-                    for step in 0..=24 {
-                        let mut position = [0.0; 3];
-                        position[axis] = -1.0 + step as f32 / 12.0;
-                        position[(axis + 1) % 3] = first;
-                        position[(axis + 2) % 3] = second;
-                        point(position, [0.17, 0.30, 0.44]);
-                    }
-                }
-            }
-        }
-    }
 }
 
 fn create(path: &Path) -> std::io::Result<BufWriter<File>> {

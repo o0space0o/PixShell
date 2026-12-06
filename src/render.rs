@@ -128,7 +128,6 @@ pub struct SoftwareRaster {
     srgb: SrgbEncoder,
 }
 
-#[cfg(windows)]
 pub(crate) struct StudioSky {
     size: [usize; 2],
     linear: Vec<[f32; 3]>,
@@ -138,7 +137,6 @@ pub(crate) struct StudioSky {
 
 // Nine samples of a normalized binomial kernel. Each pass operates on the
 // parked linear HDR image, before the studio maps it to display brightness.
-#[cfg(windows)]
 const STUDIO_BLUR_WEIGHTS: [f32; 9] = [
     1.0 / 256.0,
     8.0 / 256.0,
@@ -151,7 +149,6 @@ const STUDIO_BLUR_WEIGHTS: [f32; 9] = [
     1.0 / 256.0,
 ];
 
-#[cfg(windows)]
 fn blur_studio_sky(size: [usize; 2], linear: &mut [[f32; 3]]) -> Result<(), TryReserveError> {
     let mut scratch = Vec::new();
     scratch.try_reserve_exact(linear.len())?;
@@ -161,7 +158,6 @@ fn blur_studio_sky(size: [usize; 2], linear: &mut [[f32; 3]]) -> Result<(), TryR
     Ok(())
 }
 
-#[cfg(windows)]
 fn studio_blur_pass<const HORIZONTAL: bool>(
     [width, height]: [usize; 2],
     input: &[[f32; 3]],
@@ -188,7 +184,7 @@ fn studio_blur_pass<const HORIZONTAL: bool>(
             }
         }
     };
-    if output.len() >= 256 * 256 {
+    if !cfg!(target_arch = "wasm32") && output.len() >= 256 * 256 {
         let workers = std::thread::available_parallelism()
             .map_or(1, usize::from)
             .min(8);
@@ -204,7 +200,6 @@ fn studio_blur_pass<const HORIZONTAL: bool>(
     }
 }
 
-#[cfg(windows)]
 impl StudioSky {
     pub(crate) fn new(size: [u32; 2], stars: &[ProjectedStar]) -> Result<Self, TryReserveError> {
         Self::capture(size, |raster, width, height| {
@@ -215,7 +210,7 @@ impl StudioSky {
     pub(crate) fn from_field(
         size: [u32; 2],
         stars: &[ProjectedStar],
-        layers: &[crate::deep_field::FieldLayer<'_>],
+        layers: &[crate::formation_projection::FieldLayer<'_>],
     ) -> Result<Self, TryReserveError> {
         Self::capture(size, |raster, width, height| {
             raster.accumulate_field(width, height, stars, layers)
@@ -263,7 +258,7 @@ impl StudioSky {
                 }
             }
         };
-        if count >= 1024 * 768 {
+        if !cfg!(target_arch = "wasm32") && count >= 1024 * 768 {
             let workers = std::thread::available_parallelism()
                 .map_or(1, usize::from)
                 .min(8);
@@ -317,7 +312,6 @@ impl StudioSky {
     }
 }
 
-#[cfg(windows)]
 #[derive(Clone, Copy)]
 struct SkySampleAxis {
     first: usize,
@@ -325,7 +319,6 @@ struct SkySampleAxis {
     weight: f32,
 }
 
-#[cfg(windows)]
 impl SkySampleAxis {
     fn new(coordinate: usize, scale: f32, extent: usize) -> Self {
         let last = extent - 1;
@@ -357,13 +350,12 @@ impl SoftwareRaster {
         )
     }
 
-    #[cfg(windows)]
     pub(crate) fn draw_with_formation(
         &mut self,
         size: [u32; 2],
         stars: &[ProjectedStar],
         sky_count: usize,
-        formation: Option<&crate::deep_field::Preview<'_>>,
+        formation: Option<&crate::formation_projection::Preview<'_>>,
         pixels: &mut [u32],
     ) -> Result<(), TryReserveError> {
         let Some(formation) = formation else {
@@ -382,12 +374,11 @@ impl SoftwareRaster {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn draw_with_field(
         &mut self,
         size: [u32; 2],
         stars: &[ProjectedStar],
-        layers: &[crate::deep_field::FieldLayer<'_>],
+        layers: &[crate::formation_projection::FieldLayer<'_>],
         pixels: &mut [u32],
     ) -> Result<(), TryReserveError> {
         self.draw_layers(size, stars, pixels, |raster, width, height, stars| {
@@ -395,13 +386,12 @@ impl SoftwareRaster {
         })
     }
 
-    #[cfg(windows)]
     fn accumulate_field(
         &mut self,
         width: usize,
         height: usize,
         stars: &[ProjectedStar],
-        layers: &[crate::deep_field::FieldLayer<'_>],
+        layers: &[crate::formation_projection::FieldLayer<'_>],
     ) -> Result<(), TryReserveError> {
         let mut start = 0;
         for layer in layers {
@@ -420,13 +410,12 @@ impl SoftwareRaster {
         self.accumulate(width, height, &stars[start..])
     }
 
-    #[cfg(windows)]
     pub(crate) fn draw_with_studio_sky(
         &mut self,
         size: [u32; 2],
         sky: &mut StudioSky,
         stars: &[ProjectedStar],
-        formation: Option<&crate::deep_field::Preview<'_>>,
+        formation: Option<&crate::formation_projection::Preview<'_>>,
         viewport: [u32; 4],
         pixels: &mut [u32],
     ) -> Result<(), TryReserveError> {
@@ -518,12 +507,11 @@ impl SoftwareRaster {
         }
     }
 
-    #[cfg(windows)]
     fn accumulate_formation(
         &mut self,
         width: usize,
         [left, top, right, bottom]: [usize; 4],
-        formation: &crate::deep_field::Preview<'_>,
+        formation: &crate::formation_projection::Preview<'_>,
         backdrop: Option<&StudioSky>,
     ) {
         use pixshell_formation::volume::Channels;
@@ -798,10 +786,9 @@ impl SrgbEncoder {
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     fn authored_field_clears_the_sky_and_applies_occlusion_before_near_particles() {
-        use crate::deep_field::{FieldLayer, Preview};
+        use crate::formation_projection::{FieldLayer, Preview};
         use pixshell_formation::volume::{View, Volume};
         use pixshell_formation::{Recipe, compile};
 
@@ -870,7 +857,6 @@ mod tests {
         assert!(absorbed > 20);
     }
 
-    #[cfg(windows)]
     #[test]
     fn studio_blur_conserves_flux_and_softens_the_impulse_on_both_axes() {
         let [width, height] = [31, 23];
@@ -889,7 +875,6 @@ mod tests {
         assert_eq!(linear[index(5, 0)], [0.0; 3]);
     }
 
-    #[cfg(windows)]
     #[test]
     fn studio_sky_softens_only_the_background_and_preserves_it_in_the_viewport() {
         let low_sky = ProjectedStar::gaussian([1.5, 0.5], [0.10; 2], [0.8, 0.5, 0.2]);
@@ -946,7 +931,6 @@ mod tests {
         assert_eq!(sky.scaled_size, [19, 10]);
     }
 
-    #[cfg(windows)]
     #[test]
     fn opaque_studio_formation_extinguishes_the_visible_cached_sky() {
         use pixshell_formation::volume::{View, Volume};
@@ -972,7 +956,7 @@ mod tests {
         let before = pixels.clone();
         let star = compile(&Recipe::star("transparency-reference", 71)).unwrap();
         let volume = Volume::build(&star, 24).unwrap();
-        let preview = crate::deep_field::Preview {
+        let preview = crate::formation_projection::Preview {
             revision: 1,
             volume: &volume,
             projection: View::default()

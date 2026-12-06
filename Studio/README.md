@@ -1,6 +1,6 @@
 # Formation studio
 
-Open **Universe → Formation studio** in PixShell for Windows to inspect and edit formations. Travel pauses while the studio is open. The softened space view remains visible through the preview, and the formation and particle controls render at the window’s physical resolution. Use **‹ Universe** or **Esc** to return. The preview timeline plays independently while travel is paused.
+Open **Universe → Formation studio** in the installed app, Live PixShell, or on `o0space0o.app`. Travel pauses while the studio is visible. The softened space view remains visible through the transparent preview. Use **‹ Universe** or **Esc** to return. The preview timeline plays independently while travel is paused.
 
 ## Author and inspect
 
@@ -8,7 +8,7 @@ Open **Universe → Formation studio** in PixShell for Windows to inspect and ed
 2. Use **Shape** for structure and seed, **Light** for emission and material settings, and **Motion** for rotation, orbit, fades, and timeline. Use the page arrows when a section contains more parameters. The **Seed** arrows cycle through 16 seeds, and the seed field accepts a hexadecimal value.
 3. Use **View** for camera distance, angles, and orbit framing. The layer selector isolates stars, gas, dust, or the skeleton where the selected formation supports them. **Bounds** shows its extent.
 4. Use **Variants** to set the number of results and adjust shape, light, and motion variation independently. The source recipe and batch seed reproduce a particular batch.
-5. **Export** saves the full editable library. **Place** brings the selected formation into the space view and pauses the journey for inspection. **Baseline** saves the rendered image, recipe, and inspection settings together. Use **Ctrl+F8** for a PNG of the studio view or **Ctrl+F9** for an MP4. The video animates the formation if the preview timeline is playing. Set **Controls** in **Capture** to include the particle interface or export the scene by itself.
+5. **Export** saves the full editable library. **Place** brings the selected formation into the space view and pauses the journey for inspection. **Baseline** saves the rendered image, recipe, and inspection settings together. The installed app saves a folder. The website and Live PixShell download the files in a ZIP archive. Use **Ctrl+F8** for a PNG of the studio view or **Ctrl+F9** for an MP4 when the platform supports H.264 encoding. The video animates the formation if the preview timeline is playing. Set **Controls** in **Capture** to include the particle interface or export the scene by itself.
 
 The current recipe revision uses separate seeded structure, density, and detail passes. Spirals build independent arm ridges, clustered star-forming regions, and dust associated with the arms. Stellar photospheres use an opaque sphere with temperature, limb darkening, granulation, and active regions. Earlier recipes keep their generator revision, and **Upgrade a copy** creates an editable study with the current generator. [Whirlpool Galaxy](https://science.nasa.gov/asset/hubble/out-of-this-whirl-the-whirlpool-galaxy-m51-and-companion-galaxy/) · [NGC 1300](https://science.nasa.gov/asset/hubble/spiral-galaxy-ngc-1300/) · [National Solar Observatory granulation](https://nso.edu/press-release/new-images-released-by-nsfs-inouye-solar-telescope/)
 

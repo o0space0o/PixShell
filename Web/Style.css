@@ -138,7 +138,7 @@ canvas#universe:active { cursor: grabbing; }
   top: var(--navigation-top);
 }
 
-.main-orbit { position: relative; width: calc(200px * var(--interface-scale)); height: calc(204px * var(--interface-scale)); }
+.main-orbit { position: relative; width: calc(228px * var(--interface-scale)); height: calc(228px * var(--interface-scale)); }
 
 .orbit {
   position: absolute;
@@ -164,7 +164,7 @@ canvas#universe:active { cursor: grabbing; }
 .main-orbit-center { width: calc(50px * var(--interface-scale)); height: calc(50px * var(--interface-scale)); top: calc(50% - calc(25px * var(--interface-scale))); left: calc(50% - calc(25px * var(--interface-scale))); color: var(--light); border: 0; }
 .section-button {
   position: absolute;
-  width: calc(62px * var(--interface-scale));
+  width: calc(76px * var(--interface-scale));
   height: calc(52px * var(--interface-scale));
   display: grid;
   justify-items: center;
@@ -176,16 +176,17 @@ canvas#universe:active { cursor: grabbing; }
   color: var(--light);
   background: transparent;
   font-weight: 650;
-  font-size: calc(18px * var(--interface-scale));
+  font-size: calc(16px * var(--interface-scale));
 }
 .section-button:hover, .section-button[aria-expanded="true"] { color: var(--accent); }
 .section-button[aria-expanded="true"]::before { content: ""; position: absolute; top: calc(3px * var(--interface-scale)); left: calc(50% - calc(1px * var(--interface-scale))); border-radius: 50%; width: calc(2px * var(--interface-scale)); height: calc(2px * var(--interface-scale)); background: currentColor; }
-.orbit-guide { left: calc(69px * var(--interface-scale)); top: calc(6px * var(--interface-scale)); }
-.orbit-flight { left: calc(136px * var(--interface-scale)); top: calc(54px * var(--interface-scale)); }
-.orbit-controls, .orbit-display { width: calc(76px * var(--interface-scale)); top: calc(133px * var(--interface-scale)); }
-.orbit-controls { left: calc(103px * var(--interface-scale)); }
-.orbit-display { left: calc(21px * var(--interface-scale)); }
-.orbit-about { left: calc(2px * var(--interface-scale)); top: calc(54px * var(--interface-scale)); }
+.orbit-guide { left: calc(76px * var(--interface-scale)); top: calc(0px * var(--interface-scale)); }
+.orbit-flight { left: calc(144px * var(--interface-scale)); top: calc(52px * var(--interface-scale)); }
+.orbit-universe { left: calc(151px * var(--interface-scale)); top: calc(107px * var(--interface-scale)); }
+.orbit-capture { left: calc(117px * var(--interface-scale)); top: calc(167px * var(--interface-scale)); }
+.orbit-controls { left: calc(35px * var(--interface-scale)); top: calc(167px * var(--interface-scale)); }
+.orbit-display { left: calc(1px * var(--interface-scale)); top: calc(107px * var(--interface-scale)); }
+.orbit-about { left: calc(8px * var(--interface-scale)); top: calc(52px * var(--interface-scale)); }
 
 .particle-icon { display: inline-block; flex: 0 0 auto; position: relative; width: calc(18px * var(--interface-scale)); height: calc(18px * var(--interface-scale)); pointer-events: none; }
 .particle-icon::before, .orbit::before {
@@ -218,8 +219,8 @@ canvas#universe:active { cursor: grabbing; }
 .panel {
   position: fixed;
   top: var(--panel-top);
-  left: calc(223px * var(--interface-scale));
-  width: min(calc(480px * var(--interface-scale)), calc(100vw - calc(239px * var(--interface-scale))));
+  left: calc(252px * var(--interface-scale));
+  width: min(calc(480px * var(--interface-scale)), calc(100vw - calc(268px * var(--interface-scale))));
   max-height: var(--panel-height);
   padding: calc(11px * var(--interface-scale)) calc(20px * var(--interface-scale)) calc(19px * var(--interface-scale));
   overflow: auto;
@@ -242,6 +243,16 @@ canvas#universe:active { cursor: grabbing; }
 .flight-panel { min-height: min(calc(282px * var(--interface-scale)), var(--panel-height)); }
 .flight-readout { display: grid; gap: calc(7px * var(--interface-scale)); margin: calc(20px * var(--interface-scale)) 0; font-size: calc(16px * var(--interface-scale)); }
 .flight-actions, .secondary-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.setting-stack { display: grid; gap: calc(7px * var(--interface-scale)); }
+.setting-stack :is(p, h3) { margin: 0; }
+.setting-stack h3 { margin-top: calc(6px * var(--interface-scale)); }
+.setting-choice { display: flex; justify-content: space-between; align-items: center; gap: 1em; text-align: start; white-space: normal; }
+.setting-choice span:last-child { color: var(--accent); text-align: end; overflow-wrap: anywhere; }
+#travel-notice:empty, #capture-notice:empty, #flight-notice:empty { display: none; }
+.capture-progress { display: flex; gap: 2px; min-height: calc(16px * var(--interface-scale)); align-items: center; }
+.capture-progress span { flex: 1; border-top: 2px dotted var(--edge); }
+.capture-progress span.reached { border-color: var(--accent); }
+.secondary-actions #restore-field, #deep-field-page .secondary-actions button { min-width: 0; overflow-wrap: anywhere; }
 .secondary-actions { margin: calc(8px * var(--interface-scale)) 0 calc(16px * var(--interface-scale)); }
 .secondary-actions a { justify-content: center; }
 .secondary-actions button { min-width: 0; white-space: normal; }
@@ -402,7 +413,7 @@ canvas#universe:active { cursor: grabbing; }
 
 :root[data-interface-layout~="stacked"] {
   --navigation-top: max(calc(60px * var(--interface-scale)), env(safe-area-inset-top));
-  --panel-top: calc(var(--navigation-top) + 211px * var(--interface-scale));
+  --panel-top: calc(var(--navigation-top) + 236px * var(--interface-scale));
 }
 :root[data-interface-layout~="stacked"] .panel {
   left: var(--safe-left);
@@ -419,25 +430,41 @@ canvas#universe:active { cursor: grabbing; }
 :root[data-interface-layout~="compact"] .chrome-button { height: min(52px, calc(48px * var(--interface-scale))); }
 :root[data-interface-layout~="compact"] .navigation { left: max(8px, env(safe-area-inset-left)); right: max(8px, env(safe-area-inset-right)); }
 :root[data-interface-layout~="compact"] .main-orbit {
-  width: min(calc(400px * var(--interface-scale)), 100%);
+  width: min(calc(660px * var(--interface-scale)), 100%);
   height: min(50px, calc(52px * var(--interface-scale)));
   display: flex;
   align-items: center;
 }
 :root[data-interface-layout~="compact"] .main-orbit .orbit { display: none; }
-:root[data-interface-layout~="compact"] .main-orbit-center { position: relative; inset: auto; height: min(50px, calc(50px * var(--interface-scale))); flex: 0 0 44px; }
+:root[data-interface-layout~="compact"] .main-orbit-center { display: none; }
+:root[data-interface-layout~="compact"][data-embedded="true"]:not([data-native-caption]) .main-orbit-center { position: relative; inset: auto; height: min(50px, calc(50px * var(--interface-scale))); display: grid; flex: 0 0 36px; }
 :root[data-interface-layout~="compact"] #orbit-pages { display: flex; flex: 1; min-width: 0; }
 :root[data-interface-layout~="compact"] .section-button {
   position: relative;
   inset: auto;
   flex: 1;
   min-width: 0;
-  font-size: min(18px, 3.9vw, calc(15px * var(--interface-scale)));
+  font-size: min(17px, 3.1vw, calc(15px * var(--interface-scale)));
   height: min(48px, calc(52px * var(--interface-scale)));
   padding: 0;
   gap: 0;
   line-height: 1.1;
   align-content: center;
+}
+:root[data-interface-layout~="compact"][data-interface-layout~="stacked"] {
+  --panel-top: calc(var(--navigation-top) + 91px);
+}
+:root[data-interface-layout~="compact"][data-interface-layout~="stacked"] .main-orbit {
+  height: 84px;
+}
+:root[data-interface-layout~="compact"][data-interface-layout~="stacked"] #orbit-pages {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+:root[data-interface-layout~="compact"][data-interface-layout~="stacked"] .section-button {
+  width: 100%;
+  height: 42px;
+  font-size: min(16px, calc(14px * var(--interface-scale)));
 }
 :root[data-interface-layout~="compact"] .panel {
   left: var(--safe-left);
@@ -603,10 +630,10 @@ canvas#universe:active { cursor: grabbing; }
 @media (pointer: coarse) {
   :root { --pad-clearance: calc(50px * var(--interface-scale)); }
   :root[data-interface-layout~="compact"] { --pad-clearance: min(52px, calc(50px * var(--interface-scale))); }
-  :root[data-interface-layout~="compact"] :is(.tour, .library-panel) {
+    :root[data-interface-layout~="compact"] :is(.tour, .library-panel, .studio-panel) {
     --panel-height: calc(var(--frame-height) - var(--panel-top) - max(6px, env(safe-area-inset-bottom)) - var(--notice-clearance));
   }
-  :root[data-interface-layout~="compact"] :is(.tour, .library-panel):not([hidden]) ~ .pad { display: none; }
+  :root[data-interface-layout~="compact"] :is(.tour, .library-panel, .studio-panel):not([hidden]) ~ .pad { display: none; }
   #pixshell :is(button, a) { -webkit-tap-highlight-color: transparent; }
   #pixshell :is(button:not(:disabled), a):active { color: var(--accent); }
   .pad {

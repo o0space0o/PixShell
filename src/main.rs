@@ -15,6 +15,7 @@ mod encounter;
 mod formation;
 mod formation_commands;
 mod formation_field;
+mod formation_projection;
 mod formation_studio;
 mod galaxy_profile;
 mod galaxy_texture;

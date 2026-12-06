@@ -1,5 +1,9 @@
 import {attachParticleLabels} from "./Particle labels.js";
 import {createShortcuts} from "./Shortcuts.js";
+import {createCapture} from "./Capture.js";
+import {createCaptureView} from "./Capture view.js";
+import {createFormationStudio} from "./Formation studio.js";
+import {createDeepField} from "./Deep field.js";
 
 const byId = (id) => document.getElementById(id);
 const canvas = byId("universe");
@@ -122,6 +126,20 @@ const menuMarks = {
       [[6.1, 10.1], [11.7, 4.9]],
     ],
   },
+  universe: {
+    rings: [[8, 8, 6.7]],
+    strokes: [[[2.2, 8.3], [4.1, 5.2], [6.8, 3.2], [10.1, 2.4], [12.4, 3.8], [12.2, 6.7], [9.9, 9.5], [6.9, 11.6], [3.6, 12.4]]],
+    points: [[8, 8]],
+  },
+  capture: {
+    frame: [1, 4.5, 15, 13.8, 1.4],
+    strokes: [[[4, 4.5], [5.4, 2.3], [10.6, 2.3], [12, 4.5]]],
+    rings: [[8, 9, 2.6]],
+  },
+  studio: {
+    rings: [[8, 8, 2.3]],
+    strokes: [[[8, 1], [14, 4.5], [14, 11.5], [8, 15], [2, 11.5], [2, 4.5], [8, 1]], [[8, 1], [8, 5.7]], [[14, 11.5], [10, 9.1]], [[2, 11.5], [6, 9.1]]],
+  },
   controls: {
     rings: [[4.25, 5.5, 1.7], [11.75, 10.5, 1.7]],
     strokes: [
@@ -167,6 +185,7 @@ const menuMarks = {
 
 const secondaryOrbits = {
   controls: {center: [160, 102], radius: 73, sectors: [[180, 0]]},
+  universe: {center: [160, 102], radius: 78, sectors: [[180, 0]]},
   about: {center: [180, 138], radius: 110, sectors: [[-125, -235], [-55, 55]]},
 };
 const orbitAngles = new WeakMap();
@@ -301,11 +320,11 @@ function paintMark(node, name) {
   };
   if (name === "orbit-arcs" || name === "galaxy") {
     if (name === "orbit-arcs") {
-      const segment = Math.PI * 2 / 5;
-      for (let arc = 0; arc < 5; arc += 1) {
+      const segment = Math.PI * 2 / 7;
+      for (let arc = 0; arc < 7; arc += 1) {
         for (let i = 0; i <= 16; i += 1) {
-          const angle = -.5 * Math.PI + arc * segment + .39 + i / 16 * (segment - .78);
-          point(100 + Math.cos(angle) * 70, 102 + Math.sin(angle) * 70);
+          const angle = -.5 * Math.PI + arc * segment + .25 + i / 16 * (segment - .50);
+          point(114 + Math.cos(angle) * 88, 114 + Math.sin(angle) * 88);
         }
       }
     } else {
@@ -359,17 +378,19 @@ addEventListener("storage", (event) => {
 
 const tips = [
   ["Travel through deep space", "The journey curves through newly generated regions. The guide loops while it is open. Pause it or step through the tour at your own pace."],
-  ["Your navigation", "The circular menu opens Guide, Travel, Controls, Display, and About. Open Travel to start or stop the journey, change speed, or return to your starting position."],
+  ["Your navigation", "The circular menu opens Guide, Travel, Universe, Capture, Controls, Display, and About. Open Travel to start or stop the journey or return to your starting position."],
   ["Move in any direction", "Select the viewport for manual travel. Use W and S to move forward or backward, A and D to move sideways, and E and Q to rise or descend. Steering takes over the journey."],
   ["Look and roll", "Drag the viewport or use the default arrow keys to look. Z and C roll by default. On a touch screen, drag to look and hold the movement arrows to move."],
-  ["Choose your speed", "In Travel, choose Slower or Faster to switch between Survey, Cruise and Deep travel. In manual travel, hold Shift for a boost, R for cruise, or both for long-range travel."],
+  ["Choose your route", "Open Travel → Navigation to change your speed, route style, and camera angle. In manual travel, hold Shift for a boost, R for cruise, or both for long-range travel."],
   ["Pass through the field", "Distant stars fade smoothly as you pass their near limit. Galaxy formations fade before crossing the camera. Select Return home in Travel to reset your position."],
   ["Adjust your view", "Open Display for Interface scale and Render size. Interface scale changes the controls and text. Render size sets the universe resolution. Display also shows the physical viewport and drawn frame."],
   ["View space without controls", "Use the control icon in the title bar or the center of the circular menu to hide the interface while the journey continues. Restore it to resume the guide where you left it."],
   ["Use the guide your way", "Tab reaches the controls. Enter or Space activates a button. Back, Next and Replay let you steer this guide. It loops until you pause or skip it."],
   ["Find information and policies", "About opens a second menu. Project links to Documentation, Community, GitHub, and the Microsoft Store. Policies contains Privacy, Terms, and License. Both groups use rows when space is limited."],
   ["Choose your controls", "Controls opens a second menu for Keyboard and Mouse. Choose Keyboard, select a command, and press its new key. Escape cancels the change. Mouse explains how to steer with a mouse or touch."],
-  ["Explore in your browser", "WebAssembly generates the survey around your view as you travel. The Windows edition preloads its complete finite starting catalog and offers Direct3D acceleration."],
+  ["Create and explore a library", "Open Universe → Formation studio to shape, color, and animate a formation. Save a Deep Field library, then load it into the universe to travel through it."],
+  ["Capture your view", "Use Capture to take a PNG screenshot or generate a silent MP4. Choose whether to include the visible controls, and set video resolution, frame rate, duration, and quality."],
+  ["Get the latest release", "The newest release arrives first at o0space0o.app. Open Live PixShell in the Windows app to use it, or Return to PixShell to use the installed release."],
 ];
 const guideStepMilliseconds = 10_000;
 let tip = 0;
@@ -385,6 +406,7 @@ const tour = byId("tour");
 const flightPanel = byId("flight-panel");
 const libraryPanel = byId("library-panel");
 const libraryScroll = libraryPanel.querySelector(".library-scroll");
+const studioPanel = byId("studio-panel");
 const hub = byId("toggle-menu");
 const timeline = byId("tour-timeline");
 const guideParts = [byId("tour-progress"), byId("tour-title"), byId("tour-text"), timeline];
@@ -395,6 +417,7 @@ const pageTitles = {
   mouse: "Mouse and touch", documentation: "Documentation", display: "Display", privacy: "PixShell privacy notice",
   terms: "Terms", license: "License",
   store: "Microsoft Store",
+  "travel-settings": "Navigation", universe: "Universe", "deep-field": "Deep field", capture: "Capture",
 };
 let currentPanel = directPage ? libraryPanel : undefined;
 let currentButton = directPage ? byId("open-about") : undefined;
@@ -471,6 +494,7 @@ function showPanel(panel, button, render, focus = button) {
     for (const nav of navButtons) nav.setAttribute("aria-expanded", String(nav === button));
     if (panel) panel.hidden = false;
     if (render) render();
+    updateInspectionVisibility();
     if (!panel && !controlsHidden && !viewportLimited) previousFocus?.focus({preventScroll: true});
   };
   labels.exchange({
@@ -543,6 +567,7 @@ function toggleControls() {
         control.setAttribute("aria-label", hide ? "Show controls" : "Hide controls");
         control.setAttribute("aria-expanded", String(!hide));
       }
+      updateInspectionVisibility();
       paintMark(reveal.querySelector(".particle-icon"), hide ? "controls-hidden" : "controls-visible");
       scheduleTour();
     },
@@ -606,12 +631,16 @@ function showPage(name, button, focus = button) {
 }
 
 byId("open-flight").addEventListener("click", showFlight);
+byId("open-travel-settings").addEventListener("click", () => showPage("travel-settings", byId("open-flight")));
 byId("close-flight").addEventListener("click", closePanel);
 byId("close-library").addEventListener("click", closePanel);
 for (const button of navButtons.filter((button) => button.dataset.menu)) {
   button.addEventListener("click", () => showPage(button.dataset.menu, button));
 }
-byId("library-back").addEventListener("click", () => showPage(currentButton.dataset.menu, currentButton));
+byId("library-back").addEventListener("click", () => {
+  if (currentButton === byId("open-flight")) showFlight();
+  else showPage(currentButton.dataset.menu, currentButton);
+});
 for (const button of libraryPanel.querySelectorAll("[data-page]")) {
   const parent = byId(button.closest("[data-menu-parent]").dataset.menuParent);
   button.addEventListener("click", () => showPage(button.dataset.page, parent));
@@ -651,7 +680,9 @@ if (/^https:\/\/apps\.microsoft\.com\/detail\/[a-z\d]{12}$/i.test(storeListing))
 }
 
 const activeActions = new Map();
-const speeds = ["Survey", "Cruise", "Deep travel"];
+const routeButton = byId("route-style");
+const angleButton = byId("camera-angle");
+const seedButton = byId("copy-field-seed");
 const qualityOptions = {
   balanced: {pixels: 960 * 540, axis: 1920, description: "Limits the frame to 518,400 pixels to improve animation speed."},
   full: {pixels: 1920 * 1080, axis: 3840, description: "Uses up to 2,073,600 pixels, equivalent to 1920 × 1080."},
@@ -693,7 +724,19 @@ let rejectedSize;
 let standardContext;
 let transferBuffer;
 let journeyActive = false;
-let gear = 1;
+let gear = 5;
+let route = 0;
+let angle = 0;
+let maxGear = 8;
+let routeCount = 5;
+let angleCount = 5;
+let speedLabel = "Cruise";
+let routeLabel = "Survey curve";
+let angleLabel = "Forward";
+let worldSeed;
+let studioActive = false;
+let studioFrameNeeded = false;
+let deepFieldActive = false;
 let drag;
 const viewportNotice = byId("viewport-limit");
 const viewportDocument = byId("viewport-document");
@@ -702,6 +745,190 @@ const directParent = directArticle?.parentNode;
 const directNext = directArticle?.nextSibling;
 let directWasHidden;
 let previousViewportFocus;
+
+const requests = new Map();
+let requestId = 0;
+
+function engineRequest(command, payload = {}, transfer = [], signal) {
+  return new Promise((resolve, reject) => {
+    if (!ready || !worker) {
+      reject(new Error("The PixShell engine is unavailable."));
+      return;
+    }
+    signal?.throwIfAborted();
+    const id = ++requestId;
+    function finish(error, result) {
+      requests.delete(id);
+      signal?.removeEventListener("abort", cancel);
+      if (error) reject(error);
+      else resolve(result);
+    }
+    function cancel() {
+      finish(signal.reason ?? new DOMException("Capture cancelled.", "AbortError"));
+    }
+    requests.set(id, finish);
+    signal?.addEventListener("abort", cancel, {once: true});
+    try {
+      worker.postMessage({type: "studio", id, command, payload}, transfer);
+    } catch (error) {
+      finish(error);
+    }
+  });
+}
+
+function acceptEngineResult({id, error, result}) {
+  requests.get(id)?.(error ? new Error(error) : undefined, result);
+}
+
+function showUniverse() {
+  showPage("universe", byId("open-universe"));
+}
+
+const studio = createFormationStudio({
+  panel: studioPanel,
+  request: engineRequest,
+  currentSeed: () => worldSeed,
+  onClose: showUniverse,
+  onUseField(result) {
+    setField(result);
+    deepField.setLibrary(studio.currentLibrary());
+    showFlight();
+  },
+  onNewUniverse(result) {
+    setField(result);
+    showFlight();
+  },
+  onPlace() {
+    deepField.setPlaced(true);
+    byId("flight-notice").textContent = "Formation placed beside your route.";
+    showFlight();
+  },
+  onClearPlacement() {
+    deepField.setPlaced(false);
+  },
+});
+
+const deepFieldPage = byId("deep-field-page");
+const deepField = createDeepField({
+  panel: deepFieldPage,
+  request: engineRequest,
+  onUseField(result, openTravel) {
+    setField(result);
+    if (openTravel) showFlight();
+  },
+  onPlace() {
+    studio.setPlaced(true);
+    byId("flight-notice").textContent = "Formation placed beside your route.";
+    showFlight();
+  },
+  onRemove() {
+    studio.clearPlacementState();
+  },
+});
+
+byId("open-studio").addEventListener("click", () => {
+  const action = byId("open-studio");
+  showPanel(studioPanel, byId("open-universe"), () => {
+    byId("studio-title")?.focus({preventScroll: true});
+  }, action);
+});
+
+function setStudioActive(active) {
+  if (studioActive === active) return;
+  studioActive = active;
+  studioFrameNeeded = active;
+  shell.dataset.studioActive = String(active);
+  clearInputs();
+  resetFrameTime();
+  worker?.postMessage({type: "park", active});
+  if (active) studio.show();
+  else studio.hide();
+  scheduleFrame();
+}
+
+function updateInspectionVisibility() {
+  const visible = !controlsHidden && !viewportLimited;
+  setStudioActive(visible && currentPanel === studioPanel);
+  const showDeepField = visible && currentPanel === libraryPanel && !deepFieldPage.hidden;
+  if (showDeepField === deepFieldActive) return;
+  deepFieldActive = showDeepField;
+  if (showDeepField) deepField.show();
+  else deepField.hide();
+}
+
+function setField(result) {
+  studio.clearPlacementState();
+  deepField.setLoaded(result);
+  const description = result.name != null
+    ? `${result.name} · ${result.count.toLocaleString("en-US")} formations`
+    : "Built-in universe";
+  byId("flight-notice").textContent = description;
+}
+
+function updateFieldControls() {
+  byId("open-studio").disabled = !ready;
+  byId("open-deep-field").disabled = !ready;
+}
+
+const captureOptions = byId("capture-settings");
+const captureProgress = byId("capture-progress");
+const captureJob = byId("capture-job");
+const captureCancel = byId("cancel-capture");
+const captureVideo = byId("export-mp4");
+const captureScreenshot = byId("save-screenshot");
+const progressMarks = Array.from({length: 40}, () => captureProgress.appendChild(document.createElement("span")));
+const captureOptionButtons = [...captureOptions.querySelectorAll("[data-capture-setting]")];
+const captureViews = createCaptureView({
+  viewport: canvas, request: engineRequest, captureOverlay: labels.captureOverlay,
+  studioView: () => studioActive ? studio.captureView() ?? {pending: true} : deepFieldActive ? deepField.captureView() : null,
+});
+let captureReturn;
+const capture = createCapture({...captureViews, update: updateCapture});
+
+function updateCapture(status) {
+  const notice = byId("capture-notice");
+  const message = status.notice || (status.videoAvailable ? "" : "This browser cannot encode H.264 MP4. PNG screenshots are available.");
+  if (notice.textContent !== message) notice.textContent = message;
+  const values = {
+    controls: status.controls ? "Included" : "Space only",
+    duration: status.durationLabel, resolution: status.resolutionLabel,
+    "frame-rate": status.frameRateLabel, quality: status.qualityLabel,
+  };
+  for (const button of captureOptionButtons) {
+    const value = button.querySelector("[data-capture-value]");
+    const label = values[button.dataset.captureSetting];
+    if (value.textContent !== label) value.textContent = label;
+    button.disabled = status.busy;
+  }
+  const focused = document.activeElement;
+  const returning = focused === captureCancel;
+  if (status.busy && !captureOptions.hidden && captureOptions.contains(focused)) captureReturn = focused;
+  captureOptions.hidden = status.busy;
+  captureJob.hidden = !status.busy;
+  captureScreenshot.disabled = !ready;
+  captureVideo.disabled = !ready || !status.videoAvailable;
+  if (status.busy && captureReturn && focused === captureReturn) captureCancel.focus({preventScroll: true});
+  if (!status.busy && captureReturn) {
+    if (returning) captureReturn.focus({preventScroll: true});
+    captureReturn = undefined;
+  }
+  if (status.progress == null) {
+    captureProgress.removeAttribute("aria-valuenow");
+  } else {
+    const percent = Math.floor(status.progress * 100);
+    captureProgress.setAttribute("aria-valuenow", String(percent));
+    progressMarks.forEach((mark, index) => mark.classList.toggle("reached", index < status.progress * progressMarks.length));
+  }
+}
+
+for (const button of captureOptionButtons) {
+  button.addEventListener("click", () => capture.configure(button.dataset.captureSetting));
+}
+captureScreenshot.addEventListener("click", () => capture.requestScreenshot());
+captureVideo.addEventListener("click", () => capture.requestVideo());
+captureCancel.addEventListener("click", () => capture.cancel());
+updateCapture(capture.status());
+updateFieldControls();
 
 const shortcuts = createShortcuts({
   container: byId("shortcut-list"),
@@ -753,6 +980,7 @@ function updateViewportLimit(width, height) {
     // Settle any in-flight menu change before temporarily presenting a document.
     labels.setInterfaceScale(1);
     shell.dataset.viewportLimited = "true";
+    updateInspectionVisibility();
     if (directArticle) {
       directWasHidden = directArticle.hidden;
       directArticle.hidden = false;
@@ -778,6 +1006,7 @@ function updateViewportLimit(width, height) {
   delete shell.dataset.viewportLimited;
   canvas.tabIndex = 0;
   labels.setInterfaceScale(interfaceScale);
+  updateInspectionVisibility();
   if (previousViewportFocus?.getClientRects().length) previousViewportFocus.focus({preventScroll: true});
   previousViewportFocus = null;
   scheduleTour();
@@ -842,7 +1071,8 @@ function scheduleStartupClock() {
 }
 
 function scheduleFrame() {
-  if (engineReady && displaySize && !sameSize(targetSize, rejectedSize) && !document.hidden && !drawing && frameRequest === undefined) {
+  const needsFrame = !studioActive || studioFrameNeeded || !sameSize(targetSize, presentedSize);
+  if (needsFrame && engineReady && displaySize && !sameSize(targetSize, rejectedSize) && !document.hidden && !drawing && frameRequest === undefined) {
     frameRequest = requestAnimationFrame(requestFrame);
   }
 }
@@ -857,7 +1087,8 @@ function requestFrame(time) {
     drawing = false;
     return;
   }
-  const seconds = previousFrameTime === undefined ? 0 : Math.min(1, Math.max(0, (time - previousFrameTime) / 1000));
+  const seconds = studioActive || previousFrameTime === undefined ? 0 : Math.min(1, Math.max(0, (time - previousFrameTime) / 1000));
+  studioFrameNeeded = false;
   previousFrameTime = time;
   const buffer = transferBuffer;
   transferBuffer = undefined;
@@ -930,13 +1161,21 @@ function monitorDisplay() {
 function updateControls() {
   journey.disabled = !ready;
   slower.disabled = !ready || gear === 0;
-  faster.disabled = !ready || gear === speeds.length - 1;
+  faster.disabled = !ready || gear === maxGear;
   reset.disabled = !ready;
+  routeButton.disabled = !ready;
+  angleButton.disabled = !ready;
   for (const pad of document.querySelectorAll("[data-flight]")) pad.disabled = !ready;
+  updateFieldControls();
+  updateCapture(capture.status());
   if (!ready) return;
   state.textContent = journeyActive ? "Journey active" : "Manual travel";
   state.dataset.active = String(journeyActive);
-  byId("gear").textContent = speeds[gear];
+  byId("gear").textContent = speedLabel;
+  byId("route-value").textContent = routeLabel;
+  byId("angle-value").textContent = angleLabel;
+  seedButton.hidden = !worldSeed;
+  byId("travel-seed").textContent = worldSeed ?? "";
   journey.textContent = journeyActive ? "Stop journey" : "Start journey";
 }
 
@@ -983,6 +1222,7 @@ function failure(message) {
   resetFrameTime();
   worker?.terminate();
   worker = undefined;
+  for (const finish of requests.values()) finish(new Error(message));
   drawing = false;
   clearInputs();
   state.textContent = "Unavailable";
@@ -1003,6 +1243,21 @@ function canSteerFrom(element) {
 for (const [command, button] of [journey, slower, faster, reset].entries()) {
   button.addEventListener("click", () => sendCommand(command));
 }
+routeButton.addEventListener("click", () => {
+  if (ready) worker.postMessage({type: "travel-profile", profile: "route", index: (route + 1) % routeCount});
+});
+angleButton.addEventListener("click", () => {
+  if (ready) worker.postMessage({type: "travel-profile", profile: "angle", index: (angle + 1) % angleCount});
+});
+seedButton.addEventListener("click", async () => {
+  const notice = byId("travel-notice");
+  try {
+    await navigator.clipboard.writeText(worldSeed);
+    notice.textContent = "World seed copied.";
+  } catch {
+    notice.textContent = "The browser could not copy the world seed. Select the displayed seed to copy it manually.";
+  }
+});
 for (const button of qualityButtons) {
   button.addEventListener("click", () => {
     rejectedSize = undefined;
@@ -1030,11 +1285,34 @@ document.addEventListener("visibilitychange", () => {
   scheduleTour();
 });
 document.addEventListener("keydown", (event) => {
-  if (viewportLimited || event.isComposing || event.keyCode === 229) return;
-  if ((event.code === "Escape" || event.key === "Escape") && !controlsHidden && currentPanel) {
-    closePanel();
+  if (viewportLimited || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+  if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && ["F8", "F9"].includes(event.code) && ready) {
+    event.preventDefault();
+    if (event.repeat) return;
+    if (capture.status().busy) {
+      if (event.code === "F9") {
+        if (controlsHidden) toggleControls();
+        showPage("capture", byId("open-capture"));
+      }
+    } else if (event.code === "F8") capture.requestScreenshot();
+    else capture.requestVideo();
     return;
   }
+  if ((event.code === "Escape" || event.key === "Escape") && !controlsHidden && currentPanel) {
+    if (studioActive) showUniverse();
+    else closePanel();
+    return;
+  }
+  if (!event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && ["F1", "F2"].includes(event.code)) {
+    event.preventDefault();
+    if (event.repeat) return;
+    if (event.code === "F1") {
+      if (controlsHidden) toggleControls();
+      openTour(true);
+    } else toggleControls();
+    return;
+  }
+  if (studioActive) return;
   if (!ready || !canSteerFrom(event.target) || event.ctrlKey || event.metaKey || event.altKey) return;
   const movement = shortcuts.movement(event.code);
   const command = shortcuts.command(event.code);
@@ -1141,9 +1419,16 @@ try {
           scheduleFrame();
         } else if (data.type === "frame") acceptFrame(data);
         else if (data.type === "size-rejected") rejectFrame(data);
+        else if (data.type === "studio-result") acceptEngineResult(data);
         else if (data.type === "controls") {
           journeyActive = data.journey;
           gear = data.gear;
+          route = data.route;
+          angle = data.angle;
+          ({speedLabel, routeLabel, angleLabel, maxGear} = data);
+          routeCount = data.styleCount ?? routeCount;
+          angleCount = data.angleCount ?? angleCount;
+          worldSeed = data.seed;
           updateControls();
         }
       } catch (error) {

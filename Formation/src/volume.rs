@@ -405,11 +405,26 @@ impl Volume {
     }
 
     /// Write opaque sRGB diagnostics from linear radiance.
-    pub fn render(
+    pub fn render(&self, view: View, size: [u32; 2], rgba: &mut [u8]) -> Result<(), VolumeError> {
+        self.render_image(view, size, rgba, false)
+    }
+
+    /// Encode radiance and extinction for a formation over an existing sky.
+    pub fn render_transparent(
+        &self,
+        view: View,
+        size: [u32; 2],
+        rgba: &mut [u8],
+    ) -> Result<(), VolumeError> {
+        self.render_image(view, size, rgba, true)
+    }
+
+    fn render_image(
         &self,
         view: View,
         [width, height]: [u32; 2],
         rgba: &mut [u8],
+        transparent: bool,
     ) -> Result<(), VolumeError> {
         let width = width as usize;
         let height = height as usize;
@@ -444,10 +459,24 @@ impl Volume {
                     if let Some(points) = &points {
                         points.accumulate([x, y], pixel, &mut color);
                     }
-                    for axis in 0..3 {
-                        rgba[axis] = display_byte(color[axis], view.exposure);
+                    let color = color.map(|channel| display_byte(channel, view.exposure));
+                    if transparent {
+                        let opacity = 1.0 - light.transmission.iter().sum::<f32>() / 3.0;
+                        let extinction = (255.0 * opacity.clamp(0.0, 1.0)).round() as u8;
+                        let alpha = extinction.max(color.into_iter().max().unwrap_or(0));
+                        for (target, channel) in rgba[..3].iter_mut().zip(color) {
+                            *target = if alpha == 0 {
+                                0
+                            } else {
+                                ((255 * u32::from(channel) + u32::from(alpha) / 2)
+                                    / u32::from(alpha)) as u8
+                            };
+                        }
+                        rgba[3] = alpha;
+                    } else {
+                        rgba[..3].copy_from_slice(&color);
+                        rgba[3] = 255;
                     }
-                    rgba[3] = 255;
                 }
             }
         };
@@ -772,6 +801,41 @@ fn parallel_rows<T: Send>(
     }
     debug_assert_eq!(buffer.len(), stride * rows);
     operation(buffer, 0);
+}
+
+pub fn formation_guides(
+    model: &Formation,
+    skeleton: bool,
+    bounds: bool,
+    mut point: impl FnMut([f32; 3], [f32; 3]),
+) {
+    if skeleton {
+        for arm in 0..model.arm_count() {
+            for step in 0..=96 {
+                if let Some(position) = model.arm_point(arm, step as f32 / 96.0) {
+                    point(position, [0.72, 0.54, 0.28]);
+                }
+            }
+        }
+        for star in model.stars() {
+            point(star.position, [0.48, 0.62, 0.78]);
+        }
+    }
+    if bounds || (skeleton && model.arm_count() == 0 && model.star_count() == 0) {
+        for axis in 0..3 {
+            for first in [-1.0, 1.0] {
+                for second in [-1.0, 1.0] {
+                    for step in 0..=24 {
+                        let mut position = [0.0; 3];
+                        position[axis] = -1.0 + step as f32 / 12.0;
+                        position[(axis + 1) % 3] = first;
+                        position[(axis + 2) % 3] = second;
+                        point(position, [0.17, 0.30, 0.44]);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

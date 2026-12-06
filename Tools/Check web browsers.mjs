@@ -99,7 +99,7 @@ async function checkPrimaryNavigation(page) {
       return {text: text.textContent, left, top, right, bottom, label: {left: label.left, right: label.right}, width: innerWidth};
     }),
   );
-  assert.deepEqual(links.map(({text}) => text), ["Guide", "Travel", "Controls", "Display", "About"]);
+  assert.deepEqual(links.map(({text}) => text), ["Guide", "Travel", "Universe", "Capture", "Controls", "Display", "About"]);
   for (const [index, item] of links.entries()) {
     assert.ok(item.left >= -1 && item.right <= item.width + 1, JSON.stringify(item));
     assert.ok(item.label.left >= item.left - 1 && item.label.right <= item.right + 1, `Clipped ${item.text} label`);
@@ -521,7 +521,7 @@ async function minimumViewportFlow(browser, origin, unavailableOrigin) {
     await page.locator("#tour").waitFor();
     await page.locator("#pause-tour").click();
     await page.locator("#next-tip").click();
-    await page.waitForFunction(() => document.getElementById("tour-progress").textContent === "2 / 12");
+    await page.waitForFunction(() => document.getElementById("tour-progress").textContent === "2 / 14");
     await page.locator("#next-tip").focus();
     await page.setViewportSize({width: 383, height: 360});
     const notice = page.locator("#viewport-limit");
@@ -542,7 +542,7 @@ async function minimumViewportFlow(browser, origin, unavailableOrigin) {
     await page.setViewportSize({width: 384, height: 360});
     await notice.waitFor({state: "hidden"});
     await page.locator("#tour").waitFor();
-    assert.equal(await page.locator("#tour-progress").textContent(), "2 / 12");
+    assert.equal(await page.locator("#tour-progress").textContent(), "2 / 14");
     assert.equal(await page.locator("#pause-tour").textContent(), "Resume");
     assert.equal(await page.locator("#next-tip").evaluate(node => document.activeElement === node), true);
     assert.equal(await page.locator("html").getAttribute("data-interface-scale"), "150");
@@ -552,7 +552,7 @@ async function minimumViewportFlow(browser, origin, unavailableOrigin) {
     assert.match(await notice.textContent(), /Current viewport 384 × 359 CSS pixels/);
     await page.setViewportSize({width: 640, height: 418});
     await page.locator("#tour").waitFor();
-    assert.equal(await page.locator("#tour-progress").textContent(), "2 / 12");
+    assert.equal(await page.locator("#tour-progress").textContent(), "2 / 14");
     await page.setViewportSize({width: 1280, height: 720});
     await checkSize(page, 960, 540);
     await openDisplay(page);
@@ -751,6 +751,158 @@ async function nativeCaptionFlow(browser, origin, unavailableOrigin) {
   }
 }
 
+async function formationStudioFlow(browser, origin) {
+  const context = await browser.newContext({viewport: {width: 1100, height: 720}, reducedMotion: "reduce"});
+  try {
+    const page = await context.newPage();
+    await page.goto(origin);
+    await ready(page);
+    await page.locator("#open-universe").click();
+    await page.locator("#open-studio").click();
+    const studio = page.locator("#studio-panel");
+    await studio.getByRole("heading", {name: "Formation studio", exact: true}).waitFor();
+    assert.equal(await studio.getByText("Travel paused", {exact: true}).count(), 0);
+    await page.waitForFunction(() => document.querySelector("#pixshell").dataset.studioActive === "true");
+    const preview = studio.locator("#studio-preview-image");
+    const previewReady = () => studio.locator("#studio-preview-status").waitFor({state: "hidden", timeout: 45_000});
+    await previewReady();
+    const hasLight = await preview.evaluate((canvas) => {
+      const pixels = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+      return pixels.some((channel, index) => index % 4 === 3 && channel > 30);
+    });
+    assert.ok(hasLight, "The preview draws actual transparent formation pixels");
+    assert.deepEqual(await studio.getByRole("tab").allTextContents(), ["Library", "Shape", "Light", "Motion", "Variants", "View", "Universe"]);
+
+    await studio.getByRole("tab", {name: "Shape"}).click();
+    const armField = studio.getByRole("button", {name: /^Spiral arms,/});
+    await armField.click();
+    const armInput = studio.getByRole("textbox", {name: "Spiral arms"});
+    await armInput.fill("99");
+    await armInput.press("Enter");
+    await page.waitForFunction(() => document.querySelector("#studio-notice").textContent.includes("1–8 arms"));
+    await armInput.fill("5");
+    await armInput.press("Enter");
+    await studio.getByRole("button", {name: "Spiral arms, 5", exact: true}).waitFor();
+    await previewReady();
+
+    await studio.getByRole("button", {name: "Preview layer, Rendered", exact: true}).click();
+    await studio.getByRole("button", {name: "Preview layer, Skeleton", exact: true}).waitFor();
+    await studio.getByRole("button", {name: "Bounds", exact: true}).click();
+    assert.equal(await studio.getByRole("button", {name: "Bounds", exact: true}).getAttribute("aria-pressed"), "true");
+    await studio.getByRole("tab", {name: "Library"}).click();
+    const originalSeed = await studio.getByRole("button", {name: /^Seed,/}).textContent();
+    await studio.getByRole("button", {name: "Next seed study", exact: true}).click();
+    await page.waitForFunction(() => document.querySelector("#studio-notice").textContent.includes("Seed study 2"));
+    assert.notEqual(await studio.getByRole("button", {name: /^Seed,/}).textContent(), originalSeed);
+    await studio.getByRole("button", {name: "Previous seed study", exact: true}).click();
+    await page.waitForFunction(() => document.querySelector("#studio-notice").textContent.includes("Seed study 1"));
+    assert.equal(await studio.getByRole("button", {name: /^Seed,/}).textContent(), originalSeed);
+
+    await studio.getByRole("tab", {name: "Variants"}).click();
+    await studio.getByRole("button", {name: /^Variant count,/}).click();
+    const variantCount = studio.getByRole("textbox", {name: "Variant count", exact: true});
+    await variantCount.fill("2");
+    await variantCount.press("Enter");
+    await studio.getByRole("button", {name: "Generate variants", exact: true}).click();
+    await page.waitForFunction(() => document.querySelector("#studio-notice").textContent === "Added 2 seeded variants.");
+    await previewReady();
+    const baselineEvent = page.waitForEvent("download");
+    await studio.getByRole("button", {name: "Baseline", exact: true}).click();
+    const baseline = await baselineEvent;
+    assert.match(baseline.suggestedFilename(), /-baseline\.zip$/);
+    const baselineFile = {name: baseline.suggestedFilename(), mimeType: "application/zip",
+      buffer: await readFile(await baseline.path())};
+
+    await page.locator("#toggle-controls").click();
+    await page.waitForFunction(() => document.getElementById("pixshell").dataset.studioActive === "false");
+    await page.locator("#toggle-controls").click();
+    await page.waitForFunction(() => document.getElementById("pixshell").dataset.studioActive === "true");
+    assert.equal(await studio.getByRole("tab", {name: "Variants"}).getAttribute("aria-selected"), "true");
+
+    await studio.getByRole("tab", {name: "Library"}).click();
+    const exportEvent = page.waitForEvent("download");
+    await studio.getByRole("button", {name: "Export", exact: true}).click();
+    const exported = await exportEvent;
+    const library = JSON.parse(await readFile(await exported.path(), "utf8"));
+    assert.equal(library.formations.length, 9);
+    assert.equal(library.formations[0].shape.arms, 5);
+    await studio.locator("#studio-file-input").setInputFiles(baselineFile);
+    await page.waitForFunction(() => document.querySelector("#studio-notice").textContent === "Deep field loaded.");
+    assert.match(await studio.locator("#studio-selection").textContent(), /1 of 1/);
+    await previewReady();
+    await page.setViewportSize({width: 640, height: 480});
+    await checkPanelBounds(page, "#studio-panel");
+    await studio.getByRole("button", {name: "Use field", exact: true}).click();
+    await page.getByRole("heading", {name: "Travel", exact: true}).waitFor({timeout: 45_000});
+    const parked = await page.locator("#pixshell").getAttribute("data-studio-active");
+    assert.equal(parked, "false");
+    await page.locator("#open-universe").click();
+    await page.getByRole("button", {name: "Deep field", exact: true}).click();
+    assert.match(await page.locator("#field-summary").textContent(), /Formation baseline · 1 formation/);
+  } finally {
+    await context.close();
+  }
+}
+
+async function deepFieldFlow(browser, origin) {
+  const context = await browser.newContext({viewport: {width: 1080, height: 720}, reducedMotion: "reduce"});
+  try {
+    const page = await context.newPage();
+    await page.goto(origin);
+    await ready(page);
+    const field = page.locator("#deep-field-page");
+    const open = async () => {
+      await page.locator("#open-universe").click();
+      await page.getByRole("button", {name: "Deep field", exact: true}).click();
+      await field.waitFor();
+    };
+    const button = (name) => field.getByRole("button", {name, exact: true});
+    const previewReady = () => field.locator("#field-preview-status").waitFor({state: "hidden", timeout: 45_000});
+    await open();
+    await button("Generate").click();
+    await page.waitForFunction(() => document.getElementById("field-selection").textContent.endsWith("1 of 1"));
+    await previewReady();
+    const pixels = await field.locator("#field-preview-image").evaluate((canvas) => {
+      const {width, height} = canvas;
+      const pixels = canvas.getContext("2d").getImageData(0, 0, width, height).data;
+      return pixels.some((channel, index) => index % 4 === 3 && channel > 30);
+    });
+    assert.ok(pixels, "Deep field draws selected formation pixels");
+    await button("Generate").click();
+    await page.waitForFunction(() => document.getElementById("field-selection").textContent.endsWith("2 of 2"));
+    await button("Previous").click();
+    await page.waitForFunction(() => document.getElementById("field-selection").textContent.endsWith("1 of 2"));
+    await button("Next").click();
+    await page.waitForFunction(() => document.getElementById("field-selection").textContent.endsWith("2 of 2"));
+    await previewReady();
+    await button("Place").click();
+    await page.getByRole("heading", {name: "Travel", exact: true}).waitFor({timeout: 45_000});
+    await open();
+    await button("Remove").click();
+    await page.waitForFunction(() => document.getElementById("field-notice").textContent === "Placement cleared.");
+    assert.ok(await button("Remove").isDisabled());
+
+    const event = page.waitForEvent("download");
+    await button("Export").click();
+    const download = await event;
+    const payload = await readFile(await download.path());
+    const manifest = JSON.parse(payload.toString("utf8"));
+    assert.equal(manifest.formations.length, 2);
+    assert.notEqual(manifest.formations[0].seed, manifest.formations[1].seed);
+    await field.locator("#field-file").setInputFiles({
+      name: download.suggestedFilename(), mimeType: "application/json", buffer: payload,
+    });
+    await page.waitForFunction(() => document.getElementById("field-notice").textContent === "Deep field loaded.");
+    assert.match(await field.locator("#field-summary").textContent(), /My deep field · 2 formations/);
+    await button("Restore built-in universe").click();
+    await page.waitForFunction(() => document.getElementById("field-summary").textContent === "Built-in universe");
+    await button("Use field").click();
+    await page.getByRole("heading", {name: "Travel", exact: true}).waitFor({timeout: 45_000});
+  } finally {
+    await context.close();
+  }
+}
+
 const {server, origin} = await serve();
 const {server: failureServer, origin: unavailableOrigin} = await serve({wasmAvailable: false});
 let failures = 0;
@@ -769,6 +921,8 @@ try {
         ["secondary particle navigation", secondaryNavigation],
         ["short embedded viewport", shortViewportFlow],
         ["native Live PixShell caption", nativeCaptionFlow],
+        ["Formation studio and Deep field", formationStudioFlow],
+        ["Deep field generation and placement", deepFieldFlow],
         ["minimum viewport and recovery", minimumViewportFlow],
         ["standard canvas and high-resolution modes", qualityModes],
         ["saved render budget and storage denial", savedRenderBudget],

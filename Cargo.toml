@@ -5,7 +5,7 @@ resolver = "3"
 
 [package]
 name = "pixshell"
-version = "0.14.1"
+version = "0.15.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A native astronomical particle environment"

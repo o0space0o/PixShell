@@ -7,6 +7,7 @@
   <meta name="description" content="Explore the procedural PixShell universe in your browser.">
   <title>PixShell Web</title>
   <link rel="stylesheet" href="./Style.css">
+  <link rel="stylesheet" href="./Studio style.css">
   <script type="module" src="./App.js"></script>
 </head>
 <body>
@@ -24,7 +25,7 @@
           <span class="particle-icon" data-icon="caption-return" aria-hidden="true"></span>
           <span class="native-return-label" data-particle-text>Return to PixShell</span>
         </button>
-        <button id="toggle-controls" class="quiet chrome-button" type="button" aria-label="Hide controls" aria-expanded="true" aria-controls="flight-navigation tour flight-panel library-panel flight-pad">
+        <button id="toggle-controls" class="quiet chrome-button" type="button" aria-label="Hide controls" aria-expanded="true" aria-controls="flight-navigation tour flight-panel library-panel studio-panel flight-pad">
           <span class="particle-icon" data-icon="controls-visible" aria-hidden="true"></span>
         </button>
         <div id="native-window-controls" class="native-window-controls" role="group" aria-label="Window controls" hidden>
@@ -44,12 +45,14 @@
     <nav class="navigation" id="flight-navigation" aria-label="PixShell navigation">
       <div class="main-orbit">
           <span class="orbit" data-icon="orbit-arcs" aria-hidden="true"></span>
-        <button class="main-orbit-center dock-button" id="toggle-menu" type="button" aria-label="Hide controls" aria-expanded="true" aria-controls="orbit-pages tour flight-panel library-panel flight-pad">
+        <button class="main-orbit-center dock-button" id="toggle-menu" type="button" aria-label="Hide controls" aria-expanded="true" aria-controls="orbit-pages tour flight-panel library-panel studio-panel flight-pad">
           <span class="particle-icon" data-icon="galaxy" aria-hidden="true"></span>
         </button>
         <div id="orbit-pages">
           <button id="open-tour" class="section-button orbit-guide" type="button" aria-controls="tour" aria-expanded="false"><span class="particle-icon" data-icon="guide" aria-hidden="true"></span><span data-particle-text>Guide</span></button>
           <button id="open-flight" class="section-button orbit-flight" type="button" aria-controls="flight-panel" aria-expanded="false"><span class="particle-icon" data-icon="flight" aria-hidden="true"></span><span data-particle-text>Travel</span></button>
+          <button id="open-universe" class="section-button orbit-universe" type="button" data-menu="universe" aria-controls="library-panel" aria-expanded="false"><span class="particle-icon" data-icon="universe" aria-hidden="true"></span><span data-particle-text>Universe</span></button>
+          <button id="open-capture" class="section-button orbit-capture" type="button" data-menu="capture" aria-controls="library-panel" aria-expanded="false"><span class="particle-icon" data-icon="capture" aria-hidden="true"></span><span data-particle-text>Capture</span></button>
           <button id="open-controls" class="section-button orbit-controls" type="button" data-menu="controls" aria-controls="library-panel" aria-expanded="false"><span class="particle-icon" data-icon="controls" aria-hidden="true"></span><span data-particle-text>Controls</span></button>
           <button id="open-display" class="section-button orbit-display" type="button" data-menu="display" aria-controls="library-panel" aria-expanded="false"><span class="particle-icon" data-icon="display" aria-hidden="true"></span><span data-particle-text>Display</span></button>
           <button id="open-about" class="section-button orbit-about" type="button" data-menu="about" aria-controls="library-panel" aria-expanded="false"><span class="particle-icon" data-icon="about" aria-hidden="true"></span><span data-particle-text>About</span></button>
@@ -80,14 +83,13 @@
       </div>
       <div class="flight-readout">
         <div class="state" id="state" role="status" data-particle-text>Preparing the universe</div>
-        <output id="gear" for="slower faster" aria-label="Journey speed" data-particle-text>Cruise</output>
       </div>
       <div class="flight-actions">
-        <button id="slower" class="quiet" type="button" disabled data-particle-text>Slower</button>
-        <button id="faster" class="quiet" type="button" disabled data-particle-text>Faster</button>
         <button id="journey" class="accent" type="button" disabled data-particle-text>Stop journey</button>
         <button id="reset" class="quiet" type="button" disabled data-particle-text>Return home</button>
+        <button id="open-travel-settings" class="quiet" type="button" data-particle-text>Navigation</button>
       </div>
+      <p id="flight-notice" class="shortcut-notice" role="status" data-particle-text></p>
     </section>
 
     <section class="panel library-panel" id="library-panel" aria-labelledby="library-title" hidden>
@@ -96,6 +98,51 @@
         <button class="close panel-close" id="close-library" aria-label="Close information" type="button"><span class="particle-icon" data-icon="close" aria-hidden="true"></span></button>
       </div>
       <div class="library-scroll" tabindex="0" aria-label="Page content">
+        <article id="travel-settings-page" hidden>
+          <div class="setting-stack">
+            <p data-particle-text>Travel speed</p>
+            <output id="gear" for="slower faster" aria-label="Journey speed" data-particle-text>Cruise</output>
+            <div class="flight-actions">
+              <button id="slower" class="quiet" type="button" disabled data-particle-text>Slower</button>
+              <button id="faster" class="quiet" type="button" disabled data-particle-text>Faster</button>
+            </div>
+            <button type="button" class="quiet setting-choice" id="route-style" disabled><span data-particle-text>Route style</span><span id="route-value" data-particle-text>Survey curve</span></button>
+            <button type="button" class="quiet setting-choice" id="camera-angle" disabled><span data-particle-text>Camera angle</span><span id="angle-value" data-particle-text>Forward</span></button>
+            <button type="button" class="quiet setting-choice" id="copy-field-seed" hidden><span data-particle-text>Copy world seed</span><span id="travel-seed" data-particle-text></span></button>
+            <p id="travel-notice" class="shortcut-notice" role="status" data-particle-text></p>
+          </div>
+        </article>
+        <article id="universe-page" hidden>
+          <nav class="secondary-orbit" aria-label="Universe options" data-menu-parent="open-universe" data-orbit="universe">
+            <span class="orbit" data-icon="secondary-arcs" aria-hidden="true"></span>
+            <div class="secondary-orbit-group" data-orbit-group>
+              <div class="secondary-actions">
+                <button type="button" class="quiet orbit-option" id="open-deep-field" data-page="deep-field"><span class="particle-icon" data-icon="universe" aria-hidden="true"></span><span data-particle-text>Deep field</span></button>
+                <button type="button" class="quiet orbit-option" id="open-studio"><span class="particle-icon" data-icon="studio" aria-hidden="true"></span><span data-particle-text>Formation studio</span></button>
+              </div>
+            </div>
+          </nav>
+        </article>
+        <article id="deep-field-page" hidden></article>
+        <article id="capture-page" hidden>
+          <div id="capture-settings" class="setting-stack">
+            <button type="button" class="quiet setting-choice" data-capture-setting="controls"><span data-particle-text>Controls</span><span data-capture-value="controls" data-particle-text>Space only</span></button>
+            <h3 data-particle-text>Video settings</h3>
+            <button type="button" class="quiet setting-choice" data-capture-setting="resolution"><span data-particle-text>Resolution</span><span data-capture-value="resolution" data-particle-text>1080p</span></button>
+            <button type="button" class="quiet setting-choice" data-capture-setting="duration"><span data-particle-text>Duration</span><span data-capture-value="duration" data-particle-text>10 seconds</span></button>
+            <button type="button" class="quiet setting-choice" data-capture-setting="frame-rate"><span data-particle-text>Frame rate</span><span data-capture-value="frame-rate" data-particle-text>30 fps</span></button>
+            <button type="button" class="quiet setting-choice" data-capture-setting="quality"><span data-particle-text>Quality</span><span data-capture-value="quality" data-particle-text>High</span></button>
+            <div class="flight-actions">
+              <button type="button" class="quiet" id="save-screenshot" disabled data-particle-text>Screenshot</button>
+              <button type="button" class="accent" id="export-mp4" disabled data-particle-text>Export MP4</button>
+            </div>
+          </div>
+          <div id="capture-job" class="setting-stack" hidden>
+            <div class="capture-progress" id="capture-progress" role="progressbar" aria-label="Export progress"></div>
+            <button type="button" class="quiet" id="cancel-capture" data-particle-text>Cancel</button>
+          </div>
+          <p id="capture-notice" class="shortcut-notice" role="status" data-particle-text></p>
+        </article>
         <article id="about-page" hidden>
           <p id="edition" data-particle-text>Web edition</p>
           <nav class="secondary-orbit" aria-label="About pages" data-menu-parent="open-about" data-orbit="about">
@@ -164,7 +211,9 @@
           <p data-particle-text>Drag the space viewport to look around. Press and hold a movement arrow to move left, right, forward, or back.</p>
         </article>
         <article id="documentation-page" hidden>
-          <p data-particle-text>Guide explains how to travel. Travel controls the automatic journey and camera reset. Controls opens a second menu for Keyboard and Mouse. About groups Project links and Policies into its own menu. These menus use rows when space is limited.</p>
+          <p data-particle-text>Guide explains how to travel. Open Travel → Navigation for speed, route style, and camera angle. Universe groups Deep field and Formation studio. Controls groups keyboard and mouse options. About contains project links and policies.</p>
+          <p data-particle-text>Capture saves PNG screenshots and silent H.264 MP4 videos. Choose whether to include the visible particle controls. With WebCodecs and an available H.264 encoder, use a duration from 5 to 120 seconds and a resolution up to 4K. Press Ctrl+F8 for a screenshot or Ctrl+F9 for video from the current view.</p>
+          <p data-particle-text>Formation studio pauses travel and softens the space behind its transparent preview. Edit a recipe or create a variation, then save an editable Deep Field library or load it into the universe.</p>
           <p data-particle-text>The camera translates along three axes and rotates in yaw, pitch and roll. Select the viewport before using movement keys. On touch screens, drag to look and hold the movement arrows to move.</p>
           <p data-particle-text>Use the control icon in the title bar or the center of the circular menu to hide or restore the interface during travel.</p>
           <p data-particle-text>Open Display to adjust the size of the interface and the resolution of the universe. The page shows the physical viewport size, the drawn frame size, and the active canvas presentation.</p>
@@ -234,6 +283,8 @@
         <button id="library-back" class="quiet" type="button" hidden data-particle-text>Back to About</button>
       </div>
     </section>
+
+    <section class="panel studio-panel" id="studio-panel" aria-labelledby="studio-title" hidden></section>
 
     <aside class="panel viewport-limit" id="viewport-limit" tabindex="0" aria-labelledby="viewport-limit-title"
         aria-describedby="viewport-required viewport-actual viewport-restore" hidden>

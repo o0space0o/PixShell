@@ -375,16 +375,6 @@ pub(super) fn draw(paint: &mut Paint<'_>, layout: &UiLayout, status: &Status) ->
     )?;
     text(
         paint,
-        [left + width - 198.0, frame.top + 17.0],
-        "Travel paused",
-        96.0,
-        13.0,
-        SECONDARY,
-        false,
-        false,
-    )?;
-    text(
-        paint,
         [left, frame.top + 39.0],
         &status.name,
         width * 0.43,

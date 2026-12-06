@@ -1,5 +1,15 @@
 # PixShell stability audit
 
+## Website and Live PixShell in 0.15.0
+
+The website now opens the same seven main sections as Windows. The browser uses the shared Rust Journey, formation validator, and volume compositor. Formation studio offers transparent previews over the paused space view. Deep field can import, generate, inspect, export, and place formations. Capture saves a PNG or generates a fixed-step MP4 with the visible particle controls if selected.
+
+The 6 December 2026 checks ran on a Windows Dev Kit 2023 with an eight-core ARM64 Snapdragon Compute Platform, Qualcomm Adreno 8cx Gen 3, 32 GiB installed memory (31.41 GiB usable), and Windows 11 Pro build 26300.10075. The connected display runs at 1920 × 1080. The browser used its WebAssembly software renderer, with separate browser H.264 encoding checks. The Windows suite passed 215 tests on native ARM64 and 215 under x64 emulation.
+
+The Edge release suite passed all twelve flows, including compact resizing, the Live caption, Formation studio, Deep field placement, and standard canvas at 4K and 5120 × 1440. A downloaded 1280 × 720 H.264 clip decoded all 120 frames at 24 fps and 5 seconds. Its first frame preserved the Travel controls and the 3:2 viewport framing. In a separate Studio clip the preview reached its authored end pose while the space background stayed parked. The installed 0.14.1 host opened the staged site in real ARM64 WebView2 and downloaded a 1440 × 825 PNG and a second 120-frame, five-second H.264 MP4.
+
+The browser loaded the 992-formation test library. On this device its initial 640 × 360 frames took about 257–370 ms when rendering dense volumes. Native Direct3D and browser software rendering have different performance characteristics. MP4 requires a supported browser H.264 encoder and configuration. PNG remains available when the browser lacks H.264 encoding.
+
 ## Particle lettering and supported sizes in 0.13.4
 
 Browser text uses round particles at every tested pixel density. Denser foreground samples make the glyph strokes continuous at normal viewing size. The tint behind the letters follows the glyph particles, leaving the rest of the sky visible. Display choices use 13 px text at 100% interface scale. The full browser interface requires 384 × 360 CSS pixels. The Windows window normally uses a 640 × 480 minimum client size in logical pixels, subject to the monitor work area.

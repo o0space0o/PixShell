@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
-const wasmPath = new URL(
+const wasmPath = process.argv[2] ?? new URL(
     "./target/wasm32-unknown-unknown/release/pixshell_web.wasm",
     import.meta.url,
 );
@@ -25,10 +25,26 @@ function digest(buffer) {
     return createHash("sha256").update(buffer).digest("hex");
 }
 
+function studio(command, payload) {
+    const bytes = new TextEncoder().encode(JSON.stringify(payload ?? null));
+    const address = engine.pixshell_request_buffer(bytes.length) >>> 0;
+    assert.ok(address);
+    new Uint8Array(engine.memory.buffer, address, bytes.length).set(bytes);
+    const status = engine.pixshell_request(command);
+    const answer = new Uint8Array(
+        engine.memory.buffer,
+        engine.pixshell_reply() >>> 0,
+        engine.pixshell_reply_length() >>> 0,
+    );
+    const result = JSON.parse(new TextDecoder().decode(answer));
+    assert.equal(status, 1, String(result));
+    return result;
+}
+
 assert.equal(engine.pixshell_pixels(), 0);
 assert.equal(engine.pixshell_init(37, 4), 1);
 assert.equal(engine.pixshell_journey_active(), 1);
-assert.equal(engine.pixshell_speed_gear(), 1);
+assert.equal(engine.pixshell_speed_gear(), 5);
 assert.equal(engine.pixshell_resize(width, height), 1);
 assert.equal(engine.pixshell_resize(0, 100), 0);
 assert.equal(engine.pixshell_resize(5120, 5120), 0);
@@ -55,11 +71,11 @@ assert.ok(dark > width * height / 2, "deep field should have a dark background")
 const launchDigest = digest(launch);
 
 engine.pixshell_command(2);
-assert.equal(engine.pixshell_speed_gear(), 2);
-engine.pixshell_command(2);
-assert.equal(engine.pixshell_speed_gear(), 2);
-engine.pixshell_command(1);
-assert.equal(engine.pixshell_speed_gear(), 1);
+assert.equal(engine.pixshell_speed_gear(), 6);
+for (let step = 0; step < 4; step += 1) engine.pixshell_command(2);
+assert.equal(engine.pixshell_speed_gear(), 8);
+for (let step = 0; step < 3; step += 1) engine.pixshell_command(1);
+assert.equal(engine.pixshell_speed_gear(), 5);
 engine.pixshell_key(4, 1);
 engine.pixshell_key(4, 0);
 frame(1 / 60, 1 / 60);
@@ -83,6 +99,31 @@ assert.equal(digest(frame(1 / 120, 0.25)), delayedFrame);
 assert.equal(engine.pixshell_init(37, 5), 1);
 assert.equal(engine.pixshell_resize(width, height), 1);
 assert.notEqual(digest(frame(0, 0)), launchDigest);
+
+engine.pixshell_travel_profile(0, 3);
+engine.pixshell_travel_profile(1, 2);
+assert.match(studio(11).routeLabel, /Diagonal/);
+assert.match(studio(11).angleLabel, /Right/);
+const originalFrame = digest(frame(0, 0));
+studio(7, {width, height});
+studio(8, {seconds: 0.1});
+const capture = new Uint8Array(engine.memory.buffer, engine.pixshell_capture_pixels() >>> 0, width * height * 4);
+assert.notEqual(digest(capture), originalFrame);
+assert.equal(digest(frame(0, 0)), originalFrame);
+studio(9);
+
+const library = studio(0);
+const recipe = library.formations[0];
+const preview = studio(4, {recipe, time: 0, width, height});
+assert.equal(preview.spatialSamples, 96);
+const previewPixels = new Uint8Array(engine.memory.buffer, engine.pixshell_studio_pixels() >>> 0, width * height * 4);
+assert.equal(previewPixels[3], 0);
+assert.ok(previewPixels.some((byte, index) => index % 4 === 3 && byte > 0));
+studio(12, {recipe});
+assert.equal(engine.pixshell_journey_active(), 0);
+assert.notEqual(digest(frame(0, 0)), originalFrame);
+studio(13);
+assert.equal(digest(frame(0, 0)), originalFrame);
 
 console.log("Engine checks passed. %d lit pixels at 320 × 180.", filled);
 for (const [sampleWidth, sampleHeight] of [[960, 540], [1920, 1080], [3840, 2160], [5120, 1440]]) {

@@ -137,7 +137,7 @@ export function attachParticleLabels(canvas) {
     dirty = false;
   }
 
-  function drawLabel(label, amount, center) {
+  function drawLabel(label, amount, center, target = context) {
     const {points, color, emphasis, dotSize} = label;
     const remaining = 1 - amount;
     const openness = remaining * remaining * (3 - 2 * remaining);
@@ -159,27 +159,27 @@ export function attachParticleLabels(canvas) {
           x = center.x + (dx * cos - dy * sin) * reach;
           y = center.y + (dx * sin + dy * cos) * reach;
         }
-        context.moveTo(x + radius, y);
-        context.arc(x, y, radius, 0, Math.PI * 2);
+        target.moveTo(x + radius, y);
+        target.arc(x, y, radius, 0, Math.PI * 2);
       }
     }
     // Occlude the sky only around individual glyph particles, preserving its visibility
     // through the interface while each label keeps contrast over bright formations.
     if (label.shadow !== false) {
-      context.globalAlpha = .94 * fade;
-      context.fillStyle = "#07070a";
-      context.beginPath();
+      target.globalAlpha = .94 * fade;
+      target.fillStyle = "#07070a";
+      target.beginPath();
       for (const batch of points) dotPath(batch, ratio * label.glyphScale * (.57 - .12 * densityProgress));
-      context.fill();
+      target.fill();
     }
 
-    context.fillStyle = color;
+    target.fillStyle = color;
     const faintDot = .64 - .18 * densityProgress;
     for (let level = 0; level < points.length; level += 1) {
-      context.globalAlpha = emphasis * fade * (faintDot + (1 - faintDot) * Math.sqrt(level / 3));
-      context.beginPath();
+      target.globalAlpha = emphasis * fade * (faintDot + (1 - faintDot) * Math.sqrt(level / 3));
+      target.beginPath();
       dotPath(points[level], 0);
-      context.fill();
+      target.fill();
     }
   }
 
@@ -238,10 +238,11 @@ export function attachParticleLabels(canvas) {
     return group.label;
   }
 
-  function snapshot(scopes) {
+  function snapshot(scopes, includeText = true) {
     if (dirty) sample();
-    const dots = labels.filter(({node}) => scopes.some((scope) => scope.contains(node)));
-    const chrome = ".particle-icon, .orbit, .panel, .quiet, .accent, .caption-rule, .tour-timeline span, .state, .section-button[aria-expanded=true]";
+    const dots = includeText ? labels.filter(({node}) => scopes.some((scope) => scope.contains(node))) : [];
+    const standaloneRules = ".caption-rule, .tour-timeline span, .capture-progress span";
+    const chrome = ".particle-icon, .orbit, .panel, .quiet, .accent, .state, .section-button[aria-expanded=true], " + standaloneRules;
     for (const scope of scopes) {
       const nodes = [...scope.querySelectorAll(chrome)];
       if (scope.matches(chrome)) nodes.unshift(scope);
@@ -253,13 +254,31 @@ export function attachParticleLabels(canvas) {
           let shape;
           if (node.matches(".state, .section-button")) shape = captureIndicator(node, rect);
           else if (node.matches(".panel")) shape = captureRule(node, rect, "::before");
-          else if (node.matches(".caption-rule, .tour-timeline span")) shape = captureRule(node, rect);
+          else if (node.matches(standaloneRules)) shape = captureRule(node, rect);
           else shape = captureRule(node, rect, "::after");
           if (shape) dots.push(shape);
         }
       }
     }
     return dots;
+  }
+
+  function captureOverlay() {
+    if (!context || !maskContext || forcedColors.matches) {
+      throw new Error("This browser view cannot capture the particle controls. Choose Space only to continue.");
+    }
+    const rect = canvas.getBoundingClientRect();
+    const capture = document.createElement("canvas");
+    capture.width = Math.round(rect.width * (window.devicePixelRatio || 1));
+    capture.height = Math.round(rect.height * (window.devicePixelRatio || 1));
+    const overlay = capture.getContext("2d");
+    if (!overlay || !capture.width || !capture.height) throw new Error("The interface could not be captured.");
+    const sampleText = dirty && !transition;
+    if (!sampleText && canvas.width && canvas.height) overlay.drawImage(canvas, 0, 0, capture.width, capture.height);
+    for (const glyph of snapshot([document.querySelector("main")], sampleText)) {
+      if (!glyph.node.closest("[data-particle-motion]")) drawLabel(glyph, 0, null, overlay);
+    }
+    return capture;
   }
 
   function schedule() {
@@ -408,7 +427,7 @@ export function attachParticleLabels(canvas) {
   document.fonts?.ready.then(invalidate);
   invalidate();
   return {
-    exchange, invalidate, registerMark: (node, dots) => marks.set(node, dots),
+    exchange, invalidate, captureOverlay, registerMark: (node, dots) => marks.set(node, dots),
     setInterfaceScale(scale) {
       interfaceScale = scale;
       layoutChanged();
