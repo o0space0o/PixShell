@@ -94,7 +94,7 @@ impl Action {
             Self::Journey => ("journey", "Start or stop journey", 0x4a),
             Self::Slower => ("slower", "Slow the journey", MINUS),
             Self::Faster => ("faster", "Speed up the journey", PLUS),
-            Self::Reset => ("reset", "Reset flight", 0x24),
+            Self::Reset => ("reset", "Return home", 0x24),
             Self::Menu => ("menu", "Open or close menu", 0x71),
             Self::Guide => ("guide", "Open the guide", 0x70),
             Self::Exit => ("exit", "Close PixShell", 0x1b),

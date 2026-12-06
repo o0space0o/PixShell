@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::io::Write;
 use std::mem::size_of;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
@@ -21,7 +22,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TME_NONCLIENT,
-    TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
+    TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_ESCAPE, VK_F8, VK_F9, VK_RETURN, VK_SHIFT,
+    VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
@@ -32,6 +34,10 @@ use windows::core::{BOOL, Error, PCWSTR, Result, w};
 
 use crate::accessibility;
 use crate::camera::Camera;
+use crate::capture;
+use crate::deep_field;
+use crate::formation_field::FormationField;
+use crate::formation_studio;
 use crate::interface::{
     CaptionHit, Interface, InterfaceScale, MIN_WINDOW_DIP, UiAction, UiCommand, UiLayout, UiRect,
     UiStatus, caption_hit_after_resize,
@@ -40,7 +46,7 @@ use crate::journey::Journey;
 use crate::motion::Motion;
 use crate::official::{self, Destination, LiveStatus, LiveView, ReleaseCheck};
 use crate::registry::ExecutionMode;
-use crate::render::ProjectedStar;
+use crate::render::{ProjectedStar, SoftwareRaster};
 use crate::shortcuts::{Action, Bindings};
 use crate::sky::{Sky, universe_seed};
 use crate::{cpu, gpu};
@@ -50,6 +56,7 @@ const FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 const MOUSE_RADIANS_PER_COUNT: f64 = 0.002;
 const INTERGALACTIC_SPEED_SCALE: f64 = 100_000.0;
 const LONG_RANGE_SPEED_SCALE: f64 = 10_000_000.0;
+const FIELD_JOURNEY_SPEED_SCALE: f64 = 200_000_000.0;
 const WM_MOUSELEAVE: u32 = 0x02a3;
 const WM_NCMOUSELEAVE: u32 = 0x02a2;
 const REFERENCE_DPI: u32 = 96;
@@ -68,27 +75,45 @@ fn client_area_animations_enabled() -> bool {
     result.is_ok() && enabled.as_bool()
 }
 
-pub fn run(mode: ExecutionMode, start_journey: bool) -> Result<()> {
+pub fn run(
+    mode: ExecutionMode,
+    start_journey: bool,
+    seed: u64,
+    mut studio: formation_studio::Studio,
+    open_studio: bool,
+    initial_field: Option<Arc<pixshell_formation::DeepField>>,
+) -> Result<()> {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
     let _apartment = official::Apartment::new()?;
     let window = Window::create()?;
     let mut renderer = Renderer::new(mode, window.handle)?;
-    let loading_started = Instant::now();
-    let seed = universe_seed();
-    let catalog = Sky::seeded(seed);
-    let (regions, galaxies, catalog_bytes) = catalog.catalog_stats();
-    let _ = writeln!(
-        std::io::stdout().lock(),
-        "Loaded the starting galaxy catalog in {:.2} s ({galaxies} galaxies, {regions} regions, {:.2} GiB).",
-        loading_started.elapsed().as_secs_f64(),
-        catalog_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-    );
     let mut camera = Camera::default();
+    let mut custom_field = initial_field.map(|field| open_formation_field(field, &camera, seed));
+    let mut catalog = custom_field.is_none().then(|| {
+        let loading_started = Instant::now();
+        let catalog = Sky::seeded(seed);
+        let (regions, galaxies, catalog_bytes) = catalog.catalog_stats();
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "Loaded the starting galaxy catalog in {:.2} s ({galaxies} galaxies, {regions} regions, {:.2} GiB).",
+            loading_started.elapsed().as_secs_f64(),
+            catalog_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+        Arc::new(catalog)
+    });
     let mut journey = Journey::new(seed);
     if start_journey {
         journey.toggle(&camera);
     }
     let mut interface = Interface::new();
+    if open_studio || custom_field.is_some() {
+        interface.set_motion_enabled(false);
+        interface.activate(if open_studio {
+            UiAction::OpenStudio
+        } else {
+            UiAction::Flight
+        });
+    }
     interface.set_motion_enabled(client_area_animations_enabled());
     let mut release = ReleaseCheck::start();
     let mut status = UiStatus {
@@ -110,9 +135,15 @@ pub fn run(mode: ExecutionMode, start_journey: bool) -> Result<()> {
     }
     status.bindings = shortcut_rows(&window.state.bindings.borrow());
     let mut live = LiveView::new(window.handle);
+    let mut deep_field = deep_field::Library::default();
+    let mut capture = capture::Controller::default();
+    let mut new_universe: Option<mpsc::Receiver<(u64, Sky)>> = None;
     let mut stars = Vec::new();
+    let mut distant = Vec::new();
     let mut live_stars = Vec::new();
     let mut live_sky_size = None;
+    let mut studio_sky_size = None;
+    let mut studio_was_open = false;
     let mut native_seconds = 0.0;
     let mut last_frame = Instant::now();
     let mut has_frame = false;
@@ -149,12 +180,14 @@ pub fn run(mode: ExecutionMode, start_journey: bool) -> Result<()> {
             interface.set_motion_enabled(client_area_animations_enabled());
         }
         status.release = release.status();
-        window.update_interface(&mut interface, &mut status, &mut live, &mut release);
+        window.update_interface(
+            &mut interface,
+            &mut status,
+            &mut live,
+            &mut release,
+            &mut studio,
+        );
         if !status.live {
-            if has_frame {
-                native_seconds += seconds;
-            }
-            window.state.step_flight(&mut camera, &mut journey, seconds);
             interface.tick(seconds);
             if let Some(command) = interface.take_command() {
                 window.perform_command(
@@ -165,11 +198,176 @@ pub fn run(mode: ExecutionMode, start_journey: bool) -> Result<()> {
                     &mut release,
                 );
             }
+            if let Some(action) = status.deep_field_action.take() {
+                deep_field.perform(action, window.handle, &camera);
+            }
+            if let Some(action) = status.studio_action.take() {
+                if studio.perform(action, window.handle, &mut deep_field, &camera) {
+                    journey.stop();
+                    camera.stop_motion();
+                    window.state.clear_flight_input();
+                }
+            }
+            if let Some(pack) = studio
+                .take_field_request()
+                .or_else(|| deep_field.take_field_request())
+            {
+                camera = Camera::default();
+                let field_seed = universe_seed();
+                journey.reseed(field_seed);
+                window.state.discard_travel_input();
+                deep_field.discard_placement();
+                native_seconds = 0.0;
+                live_sky_size = None;
+                studio_sky_size = None;
+                new_universe = None;
+                custom_field = Some(open_formation_field(pack, &camera, field_seed));
+                catalog = None;
+                live_stars = Vec::new();
+                interface.activate(UiAction::BackToFlight);
+            }
+            if let Some(seed) = studio.take_universe_request() {
+                if new_universe.is_none() {
+                    let (send, receive) = mpsc::sync_channel(1);
+                    match std::thread::Builder::new()
+                        .name("PixShell universe generation".into())
+                        .spawn(move || {
+                            let _ = send.send((seed, Sky::seeded(seed)));
+                        }) {
+                        Ok(_) => new_universe = Some(receive),
+                        Err(error) => studio.show_notice(error.to_string()),
+                    }
+                } else {
+                    studio.show_notice("The requested universe is already building.");
+                }
+            }
+            if let Some(receiver) = &new_universe {
+                match receiver.try_recv() {
+                    Ok((seed, sky)) => {
+                        let flying = journey.is_active();
+                        catalog = Some(Arc::new(sky));
+                        camera = Camera::default();
+                        journey.reseed(seed);
+                        if flying {
+                            journey.toggle(&camera);
+                        }
+                        native_seconds = 0.0;
+                        live_sky_size = None;
+                        studio_sky_size = None;
+                        custom_field = None;
+                        deep_field.discard_placement();
+                        new_universe = None;
+                        studio.show_notice(format!("Universe {seed:016x} is ready."));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        new_universe = None;
+                        studio.show_notice(
+                            "Universe generation stopped. You can continue exploring.",
+                        );
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+        }
+        if let Some(action) = status.capture_action.take() {
+            if status.live && matches!(action, capture::Action::Screenshot | capture::Action::Video)
+            {
+                capture.show_notice("Return to native PixShell to use Capture.");
+            } else {
+                match action {
+                    capture::Action::Screenshot => capture.request_screenshot(window.handle),
+                    capture::Action::Video if capture.busy() => {
+                        interface.activate(UiAction::OpenCapture);
+                    }
+                    capture::Action::Video => capture.request_video(window.handle),
+                    settings => capture.configure(settings),
+                }
+            }
+        }
+        status.capture = capture.status();
+        let studio_visible = !status.live && interface.inspecting_formation_studio();
+        if !studio_visible {
+            studio_sky_size = None;
+        }
+        if !status.live {
+            if !studio_visible
+                && window.state.reset.get()
+                && let Some(field) = &mut custom_field
+            {
+                camera = Camera::default();
+                journey.stop();
+                native_seconds = 0.0;
+                window.state.discard_travel_input();
+                field.reset(&camera);
+            }
+            let loading_field = custom_field.as_ref().is_some_and(|field| !field.ready());
+            let speed_scale = custom_field
+                .as_ref()
+                .map(|field| field.speed_scale(&camera));
+            if has_frame && !studio_visible && !loading_field {
+                native_seconds += seconds;
+            }
+            window.state.update_native_flight(
+                &mut camera,
+                &mut journey,
+                seconds,
+                studio_visible || loading_field,
+                studio_was_open || loading_field,
+                speed_scale,
+            );
+        }
+        studio_was_open = studio_visible;
+        status.deep_field = deep_field.update(
+            if studio_visible { 0.0 } else { seconds },
+            !status.live && interface.inspecting_deep_field(),
+        );
+        status.studio = studio.update(studio_visible, seconds, deep_field.has_placement());
+        if !window
+            .state
+            .studio_editing
+            .replace(studio_visible && status.studio.editing.is_some())
+            && window.state.studio_editing.get()
+        {
+            window.state.clear_flight_input();
         }
         let (width, height) = window.dimensions()?;
         if width != 0 && height != 0 {
+            let size = [width, height];
+            if let Some(field) = &mut custom_field
+                && !status.live
+            {
+                // Studio retains the current field pose while its own timeline continues.
+                field.update(
+                    &camera,
+                    size,
+                    if studio_visible || !field.ready() {
+                        0.0
+                    } else {
+                        seconds
+                    },
+                );
+            }
+            status.field_label = custom_field.as_ref().map(|field| {
+                let (prepared, candidates) = field.progress();
+                if let Some(error) = field.error() {
+                    error.to_owned()
+                } else if !field.ready() {
+                    format!("Preparing field {prepared} / {candidates}")
+                } else {
+                    format!("{} · {} formations", field.name(), field.len())
+                }
+            });
+            status.field_seed = custom_field
+                .as_ref()
+                .map(|field| format!("{:016x}", field.seed()));
             status.journey_active = journey.is_active();
-            status.speed_label = journey.speed_label();
+            status.speed_label = if custom_field.is_some() || !journey.is_active() {
+                journey.relative_speed_label()
+            } else {
+                journey.speed_label()
+            };
+            status.route_label = journey.style().label().into();
+            status.camera_angle_label = journey.view_angle().label().into();
             status.maximized = unsafe { IsZoomed(window.handle) }.as_bool();
             if status.live && status.release.verified() {
                 status.live_failed = false;
@@ -193,9 +391,14 @@ pub fn run(mode: ExecutionMode, start_journey: bool) -> Result<()> {
                 window.state.live_bounds.set(None);
             }
             let native_motion = Motion::new(native_seconds);
-            if status.live {
+            if status.live && custom_field.is_some() {
+                stars.clear();
+            } else if status.live {
                 if live_sky_size != Some([width, height]) {
-                    catalog.project_at(&camera, width, height, &mut live_stars, native_motion);
+                    catalog
+                        .as_ref()
+                        .expect("The default space catalog is available")
+                        .project_at(&camera, width, height, &mut live_stars, native_motion);
                     live_sky_size = Some([width, height]);
                 }
                 // WebView2 owns the area below the native caption once it is ready.
@@ -208,11 +411,139 @@ pub fn run(mode: ExecutionMode, start_journey: bool) -> Result<()> {
                 stars.extend(live_stars.iter().copied().filter(|star| {
                     caption_bottom.is_none_or(|bottom| intersects_caption(star, bottom))
                 }));
+            } else if studio_visible {
+                live_sky_size = None;
+                let ready_count = custom_field.as_ref().map_or(0, |field| field.progress().0);
+                let backdrop_key = ([width, height], ready_count);
+                if studio_sky_size != Some(backdrop_key) {
+                    let size = studio_sky_sample_size([width, height]);
+                    if let Some(field) = &custom_field {
+                        stars.clear();
+                        distant.clear();
+                        field.append_distant(&camera, size, &mut distant);
+                        let previews = field.previews(&camera, size);
+                        let backdrop = field_layers(previews, &distant, &mut stars);
+                        renderer.prepare_studio_field(size, &stars, &backdrop)?;
+                    } else {
+                        catalog
+                            .as_ref()
+                            .expect("The default space catalog is available")
+                            .project_at(&camera, size[0], size[1], &mut stars, native_motion);
+                        renderer.prepare_studio_sky(size, &stars)?;
+                    }
+                    studio_sky_size = Some(backdrop_key);
+                }
+                stars.clear();
+            } else if custom_field.is_some() {
+                stars.clear();
             } else {
                 live_sky_size = None;
-                catalog.project_at(&camera, width, height, &mut stars, native_motion);
+                catalog
+                    .as_ref()
+                    .expect("The default space catalog is available")
+                    .project_at(&camera, width, height, &mut stars, native_motion);
             }
+            let studio_viewport = studio_visible
+                .then(|| layout.formation_studio_viewport())
+                .flatten();
+            let inspecting = studio_viewport
+                .and_then(|rect| studio.preview(rect))
+                .or_else(|| {
+                    custom_field
+                        .is_none()
+                        .then(|| {
+                            layout
+                                .deep_field_panel()
+                                .and_then(|panel| deep_field.preview([width, height], panel.right))
+                        })
+                        .flatten()
+                });
+            let placed = (!status.live && !studio_visible && inspecting.is_none())
+                .then(|| deep_field.placed_preview(&camera, [width, height]))
+                .flatten();
+            let sky_count = if let Some((_, depth)) = &placed {
+                stars.sort_by(|first, second| second.depth.total_cmp(&first.depth));
+                stars.partition_point(|star| star.depth >= *depth)
+            } else {
+                stars.len()
+            };
+            let mut preview = None;
+            let mut layers = Vec::new();
+            let custom_visible = !studio_visible && !status.live && custom_field.is_some();
+            if custom_visible {
+                let field = custom_field.as_ref().unwrap();
+                distant.clear();
+                field.append_distant(&camera, size, &mut distant);
+                let mut previews = field.previews(&camera, size);
+                previews.extend(placed);
+                layers = field_layers(previews, &distant, &mut stars);
+            } else {
+                preview = inspecting
+                    .as_ref()
+                    .or_else(|| placed.as_ref().map(|(preview, _)| preview));
+                if let Some(formation) = preview {
+                    formation.append_stars(&mut stars);
+                }
+            }
+            let scene_particles = stars.len();
+            if let Some(rect) = studio_viewport {
+                studio.draw_guides(rect, &mut stars);
+            }
+            let control_start = stars.len();
             interface.draw(&layout, &status, &mut stars)?;
+            let studio_clip =
+                studio_visible.then(|| studio_viewport.map_or([0; 4], studio_sky_viewport));
+            let custom_layers = custom_visible.then_some(layers.as_slice());
+            if let Some(with_controls) = capture.screenshot_controls() {
+                let count = if with_controls {
+                    stars.len()
+                } else {
+                    scene_particles
+                };
+                let pixels = renderer.capture_frame(
+                    size,
+                    &stars[..count],
+                    sky_count,
+                    preview,
+                    studio_clip,
+                    custom_layers,
+                );
+                capture.save_screenshot(size, pixels);
+            }
+            if let Some(with_controls) = capture.video_controls() {
+                let scene = if studio_visible {
+                    capture::Scene::Studio {
+                        viewport: studio_viewport,
+                        recording: Box::new(studio.recording()),
+                    }
+                } else if let Some(panel) = layout.deep_field_panel()
+                    && inspecting.is_some()
+                    && let Some(preview) = deep_field.recording()
+                {
+                    capture::Scene::DeepField {
+                        panel_right: panel.right,
+                        preview,
+                    }
+                } else {
+                    capture::Scene::Space
+                };
+                let controls = if with_controls {
+                    stars[control_start..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                capture.save_video(capture::Flight {
+                    mode,
+                    camera: camera.clone(),
+                    journey: journey.clone(),
+                    catalog: catalog.clone(),
+                    field: custom_field.as_ref().map(FormationField::capture_copy),
+                    placement: deep_field.capture_placement(),
+                    clock: native_seconds,
+                    viewport: capture::Viewport { size, controls },
+                    scene,
+                });
+            }
             let focus = interface.focused_action(&layout);
             let focus = layout
                 .controls
@@ -227,7 +558,13 @@ pub fn run(mode: ExecutionMode, start_journey: bool) -> Result<()> {
                 })
                 .collect();
             let description = layout.description.clone();
-            renderer.draw(width, height, &stars)?;
+            if let Some(viewport) = studio_clip {
+                renderer.draw_with_studio_sky(width, height, &stars, preview, viewport)?;
+            } else if custom_visible {
+                renderer.draw_with_field(width, height, &stars, &layers)?;
+            } else {
+                renderer.draw(width, height, &stars, sky_count, preview)?;
+            }
             window.state.layout.replace(Some(layout));
             window.state.layout_current.set(true);
             window.state.access.update(
@@ -245,6 +582,46 @@ pub fn run(mode: ExecutionMode, start_journey: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn field_layers<'a>(
+    mut previews: Vec<(deep_field::Preview<'a>, f32)>,
+    distant: &[ProjectedStar],
+    stars: &mut Vec<ProjectedStar>,
+) -> Vec<deep_field::FieldLayer<'a>> {
+    previews.sort_by(|first, second| second.1.total_cmp(&first.1));
+    let mut next = 0;
+    let mut layers = Vec::with_capacity(previews.len());
+    for (preview, depth) in previews {
+        let boundary = next + distant[next..].partition_point(|object| object.depth >= depth);
+        stars.extend_from_slice(&distant[next..boundary]);
+        let start = stars.len();
+        preview.append_stars(stars);
+        layers.push(deep_field::FieldLayer {
+            preview,
+            start,
+            end: stars.len(),
+        });
+        next = boundary;
+    }
+    stars.extend_from_slice(&distant[next..]);
+    layers
+}
+
+fn open_formation_field(
+    library: Arc<pixshell_formation::DeepField>,
+    camera: &Camera,
+    seed: u64,
+) -> FormationField {
+    let field = FormationField::seeded(library, camera, seed);
+    let _ = writeln!(
+        std::io::stdout().lock(),
+        "{} · {} formations · session seed {:016x}",
+        field.name(),
+        field.len(),
+        field.seed()
+    );
+    field
+}
+
 fn intersects_caption(star: &ProjectedStar, bottom: f32) -> bool {
     let extent = if star.surface == 0 {
         star.point_extent(star.radii[1])
@@ -252,6 +629,30 @@ fn intersects_caption(star: &ProjectedStar, bottom: f32) -> bool {
         star.extent()[1]
     };
     star.center[1] - extent < bottom
+}
+
+pub(crate) fn studio_sky_sample_size(size: [u32; 2]) -> [u32; 2] {
+    size.map(|dimension| dimension.div_ceil(2))
+}
+
+pub(crate) fn advance_journey(
+    camera: &mut Camera,
+    journey: &mut Journey,
+    speed_scale: Option<f64>,
+    seconds: f64,
+) {
+    let (heading, rotation, speed) = journey.advance_native(camera, seconds);
+    let speed = speed_scale.map_or(speed, |scale| speed * scale / FIELD_JOURNEY_SPEED_SCALE);
+    camera.step_along(heading, rotation, speed, seconds);
+}
+
+pub(crate) fn studio_sky_viewport(rect: UiRect) -> [u32; 4] {
+    [
+        rect.left.floor() as u32,
+        rect.top.floor() as u32,
+        rect.right.ceil() as u32,
+        rect.bottom.ceil() as u32,
+    ]
 }
 
 fn wait_for_input(milliseconds: u32) -> Result<()> {
@@ -285,10 +686,118 @@ impl Renderer {
         }
     }
 
-    fn draw(&mut self, width: u32, height: u32, stars: &[ProjectedStar]) -> Result<()> {
+    fn prepare_studio_sky(&mut self, size: [u32; 2], stars: &[ProjectedStar]) -> Result<()> {
         match self {
-            Self::Cpu(renderer) => renderer.draw(width, height, stars),
-            Self::Gpu(renderer) => renderer.draw(width, height, stars),
+            Self::Cpu(renderer) => renderer.prepare_studio_sky(size, stars),
+            Self::Gpu(renderer) => renderer.prepare_studio_sky(size, stars),
+        }
+    }
+
+    fn prepare_studio_field(
+        &mut self,
+        size: [u32; 2],
+        stars: &[ProjectedStar],
+        layers: &[deep_field::FieldLayer<'_>],
+    ) -> Result<()> {
+        match self {
+            Self::Cpu(renderer) => renderer.prepare_studio_field(size, stars, layers),
+            Self::Gpu(renderer) => renderer.prepare_studio_field(size, stars, layers),
+        }
+    }
+
+    fn draw_with_field(
+        &mut self,
+        width: u32,
+        height: u32,
+        stars: &[ProjectedStar],
+        layers: &[deep_field::FieldLayer<'_>],
+    ) -> Result<()> {
+        match self {
+            Self::Cpu(renderer) => renderer.draw_with_field(width, height, stars, layers),
+            Self::Gpu(renderer) => renderer.draw_with_field(width, height, stars, layers),
+        }
+    }
+
+    fn draw_with_studio_sky(
+        &mut self,
+        width: u32,
+        height: u32,
+        stars: &[ProjectedStar],
+        preview: Option<&deep_field::Preview<'_>>,
+        viewport: [u32; 4],
+    ) -> Result<()> {
+        match self {
+            Self::Cpu(renderer) => {
+                renderer.draw_with_studio_sky(width, height, stars, preview, viewport)
+            }
+            Self::Gpu(renderer) => {
+                renderer.draw_with_studio_sky(width, height, stars, preview, viewport)
+            }
+        }
+    }
+
+    fn draw(
+        &mut self,
+        width: u32,
+        height: u32,
+        stars: &[ProjectedStar],
+        sky_count: usize,
+        preview: Option<&deep_field::Preview<'_>>,
+    ) -> Result<()> {
+        match self {
+            Self::Cpu(renderer) => {
+                renderer.draw_with_formation(width, height, stars, sky_count, preview)
+            }
+            Self::Gpu(renderer) => {
+                renderer.draw_with_formation(width, height, stars, sky_count, preview)
+            }
+        }
+    }
+
+    fn capture_frame(
+        &mut self,
+        size: [u32; 2],
+        stars: &[ProjectedStar],
+        sky_count: usize,
+        preview: Option<&deep_field::Preview<'_>>,
+        studio_clip: Option<[u32; 4]>,
+        field: Option<&[deep_field::FieldLayer<'_>]>,
+    ) -> std::result::Result<Vec<u32>, String> {
+        let [width, height] = size;
+        match self {
+            Self::Gpu(renderer) => {
+                let pixels = if let Some(viewport) = studio_clip {
+                    renderer.capture_with_studio_sky(width, height, stars, preview, viewport)
+                } else if let Some(layers) = field {
+                    renderer.capture_with_field(width, height, stars, layers)
+                } else if preview.is_some() {
+                    renderer.capture_with_formation(width, height, stars, sky_count, preview)
+                } else {
+                    renderer.capture(width, height, stars)
+                };
+                pixels.map_err(|error| error.to_string())
+            }
+            Self::Cpu(renderer) => {
+                if let Some(viewport) = studio_clip {
+                    return renderer
+                        .capture_with_studio_sky(width, height, stars, preview, viewport)
+                        .map_err(|error| error.to_string());
+                }
+                let mut raster = SoftwareRaster::default();
+                let mut pixels = Vec::new();
+                let count = width as usize * height as usize;
+                pixels
+                    .try_reserve_exact(count)
+                    .map_err(|error| error.to_string())?;
+                pixels.resize(count, 0);
+                let rendered = if let Some(layers) = field {
+                    raster.draw_with_field(size, stars, layers, &mut pixels)
+                } else {
+                    raster.draw_with_formation(size, stars, sky_count, preview, &mut pixels)
+                };
+                rendered.map_err(|error| error.to_string())?;
+                Ok(pixels)
+            }
         }
     }
 }
@@ -393,6 +902,7 @@ impl Window {
         status: &mut UiStatus,
         live: &mut LiveView,
         release: &mut ReleaseCheck,
+        studio: &mut formation_studio::Studio,
     ) {
         interface.set_pointer(self.state.pointer.get());
         let inputs = std::mem::take(&mut *self.state.ui_inputs.borrow_mut());
@@ -408,6 +918,10 @@ impl Window {
                 }
             }
             let action = match input {
+                UiInput::StudioText(character) => {
+                    studio.text_input(character);
+                    continue;
+                }
                 UiInput::Rebind(key) => {
                     if let Some(index) = self.state.rebind.get()
                         && let Some(&action) = Action::ALL.get(index)
@@ -561,16 +1075,29 @@ impl Window {
                 }
             }
             UiCommand::ToggleJourney => self.state.toggle_journey(),
+            UiCommand::DeepField(action) => status.deep_field_action = Some(action),
+            UiCommand::FormationStudio(action) => status.studio_action = Some(action),
+            UiCommand::Capture(action) => status.capture_action = Some(action),
             UiCommand::Slower => self
                 .state
-                .journey_gears
+                .journey_settings
                 .borrow_mut()
-                .push(JourneyGear::Slower),
+                .push(JourneySetting::Slower),
             UiCommand::Faster => self
                 .state
-                .journey_gears
+                .journey_settings
                 .borrow_mut()
-                .push(JourneyGear::Faster),
+                .push(JourneySetting::Faster),
+            UiCommand::CycleRoute => self
+                .state
+                .journey_settings
+                .borrow_mut()
+                .push(JourneySetting::CycleRoute),
+            UiCommand::CycleCameraAngle => self
+                .state
+                .journey_settings
+                .borrow_mut()
+                .push(JourneySetting::CycleCameraAngle),
             UiCommand::Reset => self.state.reset.set(true),
             UiCommand::Rebind(index) => {
                 self.state.clear_flight_input();
@@ -848,6 +1375,7 @@ impl Drop for RawMouse {
 
 #[derive(Default)]
 struct WindowState {
+    studio_editing: Cell<bool>,
     closing: Cell<bool>,
     redraw: Cell<bool>,
     animation_preference_changed: Cell<bool>,
@@ -858,7 +1386,7 @@ struct WindowState {
     pressed: Cell<u32>,
     reset: Cell<bool>,
     journey_toggle: Cell<bool>,
-    journey_gears: RefCell<Vec<JourneyGear>>,
+    journey_settings: RefCell<Vec<JourneySetting>>,
     dragging: Cell<bool>,
     look: Cell<[f64; 2]>,
     pointer: Cell<Option<[f32; 2]>>,
@@ -879,6 +1407,7 @@ enum PointerSpace {
 }
 
 enum UiInput {
+    StudioText(char),
     Activate(UiAction),
     Shortcut(UiAction),
     Focus(UiAction),
@@ -888,9 +1417,11 @@ enum UiInput {
     Rebind(u16),
 }
 
-enum JourneyGear {
+enum JourneySetting {
     Slower,
     Faster,
+    CycleRoute,
+    CycleCameraAngle,
 }
 
 impl WindowState {
@@ -972,6 +1503,18 @@ impl WindowState {
             self.queue(UiInput::Tab(unsafe { GetKeyState(VK_SHIFT.0.into()) } < 0));
             return;
         }
+        if key == VK_ESCAPE.0
+            && self
+                .layout
+                .borrow()
+                .as_ref()
+                .is_some_and(UiLayout::is_formation_studio)
+        {
+            if !repeated {
+                self.queue(UiInput::Shortcut(UiAction::BackToUniverse));
+            }
+            return;
+        }
         let action = self.bindings.borrow().action(key);
         if key == VK_RETURN.0 || (key == VK_SPACE.0 && action.is_none()) {
             if !repeated {
@@ -992,8 +1535,14 @@ impl WindowState {
             match action {
                 Action::Reset => self.reset.set(true),
                 Action::Journey => self.toggle_journey(),
-                Action::Slower => self.journey_gears.borrow_mut().push(JourneyGear::Slower),
-                Action::Faster => self.journey_gears.borrow_mut().push(JourneyGear::Faster),
+                Action::Slower => self
+                    .journey_settings
+                    .borrow_mut()
+                    .push(JourneySetting::Slower),
+                Action::Faster => self
+                    .journey_settings
+                    .borrow_mut()
+                    .push(JourneySetting::Faster),
                 Action::Menu => self.queue(UiInput::Shortcut(UiAction::ToggleMenu)),
                 Action::Guide => self.queue(UiInput::Shortcut(UiAction::ReplayGuide)),
                 Action::Exit => self.closing.set(true),
@@ -1012,7 +1561,50 @@ impl WindowState {
         self.look.set([0.0; 2]);
     }
 
-    fn step_flight(&self, camera: &mut Camera, journey: &mut Journey, seconds: f64) {
+    fn discard_travel_input(&self) {
+        self.clear_flight_input();
+        self.reset.set(false);
+        self.journey_toggle.set(false);
+        self.journey_settings.borrow_mut().clear();
+        if self.dragging.replace(false) {
+            let _ = unsafe { ReleaseCapture() };
+        }
+    }
+
+    fn update_native_flight(
+        &self,
+        camera: &mut Camera,
+        journey: &mut Journey,
+        seconds: f64,
+        studio_open: bool,
+        studio_was_open: bool,
+        speed_scale: Option<f64>,
+    ) {
+        for setting in self.journey_settings.borrow_mut().drain(..) {
+            match setting {
+                JourneySetting::Slower => journey.slower(),
+                JourneySetting::Faster => journey.faster(),
+                JourneySetting::CycleRoute => journey.cycle_style(),
+                JourneySetting::CycleCameraAngle => journey.cycle_view_angle(),
+            }
+        }
+        if studio_open {
+            if !studio_was_open {
+                camera.stop_motion();
+            }
+            self.discard_travel_input();
+        } else {
+            self.step_flight(camera, journey, seconds, speed_scale);
+        }
+    }
+
+    fn step_flight(
+        &self,
+        camera: &mut Camera,
+        journey: &mut Journey,
+        seconds: f64,
+        speed_scale: Option<f64>,
+    ) {
         let reset = self.reset.replace(false);
         let keys = self.keys.get() | self.pressed.replace(0);
         let (translation, rotation, speed) = flight_input(keys);
@@ -1030,19 +1622,16 @@ impl WindowState {
         if yaw != 0.0 || pitch != 0.0 {
             camera.queue_look(yaw, pitch);
         }
-        for gear in self.journey_gears.borrow_mut().drain(..) {
-            if journey.is_active() {
-                match gear {
-                    JourneyGear::Slower => journey.slower(),
-                    JourneyGear::Faster => journey.faster(),
-                }
-            }
-        }
         if journey.is_active() {
-            let (rotation, speed) = journey.advance(camera, seconds);
-            camera.step([0.0, 0.0, 1.0], rotation, speed, seconds);
+            advance_journey(camera, journey, speed_scale, seconds);
         } else if manual || camera.is_moving() {
-            camera.step(translation, rotation, speed, seconds);
+            let speed = speed_scale.map_or(speed, |scale| speed.min(256.0) * scale);
+            camera.step(
+                translation,
+                rotation,
+                speed * journey.manual_speed_ratio(),
+                seconds,
+            );
         }
     }
 }
@@ -1210,7 +1799,28 @@ unsafe extern "system" fn window_proc(
             }
             WM_ERASEBKGND => return LRESULT(1),
             WM_KEYDOWN => {
-                state.key_down(wparam.0 as u16, lparam.0 & (1 << 30) != 0);
+                let key = wparam.0 as u16;
+                let repeated = lparam.0 & (1 << 30) != 0;
+                if (key == VK_F8.0 || key == VK_F9.0)
+                    && unsafe { GetKeyState(VK_CONTROL.0.into()) } < 0
+                {
+                    if !repeated {
+                        let action = if key == VK_F8.0 {
+                            capture::Action::Screenshot
+                        } else {
+                            capture::Action::Video
+                        };
+                        state.queue(UiInput::Shortcut(UiAction::Capture(action)));
+                    }
+                } else if !state.studio_editing.get() {
+                    state.key_down(key, repeated);
+                }
+                return LRESULT(0);
+            }
+            WM_CHAR if state.studio_editing.get() => {
+                if let Some(character) = char::from_u32(wparam.0 as u32) {
+                    state.queue(UiInput::StudioText(character));
+                }
                 return LRESULT(0);
             }
             WM_KEYUP | WM_SYSKEYUP => {
@@ -1262,7 +1872,8 @@ unsafe extern "system" fn window_proc(
                 let point = mouse_point(lparam);
                 if !state.layout_current.get()
                     || state.layout.borrow().as_ref().is_some_and(|layout| {
-                        layout.contains_panel([point.x as f32, point.y as f32])
+                        layout.is_formation_studio()
+                            || layout.contains_panel([point.x as f32, point.y as f32])
                     })
                 {
                     return LRESULT(0);
@@ -1288,7 +1899,7 @@ unsafe extern "system" fn window_proc(
             WM_KILLFOCUS => {
                 state.clear_flight_input();
                 state.journey_toggle.set(false);
-                state.journey_gears.borrow_mut().clear();
+                state.journey_settings.borrow_mut().clear();
                 state.look.set([0.0; 2]);
                 if state.dragging.replace(false) {
                     unsafe {
@@ -1337,6 +1948,31 @@ fn flight_input(keys: u32) -> ([f64; 3], [f64; 3], f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, OnceLock};
+
+    static WINDOW_REVIEW: Mutex<()> = Mutex::new(());
+
+    fn configure_review_dpi() -> Result<()> {
+        static DPI: OnceLock<Result<()>> = OnceLock::new();
+        DPI.get_or_init(|| unsafe {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+        })
+        .clone()
+    }
+
+    fn write_review_png(path: &std::path::Path, size: [u32; 2], pixels: &[u32]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = png::Encoder::new(file, size[0], size[1]);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let rgb: Vec<u8> = pixels
+            .iter()
+            .flat_map(|pixel| [(pixel >> 16) as u8, (pixel >> 8) as u8, *pixel as u8])
+            .collect();
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&rgb).unwrap();
+        writer.finish().unwrap();
+    }
 
     #[test]
     fn live_caption_keeps_starlight_that_crosses_the_embedded_boundary() {
@@ -1457,11 +2093,427 @@ mod tests {
     }
 
     #[test]
+    fn formation_studio_pauses_position_and_resumes_the_previous_journey() {
+        let state = WindowState::default();
+        let mut camera = Camera::default();
+        camera.step([0.0, 0.0, 1.0], [0.0, 0.1, 0.0], 1.0, 0.5);
+        let mut journey = Journey::new(73);
+        journey.toggle(&camera);
+        let before = camera.sector_position();
+        let forward = camera.view().forward;
+
+        state.update_native_flight(&mut camera, &mut journey, 0.05, true, false, None);
+        state.keys.set(Action::Forward.bit());
+        state.journey_toggle.set(true);
+        state.reset.set(true);
+        for _ in 0..60 {
+            state.update_native_flight(&mut camera, &mut journey, 0.05, true, true, None);
+        }
+        assert!(journey.is_active());
+        assert_eq!(camera.sector_position(), before);
+        assert_eq!(camera.view().forward, forward);
+        assert!(!camera.is_moving());
+
+        state.update_native_flight(&mut camera, &mut journey, 0.05, false, true, None);
+        assert!(journey.is_active());
+        assert_ne!(camera.sector_position(), before);
+    }
+
+    #[test]
+    fn navigation_settings_take_effect_in_manual_flight() {
+        let state = WindowState::default();
+        let mut baseline = Camera::default();
+        let mut faster = Camera::default();
+        let mut cruise = Journey::new(73);
+        let mut adjusted = Journey::new(73);
+        state.keys.set(Action::Forward.bit());
+        state.update_native_flight(&mut baseline, &mut cruise, 0.05, false, false, None);
+
+        state.journey_settings.borrow_mut().extend([
+            JourneySetting::Faster,
+            JourneySetting::CycleRoute,
+            JourneySetting::CycleCameraAngle,
+        ]);
+        state.update_native_flight(&mut faster, &mut adjusted, 0.05, false, false, None);
+
+        assert!(!adjusted.is_active());
+        assert!(adjusted.manual_speed_ratio() > cruise.manual_speed_ratio());
+        assert_ne!(adjusted.style(), cruise.style());
+        assert_ne!(adjusted.view_angle(), cruise.view_angle());
+        assert!(faster.sector_position().1[2] > baseline.sector_position().1[2]);
+    }
+
+    #[test]
+    #[ignore = "requires a native Direct3D 11 hardware adapter"]
+    fn integrated_formation_studio_renders_local_review() -> Result<()> {
+        use crate::formation_studio::{Action, Tab};
+        use std::{fs, path::PathBuf};
+
+        let _review = WINDOW_REVIEW.lock().unwrap();
+        configure_review_dpi()?;
+        let window = Window::create()?;
+        let camera = Camera::default();
+        let catalog = Sky::seeded(71);
+        let mut renderer = gpu::Renderer::new(window.handle)?;
+        let mut ui = Interface::new();
+        ui.set_motion_enabled(false);
+        ui.activate(UiAction::OpenUniverse);
+        ui.activate(UiAction::OpenStudio);
+        assert!(ui.inspecting_formation_studio());
+
+        let root = std::env::var_os("PIXSHELL_STUDIO_REVIEW_DIR").map(PathBuf::from);
+        let mut studio = formation_studio::Studio::for_universe(71);
+        let mut flight = deep_field::Library::default();
+        let mut status = UiStatus {
+            renderer: Some(ExecutionMode::Gpu),
+            capture: capture::Controller::default().status(),
+            ..UiStatus::default()
+        };
+        studio.update(true, 0.0, false);
+        studio.perform(Action::LoadOffline, window.handle, &mut flight, &camera);
+        if let Some(directory) = &root {
+            fs::create_dir_all(directory).unwrap();
+            pixshell_formation::curated::library()
+                .unwrap()
+                .save(directory.join("Formation studies.deepfield"))
+                .unwrap();
+            let mut menu = Interface::new();
+            menu.set_motion_enabled(false);
+            for (size, action, name) in [
+                (
+                    [1440, 900],
+                    UiAction::OpenUniverse,
+                    "Universe navigation.png",
+                ),
+                ([1440, 900], UiAction::Controls, "Controls navigation.png"),
+                ([640, 480], UiAction::OpenUniverse, "Compact navigation.png"),
+                ([1440, 900], UiAction::OpenCapture, "Capture controls.png"),
+                ([1920, 1080], UiAction::OpenNavigation, "Travel.png"),
+                ([1920, 1080], UiAction::OpenCapture, "Capture.png"),
+            ] {
+                menu.activate(action);
+                let mut stars = Vec::new();
+                catalog.project_at(&camera, size[0], size[1], &mut stars, Motion::new(0.0));
+                let sky_count = stars.len();
+                let layout = menu.layout(size[0], size[1], 96, &status);
+                menu.draw(&layout, &status, &mut stars)?;
+                let pixels =
+                    renderer.capture_with_formation(size[0], size[1], &stars, sky_count, None)?;
+                write_review_png(&directory.join(name), size, &pixels);
+            }
+            let size = [1920, 1080];
+            let mut stars = Vec::new();
+            catalog.project_at(&camera, size[0], size[1], &mut stars, Motion::new(0.0));
+            let pixels =
+                renderer.capture_with_formation(size[0], size[1], &stars, stars.len(), None)?;
+            write_review_png(&directory.join("Space.png"), size, &pixels);
+        }
+        let library = pixshell_formation::curated::library().unwrap();
+        let solar = library
+            .formations
+            .iter()
+            .position(|recipe| recipe.id == "solar-photosphere")
+            .unwrap();
+        for (size, target, tab, name) in [
+            ([1920, 1080], 0, Tab::Library, "Formation studio.png"),
+            ([1440, 900], 0, Tab::Shape, "Spiral studio.png"),
+            ([640, 480], 0, Tab::Library, "Compact studio.png"),
+            ([1440, 900], solar, Tab::Shape, "Stellar studio.png"),
+        ] {
+            studio.perform(
+                Action::Tab(Tab::Library),
+                window.handle,
+                &mut flight,
+                &camera,
+            );
+            studio.perform(Action::Edit(0), window.handle, &mut flight, &camera);
+            for character in (target + 1).to_string().chars().chain(['\r']) {
+                studio.text_input(character);
+            }
+            studio.perform(Action::Tab(tab), window.handle, &mut flight, &camera);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                status.studio = studio.update(true, 0.0, false);
+                if status.studio.can_place {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Studio preparation timed out: {}",
+                    status.studio.notice
+                );
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            if target == 0 && tab == Tab::Library {
+                assert!(status.studio.selection.starts_with("Whirlpool study · "));
+                assert!(
+                    status
+                        .studio
+                        .rows
+                        .iter()
+                        .any(|row| row.label == "Identifier" && row.value == "whirlpool-study")
+                );
+            }
+            let layout = ui.layout(size[0], size[1], 96, &status);
+            let rect = layout
+                .formation_studio_viewport()
+                .expect("Studio should have a preview at this size");
+            let preview = studio.preview(rect).expect("The active formation is ready");
+            let mut stars = Vec::new();
+            let sample_size = studio_sky_sample_size(size);
+            catalog.project_at(
+                &camera,
+                sample_size[0],
+                sample_size[1],
+                &mut stars,
+                Motion::new(0.0),
+            );
+            renderer.prepare_studio_sky(sample_size, &stars)?;
+            stars.clear();
+            preview.append_stars(&mut stars);
+            studio.draw_guides(rect, &mut stars);
+            ui.draw(&layout, &status, &mut stars)?;
+            let pixels = renderer.capture_with_studio_sky(
+                size[0],
+                size[1],
+                &stars,
+                Some(&preview),
+                studio_sky_viewport(rect),
+            )?;
+            let x = ((rect.left + rect.right) * 0.5) as usize;
+            let y = ((rect.top + rect.bottom) * 0.5) as usize;
+            assert_ne!(
+                pixels[y * size[0] as usize + x] & 0x00ff_ffff,
+                0,
+                "The formation center must emit light."
+            );
+            if let Some(directory) = &root {
+                write_review_png(&directory.join(name), size, &pixels);
+            }
+            println!(
+                "{name} {} × {} on {}",
+                size[0],
+                size[1],
+                renderer.adapter_name()
+            );
+        }
+        assert!(studio.perform(Action::Place, window.handle, &mut flight, &camera));
+        assert!(flight.placed_preview(&camera, [1440, 900]).is_some());
+
+        studio.perform(Action::UseField, window.handle, &mut flight, &camera);
+        let authored = studio
+            .take_field_request()
+            .expect("The studio supplied the edited library");
+        assert_eq!(authored.formations.len(), 7);
+        let mut field = FormationField::seeded(authored, &camera, 71);
+        let size = [1440, 900];
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !field.ready() {
+            field.update(&camera, size, 0.0);
+            assert!(field.error().is_none(), "{:?}", field.error());
+            assert!(Instant::now() < deadline, "Field preparation timed out");
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        let mut stars = Vec::new();
+        let layers = field_layers(field.previews(&camera, size), &[], &mut stars);
+        assert!(
+            layers.len() >= 3,
+            "The field should show multiple authored formations from home."
+        );
+        let pixels = renderer.capture_with_field(size[0], size[1], &stars, &layers)?;
+        assert_eq!(pixels[0] & 0x00ff_ffff, 0, "The field starts from black.");
+        assert!(
+            pixels
+                .iter()
+                .filter(|pixel| **pixel & 0x00ff_ffff != 0)
+                .count()
+                > 1000
+        );
+        if let Some(directory) = &root {
+            let mut encoder = png::Encoder::new(
+                fs::File::create(directory.join("Custom Deep Field.png")).unwrap(),
+                size[0],
+                size[1],
+            );
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            let rgb: Vec<u8> = pixels
+                .iter()
+                .flat_map(|pixel| [(pixel >> 16) as u8, (pixel >> 8) as u8, *pixel as u8])
+                .collect();
+            writer.write_image_data(&rgb).unwrap();
+            writer.finish().unwrap();
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a native Direct3D 11 adapter and PIXSHELL_SURVEY_REVIEW_PATH"]
+    fn large_deep_field_renders_from_home_and_along_flight() -> Result<()> {
+        use std::{fs, path::PathBuf};
+
+        let _review = WINDOW_REVIEW.lock().unwrap();
+        configure_review_dpi()?;
+        let input = PathBuf::from(
+            std::env::var_os("PIXSHELL_SURVEY_REVIEW_PATH")
+                .expect("Provide the Deep Field library to review"),
+        );
+        let library = pixshell_formation::DeepField::load(&input).unwrap();
+        assert!(library.formations.len() >= 1000);
+        let directory = input.parent().unwrap();
+        let window = Window::create()?;
+        let mut renderer = gpu::Renderer::new(window.handle)?;
+        let mut camera = Camera::default();
+        let seed = std::env::var_os("PIXSHELL_SURVEY_REVIEW_SEED")
+            .map(|value| {
+                crate::formation_commands::seed(&value).expect("A hexadecimal review seed")
+            })
+            .unwrap_or(0xae12_6437_ee97_1111);
+        let mut field = FormationField::seeded(Arc::new(library), &camera, seed);
+        assert_eq!(field.seed(), seed);
+        let mut journey = Journey::new(seed);
+        let Window { state, .. } = &window;
+        let size = [1920, 1080];
+        let mut stars = Vec::new();
+        let mut distant = Vec::new();
+        let mut previous = Vec::new();
+        let mut previous_elapsed = 0;
+        let write_frame = |filename: &str, frame: &[u32]| {
+            let mut encoder = png::Encoder::new(
+                fs::File::create(directory.join(filename)).unwrap(),
+                size[0],
+                size[1],
+            );
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            let rgb: Vec<u8> = frame
+                .iter()
+                .flat_map(|pixel| [(pixel >> 16) as u8, (pixel >> 8) as u8, *pixel as u8])
+                .collect();
+            writer.write_image_data(&rgb).unwrap();
+            writer.finish().unwrap();
+        };
+        for (elapsed, destination, filename) in [
+            (0, None, "Opening field.png"),
+            (2, None, "Two seconds into flight.png"),
+            (6, None, "Six seconds into flight.png"),
+            (6, Some(([0.8, 0.3, 1.0], 3.0e6)), "Far forward field.png"),
+            (6, Some(([-0.8, 0.6, -1.0], 5.5e6)), "Far reverse field.png"),
+        ] {
+            if let Some((direction, speed)) = destination {
+                journey.stop();
+                camera = Camera::default();
+                camera.step(direction, [0.0; 3], speed, 2.0);
+                camera.stop_motion();
+                let (sector, _) = camera.sector_position();
+                assert!(
+                    sector
+                        .into_iter()
+                        .any(|coordinate| coordinate.abs() > 100_000)
+                );
+            } else if elapsed > 0 {
+                if !journey.is_active() {
+                    journey.toggle(&camera);
+                }
+                if elapsed == 6 {
+                    state.journey_settings.borrow_mut().extend([
+                        JourneySetting::CycleRoute,
+                        JourneySetting::CycleRoute,
+                        JourneySetting::CycleRoute,
+                        JourneySetting::CycleCameraAngle,
+                    ]);
+                }
+                let position_before = camera.sector_position();
+                for _ in (previous_elapsed * 60)..(elapsed * 60) {
+                    let scale = field.speed_scale(&camera);
+                    state.update_native_flight(
+                        &mut camera,
+                        &mut journey,
+                        1.0 / 60.0,
+                        false,
+                        false,
+                        Some(scale),
+                    );
+                    field.update(&camera, size, 1.0 / 60.0);
+                }
+                assert_ne!(camera.sector_position(), position_before);
+            }
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                field.update(&camera, size, 0.0);
+                assert!(field.error().is_none(), "{:?}", field.error());
+                let (prepared, candidates) = field.progress();
+                if prepared == candidates && field.ready() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "Field preparation timed out");
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            if elapsed > 0 {
+                for _ in 0..18 {
+                    field.update(&camera, size, 1.0 / 60.0);
+                }
+            }
+            stars.clear();
+            distant.clear();
+            field.append_distant(&camera, size, &mut distant);
+            let layers = field_layers(field.previews(&camera, size), &distant, &mut stars);
+            assert!(
+                distant.len() >= 50,
+                "Only {} compact emitters",
+                distant.len()
+            );
+            let frame = renderer.capture_with_field(size[0], size[1], &stars, &layers)?;
+            assert_ne!(frame, previous);
+            let lit = frame
+                .iter()
+                .filter(|&&pixel| {
+                    [(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8]
+                        .into_iter()
+                        .any(|channel| channel >= 20)
+                })
+                .count();
+            println!(
+                "{filename} on {} · {} compact emitters · {} local volumes · {:.2}% lit pixels",
+                renderer.adapter_name(),
+                distant.len(),
+                layers.len(),
+                100.0 * lit as f64 / frame.len() as f64
+            );
+            write_frame(filename, &frame);
+            if elapsed == 0 {
+                let mut interface = Interface::new();
+                interface.set_motion_enabled(false);
+                interface.activate(UiAction::Flight);
+                interface.activate(UiAction::OpenNavigation);
+                let status = UiStatus {
+                    speed_label: journey.relative_speed_label(),
+                    route_label: journey.style().label().into(),
+                    camera_angle_label: journey.view_angle().label().into(),
+                    field_seed: Some(format!("{seed:016x}")),
+                    ..UiStatus::default()
+                };
+                let menu = interface.layout(size[0], size[1], 96, &status);
+                assert!(menu.description.contains(&format!("{seed:016x}")));
+                interface.draw(&menu, &status, &mut stars)?;
+                let frame = renderer.capture_with_field(size[0], size[1], &stars, &layers)?;
+                write_frame("Navigation controls.png", &frame);
+            }
+            previous = frame;
+            previous_elapsed = elapsed;
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires an interactive Windows session with a Direct3D 11 hardware adapter"]
     fn hardware_renderers_agree_on_the_production_catalog() -> Result<()> {
         use windows::Win32::Graphics::Dwm::{DWM_WINDOW_CORNER_PREFERENCE, DwmGetWindowAttribute};
 
-        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
+        let _review = WINDOW_REVIEW.lock().unwrap();
+        configure_review_dpi()?;
         let window = Window::create()?;
         let mut preference = DWM_WINDOW_CORNER_PREFERENCE::default();
         unsafe {
@@ -1511,7 +2563,7 @@ mod tests {
             for _ in 0..seconds * 60 {
                 window
                     .state
-                    .step_flight(&mut camera, &mut journey, 1.0 / 60.0);
+                    .step_flight(&mut camera, &mut journey, 1.0 / 60.0, None);
             }
             assert!(journey.is_active());
             assert!(camera.region().0[2] >= 32);
@@ -1531,7 +2583,7 @@ mod tests {
             }
             window
                 .state
-                .step_flight(&mut camera, &mut journey, 1.0 / 60.0);
+                .step_flight(&mut camera, &mut journey, 1.0 / 60.0, None);
             assert!(!journey.is_active());
             camera
         };

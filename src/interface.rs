@@ -6,14 +6,20 @@ use crate::official::ReleaseStatus;
 use crate::registry::ExecutionMode;
 use crate::render::ProjectedStar;
 
+#[path = "interface_capture.rs"]
+mod interface_capture;
 #[path = "interface_documents.rs"]
 mod interface_documents;
 #[path = "interface_font.rs"]
 mod interface_font;
 #[path = "interface_motion.rs"]
 mod interface_motion;
+#[path = "interface_navigation.rs"]
+mod interface_navigation;
 #[path = "interface_settings.rs"]
 mod interface_settings;
+#[path = "interface_studio.rs"]
+mod interface_studio;
 
 use interface_documents::document;
 
@@ -25,8 +31,8 @@ const SECONDARY: [f32; 3] = [0.74, 0.76, 0.75];
 const ACCENT: [f32; 3] = [0.98, 0.81, 0.59];
 const BORDER: [f32; 3] = [0.28, 0.29, 0.28];
 const GUIDE_STEP_TIME: f64 = 10.0;
-const TRANSITION_TIME: f64 = 0.68;
-const MENU_TRAVEL_TIME: f32 = 0.56;
+const TRANSITION_TIME: f64 = 0.52;
+const MENU_TRAVEL_TIME: f32 = 0.48;
 const CAPTION: f32 = 51.0;
 const LIVE_CAPTION: f32 = 62.0;
 const LIVE_MIN_BODY: f32 = 100.0;
@@ -35,16 +41,26 @@ const LIVE_RETURN_X: f32 = 148.0;
 pub(crate) const MIN_WINDOW_DIP: [i32; 2] = [640, 480];
 const MIN_LAYOUT_WIDTH: f32 = 480.0;
 const MIN_LAYOUT_HEIGHT: f32 = 540.0;
-const MENU_RADIUS: f32 = 76.0;
-const MENU_PAGES: [(UiAction, &str); 5] = [
+pub(super) const PANEL_LEFT: f32 = 247.0;
+const MENU_RADIUS: f32 = 86.0;
+const MENU_PAGES: [(UiAction, &str); 7] = [
     (UiAction::Guide, "Guide"),
-    (UiAction::Flight, "Flight"),
+    (UiAction::Flight, "Travel"),
+    (UiAction::OpenUniverse, "Universe"),
+    (UiAction::OpenCapture, "Capture"),
     (UiAction::Controls, "Controls"),
     (UiAction::Display, "Display"),
     (UiAction::About, "About"),
 ];
 const MENU_STEP: f32 = TAU / MENU_PAGES.len() as f32;
-const MOUSE_HELP: &str = "Hold the right mouse button over the sky and move the mouse to look around. Release it to stop steering. Steering takes over from the automated journey.";
+const SECTION_CENTER: [f32; 2] = [120.0, 398.0];
+const SECTION_RADIUS: f32 = 57.0;
+const SECTION_TRAVEL_TIME: f32 = 0.26;
+const MOUSE_HELP: &str = "Hold the right mouse button over the space view and move the mouse to look around. Release it to stop steering. Steering takes over from the automated journey.";
+const UNIVERSE_HELP: &str =
+    "Explore a library in Deep field or build and refine formations in Formation studio.";
+const CONTROLS_HELP: &str =
+    "Open Keyboard to change shortcuts, or Mouse for steering instructions.";
 
 fn dpi_scale(dpi: u32, preference: InterfaceScale) -> f32 {
     (dpi.max(1) as f32 / 96.0) * (f32::from(preference.percent()) / 100.0)
@@ -172,6 +188,17 @@ pub(crate) enum UiAction {
     ToggleControls,
     ToggleMenu,
     Flight,
+    OpenNavigation,
+    OpenCapture,
+    OpenUniverse,
+    OpenDeepField,
+    OpenStudio,
+    BackToFlight,
+    BackToUniverse,
+    ToggleSection,
+    DeepField(crate::deep_field::Action),
+    Capture(crate::capture::Action),
+    FormationStudio(crate::formation_studio::Action),
     Guide,
     Controls,
     Keyboard,
@@ -181,6 +208,8 @@ pub(crate) enum UiAction {
     ToggleJourney,
     Slower,
     Faster,
+    CycleRoute,
+    CycleCameraAngle,
     Reset,
     ReplayGuide,
     PauseGuide,
@@ -209,8 +238,13 @@ pub(crate) enum UiCommand {
     Close,
     ToggleControls,
     ToggleJourney,
+    DeepField(crate::deep_field::Action),
+    Capture(crate::capture::Action),
+    FormationStudio(crate::formation_studio::Action),
     Slower,
     Faster,
+    CycleRoute,
+    CycleCameraAngle,
     Reset,
     Rebind(usize),
     ResetBindings,
@@ -235,16 +269,44 @@ pub(crate) struct UiDocument {
 pub(crate) struct UiStatus {
     pub(crate) journey_active: bool,
     pub(crate) speed_label: String,
+    pub(crate) route_label: String,
+    pub(crate) camera_angle_label: String,
+    pub(crate) field_seed: Option<String>,
     pub(crate) maximized: bool,
     pub(crate) bindings: Vec<(String, String)>,
     pub(crate) rebind: Option<usize>,
     pub(crate) notice: Option<String>,
+    pub(crate) deep_field: crate::deep_field::Status,
+    pub(crate) deep_field_action: Option<crate::deep_field::Action>,
+    pub(crate) capture: crate::capture::Status,
+    pub(crate) capture_action: Option<crate::capture::Action>,
+    pub(crate) studio: crate::formation_studio::Status,
+    pub(crate) studio_action: Option<crate::formation_studio::Action>,
+    pub(crate) field_label: Option<String>,
     pub(crate) live: bool,
     pub(crate) live_failed: bool,
     pub(crate) live_controls_ready: bool,
     pub(crate) interface_scale: InterfaceScale,
     pub(crate) renderer: Option<ExecutionMode>,
     pub(crate) release: ReleaseStatus,
+}
+
+fn deep_field_summary(status: &crate::deep_field::Status) -> String {
+    match status.count {
+        0 if status.name.is_empty() => "Open a deep field or generate a spiral.".into(),
+        0 => format!("{} · Empty library", status.name),
+        count => format!("{} · {} of {count}", status.name, status.index + 1),
+    }
+}
+
+fn deep_field_notice(status: &crate::deep_field::Status) -> String {
+    if status.busy {
+        status.progress.into()
+    } else if status.notice.is_empty() {
+        status.selected.clone()
+    } else {
+        status.notice.clone()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -305,6 +367,8 @@ enum ControlDesign {
     Caption,
     CaptionRail,
     Radial,
+    SecondaryRadial,
+    SecondaryAnchor,
     Rail,
     Button,
     Primary,
@@ -327,11 +391,37 @@ pub(crate) struct UiLayout {
     extent: [f32; 2],
     caption: UiRect,
     panel: Option<UiRect>,
+    panel_interactive: bool,
     dial: [f32; 2],
+    dial_visible: bool,
+    section_visible: bool,
+    section_expanded: bool,
+    studio: Option<interface_studio::Layout>,
     visible_rows: usize,
     document_lines: Vec<String>,
     guide_text: Option<GuideText>,
     display: Option<DisplayInfo>,
+}
+
+impl UiLayout {
+    pub(crate) fn deep_field_panel(&self) -> Option<UiRect> {
+        (self.view.page == Page::DeepField)
+            .then_some(self.panel)
+            .flatten()
+    }
+
+    pub(crate) fn formation_studio_viewport(&self) -> Option<UiRect> {
+        if self.live {
+            return None;
+        }
+        self.studio
+            .as_ref()
+            .map(|studio| studio.viewport.scaled(self.scale))
+    }
+
+    pub(crate) fn is_formation_studio(&self) -> bool {
+        self.studio.is_some()
+    }
 }
 
 struct DisplayInfo {
@@ -398,8 +488,7 @@ impl UiLayout {
 
     pub(crate) fn contains_panel(&self, point: [f32; 2]) -> bool {
         self.caption.contains(point)
-            || (self.moving_controls.is_empty()
-                && self.panel.is_some_and(|panel| panel.contains(point)))
+            || (self.panel_interactive && self.panel.is_some_and(|panel| panel.contains(point)))
             || self.action_at(point).is_some()
     }
 
@@ -431,6 +520,11 @@ impl UiLayout {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Flight,
+    Navigation,
+    Capture,
+    Universe,
+    DeepField,
+    FormationStudio,
     Guide,
     Controls,
     Keyboard,
@@ -443,11 +537,58 @@ enum Page {
 impl Page {
     const fn action(self) -> UiAction {
         match self {
-            Self::Flight => UiAction::Flight,
+            Self::Flight | Self::Navigation => UiAction::Flight,
+            Self::Capture => UiAction::OpenCapture,
+            Self::Universe | Self::DeepField | Self::FormationStudio => UiAction::OpenUniverse,
             Self::Guide => UiAction::Guide,
             Self::Controls | Self::Keyboard | Self::Mouse => UiAction::Controls,
             Self::Display => UiAction::Display,
             Self::About | Self::Document(_) => UiAction::About,
+        }
+    }
+
+    const fn section(self) -> Option<SecondarySection> {
+        match self {
+            Self::Universe | Self::DeepField | Self::FormationStudio => {
+                Some(SecondarySection::Universe)
+            }
+            Self::Controls | Self::Keyboard | Self::Mouse => Some(SecondarySection::Controls),
+            _ => None,
+        }
+    }
+
+    const fn section_child(self) -> Option<UiAction> {
+        match self {
+            Self::DeepField => Some(UiAction::OpenDeepField),
+            Self::FormationStudio => Some(UiAction::OpenStudio),
+            Self::Keyboard => Some(UiAction::Keyboard),
+            Self::Mouse => Some(UiAction::Mouse),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SecondarySection {
+    Universe,
+    Controls,
+}
+
+impl SecondarySection {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Universe => "Universe",
+            Self::Controls => "Controls",
+        }
+    }
+
+    const fn entries(self) -> [(UiAction, &'static str); 2] {
+        match self {
+            Self::Universe => [
+                (UiAction::OpenDeepField, "Deep field"),
+                (UiAction::OpenStudio, "Formation studio"),
+            ],
+            Self::Controls => [(UiAction::Keyboard, "Keyboard"), (UiAction::Mouse, "Mouse")],
         }
     }
 }
@@ -487,7 +628,7 @@ impl GuideText {
 
 const GUIDE: &[GuideStep] = &[
     GuideStep {
-        title: "Flight through deep space",
+        title: "Travel through deep space",
         body: "The journey curves through newly generated regions. The guide loops while it is open. Pause it or step through the tour at your own pace.",
         highlight: None,
     },
@@ -498,7 +639,7 @@ const GUIDE: &[GuideStep] = &[
     },
     GuideStep {
         title: "Explore at your pace",
-        body: "Open Flight to start or stop the journey. Choose a slower or faster speed, or use Return home to reset position and orientation.",
+        body: "Open Travel to start or stop the journey. Open Navigation to adjust speed, route style, and camera angle. Return home resets your view.",
         highlight: Some(UiAction::Flight),
     },
     GuideStep {
@@ -513,8 +654,23 @@ const GUIDE: &[GuideStep] = &[
     },
     GuideStep {
         title: "Read the deep field",
-        body: "Distant stars renew as you fly. Glowing arms and darker dust lanes come into view on close passes. Nearby light curves away from the flight path.",
-        highlight: None,
+        body: "New regions form as you travel. From Universe, open Deep field to import a library of formations or generate a new field.",
+        highlight: Some(UiAction::OpenUniverse),
+    },
+    GuideStep {
+        title: "Inspect a formation",
+        body: "Open Universe, then Formation studio, to inspect formations. Travel pauses while you work and resumes when you leave the studio.",
+        highlight: Some(UiAction::OpenUniverse),
+    },
+    GuideStep {
+        title: "Save a screenshot",
+        body: "Open Capture and choose whether to include controls. Select Screenshot, or press Ctrl+F8 to open the screenshot dialog.",
+        highlight: Some(UiAction::OpenCapture),
+    },
+    GuideStep {
+        title: "Export a journey video",
+        body: "Set duration and quality in Capture. Select Export MP4, or press Ctrl+F9 from the view you want to capture. Return to Capture to check progress or cancel.",
+        highlight: Some(UiAction::OpenCapture),
     },
     GuideStep {
         title: "Make the controls yours",
@@ -532,7 +688,7 @@ const GUIDE: &[GuideStep] = &[
         highlight: Some(UiAction::ToggleControls),
     },
     GuideStep {
-        title: "Read the flight manual",
+        title: "Read the documentation",
         body: "About opens documentation for the camera, render modes, shortcuts, and accessibility. You can also read Privacy, Terms, and License there.",
         highlight: Some(UiAction::About),
     },
@@ -543,7 +699,7 @@ const GUIDE: &[GuideStep] = &[
     },
     GuideStep {
         title: "Continue the journey",
-        body: "About shows the web edition's release status. Live PixShell opens in this window. Select Return to PixShell to resume your flight here.",
+        body: "About shows the web edition's release status. Live PixShell opens in this window. Select Return to PixShell to resume travel here.",
         highlight: Some(UiAction::About),
     },
 ];
@@ -577,6 +733,9 @@ pub(crate) struct Interface {
     transition: Option<Transition>,
     expanded: bool,
     opening: f32,
+    section_expanded: [bool; 2],
+    visible_section: Option<SecondarySection>,
+    section_opening: f32,
     motion_enabled: bool,
     live_menu: LiveMenu,
     ready_command: Option<UiCommand>,
@@ -590,9 +749,21 @@ pub(crate) struct Interface {
     binding_rows: usize,
     binding_last_start: usize,
     document_last_page: usize,
+    studio_edit_return: Option<usize>,
+    capture_return_focus: Option<crate::capture::Action>,
 }
 
 impl Interface {
+    pub(crate) fn inspecting_deep_field(&self) -> bool {
+        self.expanded && self.view.page == Page::DeepField
+    }
+
+    pub(crate) fn inspecting_formation_studio(&self) -> bool {
+        self.expanded
+            && self.live_menu == LiveMenu::Native
+            && self.view.page == Page::FormationStudio
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             font: ParticleFont::default(),
@@ -601,6 +772,9 @@ impl Interface {
             transition: None,
             expanded: true,
             opening: 1.0,
+            section_expanded: [true; 2],
+            visible_section: None,
+            section_opening: 0.0,
             motion_enabled: true,
             live_menu: LiveMenu::Native,
             ready_command: None,
@@ -614,6 +788,8 @@ impl Interface {
             binding_rows: 6,
             binding_last_start: 0,
             document_last_page: 0,
+            studio_edit_return: None,
+            capture_return_focus: None,
         }
     }
 
@@ -646,6 +822,7 @@ impl Interface {
             self.ready_command = Some(UiCommand::OpenLive);
             self.transition = None;
         }
+        self.update_section(dt as f32);
         if self.view.page == Page::Guide
             && visible
             && self.guide_playing
@@ -676,7 +853,39 @@ impl Interface {
             } else {
                 0.0
             };
+            self.update_section(0.0);
         }
+    }
+
+    fn update_section(&mut self, dt: f32) {
+        let target = self.view.page.section().filter(|section| {
+            self.expanded
+                && self.live_menu == LiveMenu::Native
+                && self.section_expanded[*section as usize]
+        });
+        if !self.motion_enabled {
+            self.visible_section = target;
+            self.section_opening = if target.is_some() { 1.0 } else { 0.0 };
+            return;
+        }
+
+        let delta = dt / SECTION_TRAVEL_TIME;
+        if self.visible_section != target && self.section_opening > 0.0 {
+            self.section_opening = (self.section_opening - delta).max(0.0);
+            return;
+        }
+        self.visible_section = target;
+        if target.is_some() {
+            self.section_opening = (self.section_opening + delta).min(1.0);
+        }
+    }
+
+    fn section_items_available(&self) -> bool {
+        self.view.page.section().is_some_and(|section| {
+            self.visible_section == Some(section)
+                && self.section_expanded[section as usize]
+                && self.section_opening == 1.0
+        })
     }
 
     pub(crate) fn take_command(&mut self) -> Option<UiCommand> {
@@ -745,7 +954,9 @@ impl Interface {
             self.expanded && self.opening == 1.0 && self.live_menu == LiveMenu::Native;
         match control.design {
             ControlDesign::Caption | ControlDesign::CaptionRail | ControlDesign::Rail => true,
-            ControlDesign::Radial => menu_visible,
+            ControlDesign::Radial
+            | ControlDesign::SecondaryRadial
+            | ControlDesign::SecondaryAnchor => menu_visible,
             _ => menu_visible && self.transition.is_none() && layout.view == self.view,
         }
     }
@@ -768,7 +979,53 @@ impl Interface {
                     transition.after = AfterCollapse::ShowView;
                 }
             }
-            UiAction::Flight => self.navigate(Page::Flight),
+            UiAction::Flight | UiAction::BackToFlight => self.navigate(Page::Flight),
+            UiAction::OpenNavigation => self.navigate(Page::Navigation),
+            UiAction::OpenCapture => self.navigate(Page::Capture),
+            UiAction::OpenUniverse | UiAction::BackToUniverse => self.navigate(Page::Universe),
+            UiAction::OpenDeepField => self.navigate(Page::DeepField),
+            UiAction::OpenStudio => self.navigate(Page::FormationStudio),
+            UiAction::ToggleSection => {
+                if let Some(section) = self.view.page.section() {
+                    self.section_expanded[section as usize] =
+                        !self.section_expanded[section as usize];
+                    self.update_section(0.0);
+                }
+            }
+            UiAction::DeepField(crate::deep_field::Action::Place) => {
+                self.stage(
+                    View::new(Page::Flight, 0),
+                    AfterCollapse::Command(UiCommand::DeepField(crate::deep_field::Action::Place)),
+                );
+            }
+            UiAction::DeepField(action) => return Some(UiCommand::DeepField(action)),
+            UiAction::Capture(action) => return Some(UiCommand::Capture(action)),
+            UiAction::FormationStudio(
+                action @ (crate::formation_studio::Action::Place
+                | crate::formation_studio::Action::UseField),
+            ) => {
+                self.stage(
+                    View::new(Page::Flight, 0),
+                    AfterCollapse::Command(UiCommand::FormationStudio(action)),
+                );
+            }
+            UiAction::FormationStudio(crate::formation_studio::Action::Edit(index)) => {
+                self.studio_edit_return = Some(index);
+                return Some(UiCommand::FormationStudio(
+                    crate::formation_studio::Action::Edit(index),
+                ));
+            }
+            UiAction::FormationStudio(
+                action @ (crate::formation_studio::Action::Tab(_)
+                | crate::formation_studio::Action::PageBack
+                | crate::formation_studio::Action::PageNext),
+            ) => {
+                self.stage(
+                    self.view,
+                    AfterCollapse::Command(UiCommand::FormationStudio(action)),
+                );
+            }
+            UiAction::FormationStudio(action) => return Some(UiCommand::FormationStudio(action)),
             UiAction::Guide => self.navigate(Page::Guide),
             UiAction::Controls | UiAction::BackToControls => self.navigate(Page::Controls),
             UiAction::Keyboard => self.navigate(Page::Keyboard),
@@ -778,6 +1035,8 @@ impl Interface {
             UiAction::ToggleJourney => return Some(UiCommand::ToggleJourney),
             UiAction::Slower => return Some(UiCommand::Slower),
             UiAction::Faster => return Some(UiCommand::Faster),
+            UiAction::CycleRoute => return Some(UiCommand::CycleRoute),
+            UiAction::CycleCameraAngle => return Some(UiCommand::CycleCameraAngle),
             UiAction::Reset => return Some(UiCommand::Reset),
             UiAction::ReplayGuide => {
                 self.guide_step = 0;
@@ -898,8 +1157,48 @@ impl Interface {
     fn present(&mut self, target: View, after: AfterCollapse) {
         if self.view.page != target.page {
             self.focused = match (self.view.page, target.page, self.focused) {
-                (Page::Controls, Page::Keyboard, Some(UiAction::Keyboard))
-                | (Page::Controls, Page::Mouse, Some(UiAction::Mouse)) => {
+                (Page::Flight, Page::Navigation, Some(UiAction::OpenNavigation)) => {
+                    Some(UiAction::BackToFlight)
+                }
+                (Page::Navigation, Page::Flight, Some(UiAction::BackToFlight)) => {
+                    Some(UiAction::OpenNavigation)
+                }
+                (Page::Flight, Page::Capture, Some(UiAction::OpenCapture)) => {
+                    Some(UiAction::BackToFlight)
+                }
+                (Page::Capture, Page::Flight, Some(UiAction::BackToFlight)) => {
+                    Some(UiAction::OpenCapture)
+                }
+                (
+                    Page::Universe | Page::FormationStudio,
+                    Page::DeepField,
+                    Some(UiAction::OpenDeepField),
+                )
+                | (
+                    Page::Universe | Page::DeepField,
+                    Page::FormationStudio,
+                    Some(UiAction::OpenStudio),
+                ) => Some(UiAction::BackToUniverse),
+                (
+                    Page::DeepField | Page::FormationStudio,
+                    Page::Universe,
+                    Some(UiAction::BackToUniverse),
+                ) => self.view.page.section_child(),
+                (
+                    Page::FormationStudio,
+                    Page::Flight,
+                    Some(UiAction::FormationStudio(
+                        crate::formation_studio::Action::Place
+                        | crate::formation_studio::Action::UseField,
+                    )),
+                )
+                | (
+                    Page::DeepField,
+                    Page::Flight,
+                    Some(UiAction::DeepField(crate::deep_field::Action::Place)),
+                ) => Some(UiAction::Flight),
+                (Page::Controls | Page::Mouse, Page::Keyboard, Some(UiAction::Keyboard))
+                | (Page::Controls | Page::Keyboard, Page::Mouse, Some(UiAction::Mouse)) => {
                     Some(UiAction::BackToControls)
                 }
                 (Page::Keyboard, Page::Controls, Some(UiAction::BackToControls)) => {
@@ -914,6 +1213,9 @@ impl Interface {
                 Page::Document(link) => Some(document(link)),
                 _ => None,
             };
+            if target.page != Page::FormationStudio {
+                self.studio_edit_return = None;
+            }
         }
         if target.page == Page::Guide
             && (self.guide_clock_step != target.index || after == AfterCollapse::RestartGuide)
@@ -922,6 +1224,7 @@ impl Interface {
             self.guide_seconds = 0.0;
         }
         self.view = target;
+        self.update_section(0.0);
         if let AfterCollapse::Command(command) = after {
             self.ready_command = Some(command);
         }
@@ -976,7 +1279,17 @@ impl Interface {
             dpi,
             caption: UiRect::new(0.0, 0.0, width as f32, caption_height),
             panel: None,
-            dial: [112.0, 183.0],
+            panel_interactive: false,
+            dial: [120.0, 177.0],
+            dial_visible: self.view.page != Page::FormationStudio
+                || interface_studio::keeps_dial(w),
+            section_visible: w >= 1000.0,
+            section_expanded: self
+                .view
+                .page
+                .section()
+                .is_some_and(|section| self.section_expanded[section as usize]),
+            studio: None,
             visible_rows: 0,
             document_lines: Vec::new(),
             guide_text: None,
@@ -1004,33 +1317,42 @@ impl Interface {
                 );
             }
         } else if self.opening > 0.0 || (self.expanded && self.live_menu == LiveMenu::Native) {
-            layout.change(
-                UiAction::ToggleMenu,
-                "Hide navigation",
-                UiRect::new(layout.dial[0] - 25.0, layout.dial[1] - 25.0, 50.0, 50.0),
-                ControlDesign::Radial,
-            );
-            for (index, (action, label)) in MENU_PAGES.into_iter().enumerate() {
-                let angle = -PI * 0.5 + index as f32 * MENU_STEP;
-                let (sine, cosine) = angle.sin_cos();
+            if layout.dial_visible {
                 layout.change(
-                    action,
-                    label,
-                    UiRect::new(
-                        layout.dial[0] + MENU_RADIUS * cosine - 36.0,
-                        layout.dial[1] + MENU_RADIUS * sine - 26.0,
-                        72.0,
-                        52.0,
-                    ),
+                    UiAction::ToggleMenu,
+                    "Hide navigation",
+                    UiRect::new(layout.dial[0] - 25.0, layout.dial[1] - 25.0, 50.0, 50.0),
                     ControlDesign::Radial,
                 );
+                for (index, (action, label)) in MENU_PAGES.into_iter().enumerate() {
+                    let angle = -PI * 0.5 + index as f32 * MENU_STEP;
+                    let (sine, cosine) = angle.sin_cos();
+                    layout.change(
+                        action,
+                        label,
+                        UiRect::new(
+                            layout.dial[0] + MENU_RADIUS * cosine - 33.0,
+                            layout.dial[1] + MENU_RADIUS * sine - 24.0,
+                            66.0,
+                            48.0,
+                        ),
+                        ControlDesign::Radial,
+                    );
+                }
+            }
+            if layout.section_visible {
+                self.layout_section(&mut layout);
             }
             let panel_start = layout.controls.len();
             self.panel_layout(&mut layout, w, h, status);
             if self.opening < 1.0 || !self.expanded || self.live_menu != LiveMenu::Native {
-                std::mem::swap(&mut layout.moving_controls, &mut layout.controls);
+                layout.moving_controls.append(&mut layout.controls);
             } else if self.transition.is_some() {
-                layout.moving_controls = layout.controls.split_off(panel_start);
+                layout
+                    .moving_controls
+                    .extend(layout.controls.drain(panel_start..));
+            } else {
+                layout.panel_interactive = true;
             }
         }
 
@@ -1063,8 +1385,101 @@ impl Interface {
         ] {
             layout.change(action, label, caption.button(i), ControlDesign::Caption);
         }
+        if self.view.page == Page::FormationStudio && self.transition.is_none() {
+            self.restore_studio_focus(&layout, &status.studio);
+        }
+        if self.view.page == Page::Capture && self.transition.is_none() {
+            self.restore_capture_focus(&layout, &status.capture);
+        }
         layout.view = self.view;
         layout
+    }
+
+    fn restore_studio_focus(
+        &mut self,
+        layout: &UiLayout,
+        status: &crate::formation_studio::Status,
+    ) {
+        use crate::formation_studio::Action;
+        let current = self.focused;
+        let replacement = match (current, status.editing.is_some()) {
+            (Some(UiAction::FormationStudio(Action::Edit(_))), true) => Some(Action::ApplyEdit),
+            (Some(UiAction::FormationStudio(Action::ApplyEdit | Action::CancelEdit)), false) => {
+                self.studio_edit_return.take().map(Action::Edit)
+            }
+            (Some(UiAction::FormationStudio(Action::PageBack)), false)
+                if !self
+                    .action_is_available(layout, UiAction::FormationStudio(Action::PageBack)) =>
+            {
+                Some(Action::PageNext)
+            }
+            (Some(UiAction::FormationStudio(Action::PageNext)), false)
+                if !self
+                    .action_is_available(layout, UiAction::FormationStudio(Action::PageNext)) =>
+            {
+                Some(Action::PageBack)
+            }
+            _ => None,
+        };
+        if let Some(action) = replacement.map(UiAction::FormationStudio)
+            && self.action_is_available(layout, action)
+        {
+            self.focused = Some(action);
+        }
+    }
+
+    fn layout_section(&self, layout: &mut UiLayout) {
+        let [x, y] = SECTION_CENTER;
+        if let Some(section) = self.view.page.section() {
+            let verb = if self.section_expanded[section as usize] {
+                "Collapse"
+            } else {
+                "Expand"
+            };
+            layout.change(
+                UiAction::ToggleSection,
+                format!("{verb} {} navigation", section.name()),
+                UiRect::new(x - 25.0, y - 25.0, 50.0, 50.0),
+                ControlDesign::SecondaryAnchor,
+            );
+        }
+        if let Some(section) = self.visible_section
+            && self.section_opening > 0.0
+        {
+            let start = layout.controls.len();
+            for ((action, label), position) in section.entries().into_iter().zip([-1.0, 1.0]) {
+                layout.change(
+                    action,
+                    label,
+                    UiRect::new(x - 74.0, y + position * SECTION_RADIUS - 24.0, 148.0, 48.0),
+                    ControlDesign::SecondaryRadial,
+                );
+            }
+            if !self.section_items_available() {
+                layout
+                    .moving_controls
+                    .extend(layout.controls.drain(start..));
+            }
+        }
+    }
+
+    fn restore_capture_focus(&mut self, layout: &UiLayout, status: &crate::capture::Status) {
+        use crate::capture::Action;
+        let replacement = match (self.focused, status.busy) {
+            (Some(UiAction::Capture(action @ (Action::Screenshot | Action::Video))), true) => {
+                self.capture_return_focus = Some(action);
+                Some(Action::Cancel)
+            }
+            (Some(UiAction::Capture(Action::Cancel)), false) => {
+                Some(self.capture_return_focus.take().unwrap_or(Action::Video))
+            }
+            _ => None,
+        };
+        if let Some(action) = replacement.map(UiAction::Capture)
+            && self.action_is_available(layout, action)
+        {
+            self.focused = Some(action);
+        }
     }
 
     fn description(&self, status: &UiStatus, display: Option<&DisplayInfo>) -> String {
@@ -1081,30 +1496,35 @@ impl Interface {
             return "Live PixShell. Select Return to PixShell to rejoin the journey.".to_string();
         }
         if !self.expanded {
-            return "PixShell deep-space flight. Select Show controls to restore the menus."
-                .to_string();
+            return "PixShell space view. Select Show controls to restore the menus.".to_string();
         }
         let mut description = match self.view.page {
             Page::Guide => format!(
-                "Flight guide step {} of {}. {}. {}",
+                "Travel guide step {} of {}. {}. {}",
                 self.view.index + 1,
                 GUIDE.len(),
                 GUIDE[self.view.index].title,
                 GUIDE[self.view.index].body
             ),
             Page::Flight => format!(
-                "Flight. {}. {}",
+                "Travel. {}. {}",
                 if status.journey_active {
                     "Journey active"
                 } else {
-                    "Manual flight"
+                    "Manual travel"
                 },
-                status.speed_label
+                status.field_label.as_deref().unwrap_or(&status.speed_label)
             ),
-            Page::Controls => {
-                "Controls. Open Keyboard to change shortcuts, or Mouse for steering instructions."
-                    .into()
-            }
+            Page::Navigation => interface_navigation::description(status),
+            Page::Capture => interface_capture::description(&status.capture),
+            Page::Universe => format!("Universe. {UNIVERSE_HELP}"),
+            Page::DeepField => format!(
+                "Deep field. {} {}",
+                deep_field_summary(&status.deep_field),
+                deep_field_notice(&status.deep_field)
+            ),
+            Page::FormationStudio => interface_studio::description(&status.studio),
+            Page::Controls => format!("Controls. {CONTROLS_HELP}"),
             Page::Keyboard => "Keyboard shortcuts. Select a command to change its key.".to_string(),
             Page::Mouse => format!("Mouse. {MOUSE_HELP}"),
             Page::Display => {
@@ -1143,11 +1563,16 @@ impl Interface {
     }
 
     fn panel_layout(&mut self, layout: &mut UiLayout, w: f32, h: f32, status: &UiStatus) {
-        let x = 223.0;
+        if self.view.page == Page::FormationStudio {
+            interface_studio::layout(layout, w, h, &status.studio);
+            return;
+        }
+        let x = PANEL_LEFT;
         let y = 81.0;
         let width = (w - x - 16.0).clamp(224.0, 480.0);
         let inner = width - 40.0;
         let left = x + 20.0;
+        let section_in_rail = layout.section_visible && self.section_items_available();
         let height = match self.view.page {
             Page::Guide => {
                 let step = &GUIDE[self.view.index];
@@ -1159,8 +1584,15 @@ impl Interface {
                 layout.guide_text = Some(text);
                 height
             }
-            Page::Flight => 282.0,
-            Page::Controls => 172.0,
+            Page::Flight => 283.0,
+            Page::Navigation => interface_navigation::height(status),
+            Page::Capture => interface_capture::height(&status.capture),
+            Page::Universe if section_in_rail => 141.0,
+            Page::Universe => 240.0,
+            Page::DeepField => 323.0,
+            Page::FormationStudio => unreachable!(),
+            Page::Controls if section_in_rail => 141.0,
+            Page::Controls => 240.0,
             Page::Mouse => 264.0,
             Page::Display => 390.0,
             Page::About if inner >= 306.0 => 350.0,
@@ -1233,7 +1665,7 @@ impl Interface {
                     (left + btn + gap, y + 145.0, UiAction::Faster, "Faster"),
                     (
                         left,
-                        y + 193.0,
+                        y + 187.0,
                         UiAction::ToggleJourney,
                         if status.journey_active {
                             "Stop journey"
@@ -1241,7 +1673,7 @@ impl Interface {
                             "Start journey"
                         },
                     ),
-                    (left + btn + gap, y + 193.0, UiAction::Reset, "Return home"),
+                    (left + btn + gap, y + 187.0, UiAction::Reset, "Return home"),
                 ] {
                     button(
                         layout,
@@ -1257,24 +1689,90 @@ impl Interface {
                         },
                     );
                 }
+                button(
+                    layout,
+                    left,
+                    y + 229.0,
+                    inner,
+                    UiAction::OpenNavigation,
+                    "Navigation",
+                    ControlDesign::Button,
+                );
             }
-            Page::Controls => {
-                for (index, (action, label)) in
-                    [(UiAction::Keyboard, "Keyboard"), (UiAction::Mouse, "Mouse")]
-                        .into_iter()
-                        .enumerate()
-                {
-                    button(
-                        layout,
-                        left,
-                        y + 67.0 + index as f32 * 44.0,
-                        inner.min(196.0),
-                        action,
-                        label,
-                        ControlDesign::Button,
-                    );
+            Page::Navigation => interface_navigation::layout(layout, left, y, inner, status),
+            Page::Capture => interface_capture::layout(layout, left, y, inner, &status.capture),
+            Page::Universe | Page::Controls => {
+                if !section_in_rail {
+                    let section = self.view.page.section().expect("group page has a section");
+                    for (index, (action, label)) in section.entries().into_iter().enumerate() {
+                        button(
+                            layout,
+                            left,
+                            y + 132.0 + index as f32 * 44.0,
+                            inner.min(196.0),
+                            action,
+                            label,
+                            ControlDesign::Button,
+                        );
+                    }
                 }
             }
+            Page::DeepField => {
+                use crate::deep_field::Action;
+
+                button(
+                    layout,
+                    left + inner - 86.0,
+                    y + 11.0,
+                    86.0,
+                    UiAction::BackToUniverse,
+                    "‹ Universe",
+                    ControlDesign::Button,
+                );
+                if !status.deep_field.busy {
+                    let btn = (inner - gap) / 2.0;
+                    for (row, column, action, label, enabled) in [
+                        (0, 0, Action::Import, "Import", true),
+                        (0, 1, Action::Generate, "Generate", true),
+                        (
+                            1,
+                            0,
+                            Action::Previous,
+                            "Previous",
+                            status.deep_field.index > 0,
+                        ),
+                        (
+                            1,
+                            1,
+                            Action::Next,
+                            "Next",
+                            status.deep_field.index + 1 < status.deep_field.count,
+                        ),
+                        (
+                            2,
+                            0,
+                            Action::Export,
+                            "Export",
+                            !status.deep_field.name.is_empty(),
+                        ),
+                        (3, 0, Action::Place, "Place", status.deep_field.count > 0),
+                        (3, 1, Action::Remove, "Remove", status.deep_field.placed),
+                    ] {
+                        if enabled {
+                            button(
+                                layout,
+                                left + column as f32 * (btn + gap),
+                                y + 135.0 + row as f32 * 44.0,
+                                btn,
+                                UiAction::DeepField(action),
+                                label,
+                                ControlDesign::Button,
+                            );
+                        }
+                    }
+                }
+            }
+            Page::FormationStudio => unreachable!(),
             Page::Keyboard => {
                 let previous_rows = self.binding_rows;
                 self.binding_rows = ((height - 192.0) / 40.0).floor().clamp(1.0, 7.0) as usize;
@@ -1456,10 +1954,10 @@ impl Interface {
         let open = if status.live { 0.0 } else { self.opening };
         let open_start = paint.particles.len();
         let controls = layout.controls.iter().chain(&layout.moving_controls);
-        if open > 0.0 {
+        if open > 0.0 && layout.dial_visible {
             for index in 0..MENU_PAGES.len() {
-                let angle = -PI * 0.5 + index as f32 * MENU_STEP + 0.41;
-                paint.arc(dial, MENU_RADIUS, angle, MENU_STEP - 0.82, 0.78, BORDER);
+                let angle = -PI * 0.5 + index as f32 * MENU_STEP + 0.29;
+                paint.arc(dial, MENU_RADIUS, angle, MENU_STEP - 0.58, 0.78, BORDER);
             }
             for control in controls
                 .clone()
@@ -1488,7 +1986,7 @@ impl Interface {
                 paint.nav_icon([center[0], center[1] - 8.0], control.action, ink);
                 let label_height = paint.label_height(
                     &control.label,
-                    18.0,
+                    16.0,
                     control.rect.width() / layout.scale - 4.0,
                     true,
                 )?;
@@ -1500,11 +1998,21 @@ impl Interface {
                     true,
                     true,
                 )?;
-                if active || hot {
+                if active || hot || control.action == UiAction::OpenCapture && status.capture.busy {
                     paint.point([center[0], center[1] - 22.0], 1.25, ink);
                 }
             }
             interface_motion::collapse(paint.particles, open_start, dial, paint.scale, open);
+        }
+        if open > 0.0 && layout.section_visible {
+            Self::draw_section(
+                &mut paint,
+                layout,
+                open,
+                self.section_opening,
+                self.pointer,
+                self.focused,
+            )?;
         }
         for control in &layout.controls {
             let hovered = self
@@ -1637,10 +2145,11 @@ impl Interface {
                     .as_ref()
                     .expect("The guide layout includes its copy");
                 for (line, content) in text.title.iter().enumerate() {
+                    let size = paint.label_height(content, 27.0, width, true)?;
                     paint.text(
                         [left, top + 49.0 + line as f32 * 31.0],
                         content,
-                        27.0,
+                        size,
                         TEXT,
                         true,
                         false,
@@ -1648,10 +2157,11 @@ impl Interface {
                 }
                 let body_top = top + text.body_top();
                 for (line, content) in text.body.iter().enumerate() {
+                    let size = paint.label_height(content, 18.0, width, true)?;
                     paint.text(
                         [left, body_top + line as f32 * 22.0],
                         content,
-                        18.0,
+                        size,
                         SECONDARY,
                         true,
                         false,
@@ -1659,9 +2169,10 @@ impl Interface {
                 }
                 let progress_y = panel.bottom - 72.0;
                 let d = width / GUIDE.len() as f32;
+                let gap = (d * 0.26).clamp(2.0, 5.0);
                 for i in 0..GUIDE.len() {
                     let a = left + i as f32 * d;
-                    paint.line([a, progress_y], [a + d - 5.0, progress_y], BORDER, 1.4);
+                    paint.line([a, progress_y], [a + d - gap, progress_y], BORDER, 1.4);
                     let progress = if i < self.view.index {
                         1.0
                     } else if i == self.view.index {
@@ -1672,7 +2183,7 @@ impl Interface {
                     if progress > 0.0 {
                         paint.line(
                             [a, progress_y],
-                            [a + (d - 5.0) * progress, progress_y],
+                            [a + (d - gap) * progress, progress_y],
                             ACCENT,
                             1.6,
                         );
@@ -1680,24 +2191,22 @@ impl Interface {
                 }
             }
             Page::Flight => {
-                paint.text([left, top + 22.0], "Flight", 29.0, TEXT, true, false)?;
+                paint.text([left, top + 22.0], "Travel", 29.0, TEXT, true, false)?;
                 paint.point([left + 3.0, top + 89.0], 2.4, ACCENT);
                 paint.text(
                     [left + 16.0, top + 76.0],
                     if status.journey_active {
                         "Journey active"
                     } else {
-                        "Manual flight"
+                        "Manual travel"
                     },
                     17.0,
                     ACCENT,
                     true,
                     false,
                 )?;
-                for (line, label) in wrap(&status.speed_label, width, 17.0)
-                    .into_iter()
-                    .enumerate()
-                {
+                let detail = status.field_label.as_deref().unwrap_or(&status.speed_label);
+                for (line, label) in wrap(detail, width, 17.0).into_iter().take(2).enumerate() {
                     paint.text(
                         [left, top + 103.0 + line as f32 * 20.0],
                         &label,
@@ -1708,9 +2217,68 @@ impl Interface {
                     )?;
                 }
             }
-            Page::Controls => {
-                paint.text([left, top + 22.0], "Controls", 28.0, TEXT, true, false)?;
+            Page::Navigation => interface_navigation::draw(&mut paint, left, top, width, status)?,
+            Page::Capture => {
+                interface_capture::draw(&mut paint, left, top, width, &status.capture)?
             }
+            Page::Universe | Page::Controls => {
+                let (title, help) = if self.view.page == Page::Universe {
+                    ("Universe", UNIVERSE_HELP)
+                } else {
+                    ("Controls", CONTROLS_HELP)
+                };
+                paint.text([left, top + 22.0], title, 28.0, TEXT, true, false)?;
+                for (line, row) in wrap(help, width, 16.0).into_iter().enumerate() {
+                    paint.text(
+                        [left, top + 61.0 + line as f32 * 19.0],
+                        &row,
+                        16.0,
+                        SECONDARY,
+                        false,
+                        false,
+                    )?;
+                }
+            }
+            Page::DeepField => {
+                let title_height = paint.label_height("Deep field", 24.0, width - 94.0, true)?;
+                paint.text(
+                    [left, top + 22.0],
+                    "Deep field",
+                    title_height,
+                    TEXT,
+                    true,
+                    false,
+                )?;
+                for (line, row) in wrap(&deep_field_summary(&status.deep_field), width, 16.0)
+                    .into_iter()
+                    .take(2)
+                    .enumerate()
+                {
+                    paint.text(
+                        [left, top + 60.0 + line as f32 * 17.0],
+                        &row,
+                        16.0,
+                        TEXT,
+                        true,
+                        false,
+                    )?;
+                }
+                for (line, row) in wrap(&deep_field_notice(&status.deep_field), width, 14.0)
+                    .into_iter()
+                    .take(2)
+                    .enumerate()
+                {
+                    paint.text(
+                        [left, top + 95.0 + line as f32 * 16.0],
+                        &row,
+                        14.0,
+                        SECONDARY,
+                        false,
+                        false,
+                    )?;
+                }
+            }
+            Page::FormationStudio => interface_studio::draw(&mut paint, layout, &status.studio)?,
             Page::Keyboard => {
                 paint.text(
                     [left, top + 22.0],
@@ -1887,6 +2455,8 @@ impl Interface {
             if matches!(
                 control.design,
                 ControlDesign::Radial
+                    | ControlDesign::SecondaryRadial
+                    | ControlDesign::SecondaryAnchor
                     | ControlDesign::Caption
                     | ControlDesign::CaptionRail
                     | ControlDesign::Rail
@@ -1974,17 +2544,151 @@ impl Interface {
                         paint.line(p, [p[0] - 3.0, p[1] + 4.0], SECONDARY, 0.8);
                     }
                 }
-                _ => paint.text(
-                    [rect.center()[0], rect.top + 6.0],
-                    &control.label,
-                    if rect.width() < 68.0 { 14.0 } else { 16.0 },
-                    button_ink,
-                    true,
-                    true,
-                )?,
+                UiAction::FormationStudio(crate::formation_studio::Action::Edit(index)) => {
+                    interface_studio::draw_field(
+                        &mut paint,
+                        &status.studio,
+                        index,
+                        rect,
+                        button_ink,
+                    )?;
+                }
+                UiAction::CycleRoute | UiAction::CycleCameraAngle => {
+                    interface_navigation::draw_choice(
+                        &mut paint,
+                        rect,
+                        status,
+                        control.action,
+                        button_ink,
+                    )?;
+                }
+                UiAction::Capture(action) => {
+                    if !interface_capture::draw_setting(
+                        &mut paint,
+                        rect,
+                        &status.capture,
+                        action,
+                        button_ink,
+                    )? {
+                        let size =
+                            paint.label_height(&control.label, 16.0, rect.width() - 12.0, true)?;
+                        paint.text(
+                            [rect.center()[0], rect.top + 7.0],
+                            &control.label,
+                            size,
+                            button_ink,
+                            true,
+                            true,
+                        )?;
+                    }
+                }
+                _ if matches!(self.view.page, Page::Flight | Page::Navigation) => {
+                    let size =
+                        paint.label_height(&control.label, 16.0, rect.width() - 9.0, true)?;
+                    paint.text(
+                        [rect.center()[0], rect.top + 6.0],
+                        &control.label,
+                        size,
+                        button_ink,
+                        true,
+                        true,
+                    )?;
+                }
+                UiAction::FormationStudio(_) | UiAction::OpenStudio | UiAction::BackToUniverse
+                    if self.view.page == Page::FormationStudio =>
+                {
+                    let size =
+                        paint.label_height(&control.label, 14.0, rect.width() - 9.0, true)?;
+                    paint.text(
+                        [rect.center()[0], rect.top + 6.0],
+                        &control.label,
+                        size,
+                        button_ink,
+                        true,
+                        true,
+                    )?;
+                }
+                _ => {
+                    let preferred = if rect.width() < 68.0 { 14.0 } else { 16.0 };
+                    let size =
+                        paint.label_height(&control.label, preferred, rect.width() - 9.0, true)?;
+                    paint.text(
+                        [rect.center()[0], rect.top + 6.0],
+                        &control.label,
+                        size,
+                        button_ink,
+                        true,
+                        true,
+                    )?;
+                }
             }
         }
         interface_motion::collapse(paint.particles, page_start, dial, paint.scale, page_open);
+        Ok(())
+    }
+
+    fn draw_section(
+        paint: &mut Paint<'_>,
+        layout: &UiLayout,
+        open: f32,
+        section_open: f32,
+        pointer: Option<[f32; 2]>,
+        focused: Option<UiAction>,
+    ) -> Result<()> {
+        let start = paint.particles.len();
+        let controls = layout.controls.iter().chain(&layout.moving_controls);
+        let hot = |control: &UiControl| {
+            pointer.is_some_and(|point| control.rect.contains(point))
+                || focused == Some(control.action)
+        };
+        if section_open > 0.0 {
+            let children_start = paint.particles.len();
+            for angle in [-0.86, PI - 0.86] {
+                paint.arc(SECTION_CENTER, SECTION_RADIUS, angle, 1.49, 0.78, BORDER);
+            }
+            for control in controls
+                .clone()
+                .filter(|control| control.design == ControlDesign::SecondaryRadial)
+            {
+                let [x, y] = control.rect.center().map(|value| value / layout.scale);
+                let active = layout.view.page.section_child() == Some(control.action);
+                let ink = if active || hot(control) { ACCENT } else { TEXT };
+                paint.nav_icon([x, y - 9.0], control.action, ink);
+                paint.text([x, y + 3.0], &control.label, 16.0, ink, true, true)?;
+                if active || hot(control) {
+                    paint.point([x, y - 22.0], 1.25, ink);
+                }
+            }
+            interface_motion::collapse(
+                paint.particles,
+                children_start,
+                SECTION_CENTER,
+                paint.scale,
+                section_open,
+            );
+        }
+        if let Some(anchor) = controls
+            .into_iter()
+            .find(|control| control.design == ControlDesign::SecondaryAnchor)
+        {
+            let [x, y] = SECTION_CENTER;
+            let ink = if hot(anchor) { ACCENT } else { TEXT };
+            let direction = if layout.section_expanded { -1.0 } else { 1.0 };
+            paint.arc(SECTION_CENTER, 16.0, 0.0, TAU, 0.82, shade(ink, 0.58));
+            paint.line(
+                [x - 5.0, y - 2.0 * direction],
+                [x, y + 3.0 * direction],
+                ink,
+                0.95,
+            );
+            paint.line(
+                [x, y + 3.0 * direction],
+                [x + 5.0, y - 2.0 * direction],
+                ink,
+                0.95,
+            );
+        }
+        interface_motion::collapse(paint.particles, start, layout.dial, paint.scale, open);
         Ok(())
     }
 }
@@ -2231,12 +2935,61 @@ impl Paint<'_> {
                     self.line(edge[0], edge[1], color, 0.9);
                 }
             }
+            UiAction::OpenUniverse => {
+                self.arc(center, 5.5, 0.0, TAU, 0.92, color);
+                self.line([x - 9.0, y + 4.0], [x + 9.0, y - 4.0], color, 0.90);
+                self.point([x + 8.0, y - 6.0], 1.15, color);
+            }
+            UiAction::OpenCapture => {
+                self.square([x - 8.0, y - 5.0], [x + 8.0, y + 6.0], color);
+                self.arc([x + 1.0, y + 0.5], 3.1, 0.0, TAU, 0.82, color);
+                self.line([x - 5.0, y - 7.0], [x - 1.0, y - 7.0], color, 0.9);
+            }
+            UiAction::OpenDeepField => {
+                self.logo(center, 8.0, color);
+            }
+            UiAction::OpenStudio => {
+                self.line([x - 6.0, y + 6.0], [x + 5.0, y - 5.0], color, 0.95);
+                for position in [[x + 6.0, y - 6.0], [x - 4.0, y - 4.0], [x + 4.0, y + 4.0]] {
+                    self.line(
+                        [position[0] - 2.0, position[1]],
+                        [position[0] + 2.0, position[1]],
+                        color,
+                        0.78,
+                    );
+                    self.line(
+                        [position[0], position[1] - 2.0],
+                        [position[0], position[1] + 2.0],
+                        color,
+                        0.78,
+                    );
+                }
+            }
             UiAction::Controls => {
+                for (offset, line) in [(-5.0, -2.0), (0.0, 3.0), (5.0, -2.0)] {
+                    self.line([x + offset, y - 7.0], [x + offset, y + 7.0], color, 0.9);
+                    self.line(
+                        [x + offset - 2.0, y + line],
+                        [x + offset + 2.0, y + line],
+                        color,
+                        0.98,
+                    );
+                }
+            }
+            UiAction::Keyboard => {
                 self.square([x - 8.0, y - 5.0], [x + 8.0, y + 5.0], color);
                 for i in -1..=1 {
                     self.point([x + i as f32 * 4.0, y - 1.7], 1.0, color);
                 }
                 self.line([x - 3.0, y + 2.0], [x + 3.0, y + 2.0], color, 0.9);
+            }
+            UiAction::Mouse => {
+                self.arc([x, y - 2.0], 4.6, PI, PI, 0.87, color);
+                self.arc([x, y + 3.0], 4.6, 0.0, PI, 0.87, color);
+                for side in [-4.6, 4.6] {
+                    self.line([x + side, y - 2.0], [x + side, y + 3.0], color, 0.87);
+                }
+                self.line([x, y - 5.2], [x, y - 1.5], color, 1.02);
             }
             UiAction::Display => {
                 self.square([x - 8.0, y - 6.0], [x + 8.0, y + 4.0], color);
@@ -2271,6 +3024,47 @@ mod tests {
         );
         interface.focus_next(&layout, true);
         assert_eq!(interface.focused_action(&layout), Some(UiAction::Close));
+    }
+
+    #[test]
+    fn travel_and_space_labels_agree_with_accessibility_descriptions() {
+        let mut interface = Interface::new();
+        interface.set_motion_enabled(false);
+        let status = UiStatus::default();
+        let guide = interface.layout(640, 480, 96, &status);
+        assert!(guide.description.starts_with("Travel guide step"));
+        assert!(
+            guide
+                .controls
+                .iter()
+                .any(|control| { control.action == UiAction::Flight && control.label == "Travel" })
+        );
+        interface.activate(UiAction::Flight);
+        let travel = interface.layout(640, 480, 96, &status);
+        assert!(travel.description.starts_with("Travel. Manual travel."));
+        interface.activate(UiAction::OpenNavigation);
+        let navigation = interface.layout(640, 480, 96, &status);
+        assert!(
+            navigation
+                .description
+                .starts_with("Navigation. Travel speed")
+        );
+        assert!(navigation.controls.iter().any(|control| {
+            control.action == UiAction::BackToFlight && control.label == "‹ Travel"
+        }));
+        interface.activate(UiAction::Mouse);
+        let mouse = interface.layout(640, 480, 96, &status);
+        assert!(mouse.description.contains("over the space view"));
+        interface.activate(UiAction::OpenStudio);
+        let studio = interface.layout(640, 480, 96, &status);
+        assert!(
+            studio
+                .description
+                .starts_with("Formation studio. Travel paused.")
+        );
+        interface.activate(UiAction::ToggleMenu);
+        let hidden = interface.layout(640, 480, 96, &status);
+        assert!(hidden.description.starts_with("PixShell space view."));
     }
 
     #[test]
@@ -2563,6 +3357,91 @@ mod tests {
     }
 
     #[test]
+    fn universe_children_switch_between_the_section_wheel_and_compact_panel() {
+        let mut ui = Interface::new();
+        ui.set_motion_enabled(false);
+        let status = UiStatus::default();
+        ui.activate(UiAction::OpenUniverse);
+        for (size, design) in [
+            ([1280, 720], ControlDesign::SecondaryRadial),
+            ([640, 480], ControlDesign::Button),
+        ] {
+            let [width, height] = size;
+            let layout = ui.layout(width, height, 96, &status);
+            assert_eq!(layout.view.page, Page::Universe);
+            let wheel = design == ControlDesign::SecondaryRadial;
+            assert_eq!(
+                ui.action_is_available(&layout, UiAction::ToggleSection),
+                wheel
+            );
+            for action in [UiAction::OpenDeepField, UiAction::OpenStudio] {
+                let mut matches = layout
+                    .controls
+                    .iter()
+                    .filter(|control| control.action == action);
+                let control = matches.next().unwrap();
+                assert_eq!(control.design, design);
+                assert_eq!(layout.action_at(control.rect.center()), Some(action));
+                assert!(matches.next().is_none());
+            }
+            ui.focus_control(&layout, Some(UiAction::OpenDeepField));
+            ui.activate(UiAction::OpenDeepField);
+            let field = ui.layout(width, height, 96, &status);
+            assert_eq!(field.view.page.action(), UiAction::OpenUniverse);
+            assert_eq!(ui.focused_action(&field), Some(UiAction::BackToUniverse));
+            ui.activate(UiAction::BackToUniverse);
+            let returned = ui.layout(width, height, 96, &status);
+            assert_eq!(ui.focused_action(&returned), Some(UiAction::OpenDeepField));
+        }
+    }
+
+    #[test]
+    fn collapsing_the_section_moves_its_own_controls_and_restores_the_same_paths() {
+        let mut ui = Interface::new();
+        let status = UiStatus::default();
+        ui.set_motion_enabled(false);
+        ui.activate(UiAction::OpenUniverse);
+        ui.set_motion_enabled(true);
+        let opened = ui.layout(1280, 720, 96, &status);
+        ui.focus_control(&opened, Some(UiAction::ToggleSection));
+        ui.activate(UiAction::ToggleSection);
+        ui.tick(0.10);
+        let closing = ui.layout(1280, 720, 96, &status);
+        assert!(closing.moving_controls.iter().any(|control| {
+            control.action == UiAction::OpenStudio
+                && control.design == ControlDesign::SecondaryRadial
+        }));
+        assert!(closing.controls.iter().any(|control| {
+            control.action == UiAction::OpenStudio && control.design == ControlDesign::Button
+        }));
+        assert!(closing.contains_panel(closing.panel.unwrap().center()));
+        assert_eq!(ui.focused_action(&closing), Some(UiAction::ToggleSection));
+        finish_transition(&mut ui);
+        let collapsed = ui.layout(1280, 720, 96, &status);
+        assert!(collapsed.moving_controls.is_empty());
+        assert!(collapsed.controls.iter().any(|control| {
+            control.action == UiAction::ToggleSection
+                && control.label == "Expand Universe navigation"
+        }));
+        ui.activate(UiAction::Controls);
+        finish_transition(&mut ui);
+        let controls = ui.layout(1280, 720, 96, &status);
+        assert!(controls.controls.iter().any(|control| {
+            control.action == UiAction::Keyboard && control.design == ControlDesign::SecondaryRadial
+        }));
+        ui.activate(UiAction::OpenUniverse);
+        finish_transition(&mut ui);
+        ui.activate(UiAction::ToggleSection);
+        ui.set_motion_enabled(false);
+        let reopened = ui.layout(1280, 720, 96, &status);
+        assert!(reopened.controls.iter().any(|control| {
+            control.action == UiAction::OpenStudio
+                && control.design == ControlDesign::SecondaryRadial
+        }));
+        assert!(reopened.moving_controls.is_empty());
+    }
+
+    #[test]
     fn short_and_high_dpi_windows_keep_every_panel_control_inside_the_render_area() {
         let mut ui = Interface::new();
         ui.set_motion_enabled(false);
@@ -2598,6 +3477,10 @@ mod tests {
             for action in [
                 UiAction::Guide,
                 UiAction::Flight,
+                UiAction::OpenNavigation,
+                UiAction::OpenCapture,
+                UiAction::OpenUniverse,
+                UiAction::OpenDeepField,
                 UiAction::Controls,
                 UiAction::Keyboard,
                 UiAction::Mouse,
@@ -2625,9 +3508,22 @@ mod tests {
                 let dial: Vec<_> = layout
                     .controls
                     .iter()
-                    .filter(|control| control.design == ControlDesign::Radial)
+                    .filter(|control| {
+                        matches!(
+                            control.design,
+                            ControlDesign::Radial
+                                | ControlDesign::SecondaryRadial
+                                | ControlDesign::SecondaryAnchor,
+                        )
+                    })
                     .collect();
-                assert_eq!(dial.len(), MENU_PAGES.len() + 1);
+                let section_count =
+                    if layout.section_visible && layout.view.page.section().is_some() {
+                        3
+                    } else {
+                        0
+                    };
+                assert_eq!(dial.len(), MENU_PAGES.len() + 1 + section_count);
                 for (i, control) in dial.iter().enumerate() {
                     let rect = control.rect;
                     assert_eq!(layout.action_at(rect.center()), Some(control.action));
@@ -2667,7 +3563,7 @@ mod tests {
     }
 
     #[test]
-    fn guide_reflows_all_twelve_steps() {
+    fn guide_reflows_every_step_without_overlapping_controls() {
         let mut ui = Interface::new();
         ui.set_motion_enabled(false);
         let status = UiStatus::default();
@@ -2676,6 +3572,7 @@ mod tests {
             let text = layout.guide_text.unwrap();
             assert_eq!(text.body.join(" "), step.body);
             let panel = layout.panel.unwrap();
+            assert!(panel.bottom <= 360.01);
             let progress = panel.height() / layout.scale - 72.0;
             assert!(text.body_top() + text.body.len() as f32 * 22.0 < progress);
             ui.activate(UiAction::NextGuide);
@@ -2962,7 +3859,7 @@ mod tests {
         interface.draw(&layout, &status, &mut original).unwrap();
 
         interface.activate(UiAction::About);
-        interface.tick(0.17);
+        interface.tick(TRANSITION_TIME * 0.25);
         let moving_layout = interface.layout(1040, 690, 96, &status);
         assert!(moving_layout.action_at([568.0, 347.0]).is_none());
         let mut moving = Vec::new();

@@ -344,6 +344,7 @@ fn spectrum(temperature: f64) -> [f64; 3] {
     })
 }
 
+#[derive(Clone)]
 pub(crate) struct Random(pub(crate) u64);
 
 impl Random {

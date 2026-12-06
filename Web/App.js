@@ -116,7 +116,57 @@ const menuMarks = {
     strokes: [[[8, 7.65], [8, 11.5]]],
     points: [[8, 4.55]],
   },
+  keyboard: {
+    frame: [.6, 3.5, 15.4, 12.5, 1.2],
+    strokes: [[[5.2, 9.5], [10.8, 9.5]]],
+    points: [[3.3, 6.6], [6.4, 6.6], [9.6, 6.6], [12.7, 6.6], [3.3, 9.5], [12.7, 9.5]],
+  },
+  mouse: {
+    frame: [3.6, 1.1, 12.4, 14.9, 4.4],
+    strokes: [[[8, 4.2], [8, 6.5]]],
+  },
+  documentation: {
+    strokes: [
+      [[8, 3], [4, 2.2], [1.1, 3], [1.1, 12.8], [4.1, 12], [8, 13.4], [11.9, 12], [14.9, 12.8], [14.9, 3], [12, 2.2], [8, 3], [8, 13.4]],
+    ],
+  },
+  community: {
+    rings: [[5, 5, 2.2], [11.8, 5.7, 1.8]],
+    strokes: [[[1, 13.1], [1.4, 10.4], [5, 9], [8.6, 10.4], [9, 13.1]], [[10, 9.2], [13.2, 9.5], [14.9, 11], [15, 13.1]]],
+  },
+  source: {
+    strokes: [[[5.2, 3.7], [1, 8], [5.2, 12.3]], [[10.8, 3.7], [15, 8], [10.8, 12.3]], [[9.5, 2.7], [6.5, 13.3]]],
+  },
+  store: {
+    frame: [2, 5.9, 14, 14.7, 1.2],
+    strokes: [[[5, 5.9], [5, 3.4], [6.5, 1.9], [9.5, 1.9], [11, 3.4], [11, 5.9]]],
+  },
 };
+
+const secondaryOrbits = {
+  controls: {center: [160, 102], radius: 73, sectors: [[180, 0]]},
+  about: {center: [180, 138], radius: 110, sectors: [[-125, -235], [-55, 55]]},
+};
+const orbitAngles = new WeakMap();
+for (const orbit of document.querySelectorAll("[data-orbit]")) {
+  const {center, radius, sectors} = secondaryOrbits[orbit.dataset.orbit];
+  const otherEdition = embedded ? ".community-external" : ".community-embedded";
+  const angles = [];
+  orbit.style.setProperty("--orbit-width", `${center[0] * 2}px`);
+  orbit.style.setProperty("--orbit-height", `${center[1] * 2}px`);
+  for (const [index, group] of [...orbit.querySelectorAll("[data-orbit-group]")].entries()) {
+    const [start, end] = sectors[index];
+    const options = [...group.querySelectorAll(".orbit-option")].filter((option) => !option.matches(otherEdition));
+    options.forEach((option, slot) => {
+      const degrees = options.length > 1 ? start + (end - start) * slot / (options.length - 1) : (start + end) / 2;
+      const angle = degrees * Math.PI / 180;
+      angles.push(angle);
+      option.style.setProperty("--orbit-x", `${center[0] + radius * Math.cos(angle)}px`);
+      option.style.setProperty("--orbit-y", `${center[1] + radius * Math.sin(angle)}px`);
+    });
+  }
+  orbitAngles.set(orbit, angles);
+}
 
 function traceMark(points, emit, closed = false) {
   // Place particles at equal arc-length intervals across the whole stroke.
@@ -183,6 +233,7 @@ function layoutInterface(width, height) {
   if (layoutWidth <= 650) layout.push("narrow");
   if (layoutWidth <= 540) layout.push("stacked");
   if (layoutHeight <= 420 || (layoutWidth <= 540 && layoutHeight <= 575)) layout.push("compact");
+  if (layoutWidth >= 710 && layoutHeight >= 690) layout.push("secondary-orbit");
   const arrangement = layout.join(" ");
   if (root.dataset.interfaceLayout !== arrangement) {
     root.dataset.interfaceLayout = arrangement;
@@ -249,6 +300,16 @@ function paintMark(node, name) {
       }
       point(12, 12, "var(--light)", .62);
     }
+  } else if (name === "secondary-arcs") {
+    const orbit = node.closest("[data-orbit]");
+    const {center: [x, y], radius} = secondaryOrbits[orbit.dataset.orbit];
+    const angles = orbitAngles.get(orbit);
+    const steps = Math.round(2 * Math.PI * radius / 2.85);
+    for (let i = 0; i < steps; i += 1) {
+      const angle = i * Math.PI * 2 / steps;
+      if (angles.some((target) => Math.cos(angle - target) > Math.cos(.20))) continue;
+      point(x + radius * Math.cos(angle), y + radius * Math.sin(angle));
+    }
   } else if (menuMarks[name]) {
     paintMenuMark(menuMarks[name], point);
   } else {
@@ -275,17 +336,17 @@ addEventListener("storage", (event) => {
 });
 
 const tips = [
-  ["Flight through deep space", "The journey curves through newly generated regions. The guide loops while it is open. Pause it or step through the tour at your own pace."],
-  ["Your navigation", "The circular menu opens Guide, Flight, Controls, Display, and About. Use Flight to start or stop the journey. Choose a faster or slower speed, or use Return home to reset position and orientation."],
-  ["Fly in any direction", "Select the viewport to fly. The default W and S fly forward or backward. A and D move left and right. E and Q raise or lower the camera. Manual steering takes over the journey."],
-  ["Look and roll", "Drag the viewport or use the default arrow keys to look. Z and C roll by default. On a touch screen, drag to look and hold the flight arrows to move."],
-  ["Choose your speed", "In Flight, choose Slower or Faster to switch between Survey, Cruise and Deep travel. By default, hold Shift for a boost, R for cruise, or both for long-range travel in manual flight."],
-  ["Pass through the field", "Distant stars fade smoothly as you pass their near limit. Galaxy formations fade before crossing the camera. Use Return home in Flight to reset your position in manual flight."],
+  ["Travel through deep space", "The journey curves through newly generated regions. The guide loops while it is open. Pause it or step through the tour at your own pace."],
+  ["Your navigation", "The circular menu opens Guide, Travel, Controls, Display, and About. Open Travel to start or stop the journey, change speed, or return to your starting position."],
+  ["Move in any direction", "Select the viewport for manual travel. Use W and S to move forward or backward, A and D to move sideways, and E and Q to rise or descend. Steering takes over the journey."],
+  ["Look and roll", "Drag the viewport or use the default arrow keys to look. Z and C roll by default. On a touch screen, drag to look and hold the movement arrows to move."],
+  ["Choose your speed", "In Travel, choose Slower or Faster to switch between Survey, Cruise and Deep travel. In manual travel, hold Shift for a boost, R for cruise, or both for long-range travel."],
+  ["Pass through the field", "Distant stars fade smoothly as you pass their near limit. Galaxy formations fade before crossing the camera. Select Return home in Travel to reset your position."],
   ["Adjust your view", "Open Display for Interface scale and Render size. Interface scale changes the controls and text. Render size sets the universe resolution. Display also shows the physical viewport and drawn frame."],
-  ["Fly with a clear view", "Use the control icon in the title bar or the center of the circular menu to hide the interface while the journey continues. Restore it to resume the guide where you left it."],
+  ["View space without controls", "Use the control icon in the title bar or the center of the circular menu to hide the interface while the journey continues. Restore it to resume the guide where you left it."],
   ["Use the guide your way", "Tab reaches the controls. Enter or Space activates a button. Back, Next and Replay let you steer this guide. It loops until you pause or skip it."],
-  ["Find information and policies", "In About, Project links to Documentation, Community, GitHub, and the Microsoft Store. Policies contains Privacy, Terms, and License."],
-  ["Choose your controls", "Open Controls, then Keyboard, to change a shortcut. Select a command and press its new key. Escape cancels the change. Mouse explains how to steer with a mouse or touch."],
+  ["Find information and policies", "About opens a second menu. Project links to Documentation, Community, GitHub, and the Microsoft Store. Policies contains Privacy, Terms, and License. Both groups use rows when space is limited."],
+  ["Choose your controls", "Controls opens a second menu for Keyboard and Mouse. Choose Keyboard, select a command, and press its new key. Escape cancels the change. Mouse explains how to steer with a mouse or touch."],
   ["Explore in your browser", "WebAssembly generates the survey around your view as you travel. The Windows edition preloads its complete finite starting catalog and offers Direct3D acceleration."],
 ];
 const guideStepMilliseconds = 10_000;
@@ -815,7 +876,7 @@ function updateControls() {
   reset.disabled = !ready;
   for (const pad of document.querySelectorAll("[data-flight]")) pad.disabled = !ready;
   if (!ready) return;
-  state.textContent = journeyActive ? "Journey active" : "Manual flight";
+  state.textContent = journeyActive ? "Journey active" : "Manual travel";
   state.dataset.active = String(journeyActive);
   byId("gear").textContent = speeds[gear];
   journey.textContent = journeyActive ? "Stop journey" : "Start journey";

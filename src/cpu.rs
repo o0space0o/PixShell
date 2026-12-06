@@ -1,3 +1,4 @@
+use std::collections::TryReserveError;
 use std::mem::size_of;
 use std::ptr::{NonNull, null_mut};
 use std::slice;
@@ -10,12 +11,14 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::core::{Error, Result};
 
-use crate::render::{ProjectedStar, SoftwareRaster};
+use crate::deep_field::{FieldLayer, Preview};
+use crate::render::{ProjectedStar, SoftwareRaster, StudioSky};
 
 pub struct Renderer {
     hwnd: HWND,
     surface: Option<Surface>,
     raster: SoftwareRaster,
+    studio_sky: Option<StudioSky>,
 }
 
 impl Renderer {
@@ -26,10 +29,134 @@ impl Renderer {
             hwnd,
             surface: None,
             raster: SoftwareRaster::default(),
+            studio_sky: None,
         })
     }
 
+    #[cfg(test)]
     pub fn draw(&mut self, width: u32, height: u32, stars: &[ProjectedStar]) -> Result<()> {
+        self.draw_with_formation(width, height, stars, stars.len(), None)
+    }
+
+    pub(crate) fn draw_with_formation(
+        &mut self,
+        width: u32,
+        height: u32,
+        stars: &[ProjectedStar],
+        sky_count: usize,
+        formation: Option<&Preview<'_>>,
+    ) -> Result<()> {
+        self.draw_frame([width, height], |raster, _, pixels| {
+            raster
+                .draw_with_formation([width, height], stars, sky_count, formation, pixels)
+                .map_err(frame_allocation_error)
+        })
+    }
+
+    pub(crate) fn prepare_studio_sky(
+        &mut self,
+        size: [u32; 2],
+        sky: &[ProjectedStar],
+    ) -> Result<()> {
+        if size.contains(&0) {
+            return Err(Error::new(
+                E_INVALIDARG,
+                "Invalid studio background dimensions",
+            ));
+        }
+        let prepared = StudioSky::new(size, sky).map_err(frame_allocation_error)?;
+        self.studio_sky = Some(prepared);
+        Ok(())
+    }
+
+    pub(crate) fn draw_with_field(
+        &mut self,
+        width: u32,
+        height: u32,
+        stars: &[ProjectedStar],
+        layers: &[FieldLayer<'_>],
+    ) -> Result<()> {
+        validate_field_layers(stars, layers)?;
+        self.draw_frame([width, height], |raster, _, pixels| {
+            raster
+                .draw_with_field([width, height], stars, layers, pixels)
+                .map_err(frame_allocation_error)
+        })
+    }
+
+    pub(crate) fn prepare_studio_field(
+        &mut self,
+        size: [u32; 2],
+        stars: &[ProjectedStar],
+        layers: &[FieldLayer<'_>],
+    ) -> Result<()> {
+        if size.contains(&0) {
+            return Err(Error::new(E_INVALIDARG, "Invalid Studio field dimensions"));
+        }
+        validate_field_layers(stars, layers)?;
+        let prepared =
+            StudioSky::from_field(size, stars, layers).map_err(frame_allocation_error)?;
+        self.studio_sky = Some(prepared);
+        Ok(())
+    }
+
+    pub(crate) fn draw_with_studio_sky(
+        &mut self,
+        width: u32,
+        height: u32,
+        stars: &[ProjectedStar],
+        formation: Option<&Preview<'_>>,
+        viewport: [u32; 4],
+    ) -> Result<()> {
+        self.draw_frame([width, height], |raster, studio_sky, pixels| {
+            let sky = studio_sky
+                .as_mut()
+                .ok_or_else(|| Error::new(E_FAIL, "The studio background is not prepared"))?;
+            raster
+                .draw_with_studio_sky([width, height], sky, stars, formation, viewport, pixels)
+                .map_err(frame_allocation_error)
+        })
+    }
+
+    pub(crate) fn capture_with_studio_sky(
+        &mut self,
+        width: u32,
+        height: u32,
+        stars: &[ProjectedStar],
+        formation: Option<&Preview<'_>>,
+        viewport: [u32; 4],
+    ) -> Result<Vec<u32>> {
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .filter(|&count| count > 0)
+            .ok_or_else(|| Error::new(E_INVALIDARG, "Invalid Studio capture dimensions"))?;
+        let sky = self
+            .studio_sky
+            .as_mut()
+            .ok_or_else(|| Error::new(E_FAIL, "The studio background is not prepared"))?;
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(pixel_count)
+            .map_err(frame_allocation_error)?;
+        pixels.resize(pixel_count, 0);
+        self.raster
+            .draw_with_studio_sky(
+                [width, height],
+                sky,
+                stars,
+                formation,
+                viewport,
+                &mut pixels,
+            )
+            .map_err(frame_allocation_error)?;
+        Ok(pixels)
+    }
+
+    fn draw_frame(
+        &mut self,
+        [width, height]: [u32; 2],
+        render: impl FnOnce(&mut SoftwareRaster, &mut Option<StudioSky>, &mut [u32]) -> Result<()>,
+    ) -> Result<()> {
         if width == 0 || height == 0 {
             return Ok(());
         }
@@ -46,14 +173,7 @@ impl Renderer {
             .surface
             .as_mut()
             .expect("a CPU presentation surface is available");
-        self.raster
-            .draw(width, height, stars, surface.pixels())
-            .map_err(|error| {
-                Error::new(
-                    E_OUTOFMEMORY,
-                    format!("CPU stellar frame allocation failed: {error}"),
-                )
-            })?;
+        render(&mut self.raster, &mut self.studio_sky, surface.pixels())?;
 
         // Flush the GDI read before Rust writes to the shared DIB again.
         let copied = unsafe {
@@ -79,6 +199,27 @@ impl Renderer {
         }
         Ok(())
     }
+}
+
+fn frame_allocation_error(error: TryReserveError) -> Error {
+    Error::new(
+        E_OUTOFMEMORY,
+        format!("CPU stellar frame allocation failed. {error}"),
+    )
+}
+
+fn validate_field_layers(stars: &[ProjectedStar], layers: &[FieldLayer<'_>]) -> Result<()> {
+    let mut start = 0;
+    for layer in layers {
+        if !(start..=layer.end).contains(&layer.start) || layer.end > stars.len() {
+            return Err(Error::new(
+                E_INVALIDARG,
+                "Invalid deep field layer boundaries",
+            ));
+        }
+        start = layer.end;
+    }
+    Ok(())
 }
 
 struct ClientDc {

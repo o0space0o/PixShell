@@ -99,7 +99,7 @@ async function checkPrimaryNavigation(page) {
       return {text: text.textContent, left, top, right, bottom, label: {left: label.left, right: label.right}, width: innerWidth};
     }),
   );
-  assert.deepEqual(links.map(({text}) => text), ["Guide", "Flight", "Controls", "Display", "About"]);
+  assert.deepEqual(links.map(({text}) => text), ["Guide", "Travel", "Controls", "Display", "About"]);
   for (const [index, item] of links.entries()) {
     assert.ok(item.left >= -1 && item.right <= item.width + 1, JSON.stringify(item));
     assert.ok(item.label.left >= item.left - 1 && item.label.right <= item.right + 1, `Clipped ${item.text} label`);
@@ -253,6 +253,98 @@ async function qualityModes(browser, origin) {
   }
 }
 
+async function secondaryNavigation(browser, origin) {
+  const context = await browser.newContext({viewport: {width: 1152, height: 768}});
+  try {
+    const page = await context.newPage();
+    await page.goto(`${origin}/`);
+    await ready(page);
+    const idle = () => page.waitForFunction(() => !document.querySelector("[data-particle-motion]"));
+
+    async function checkArrangement(id, orbit, labels) {
+      await idle();
+      const actual = await page.locator(id).evaluate((navigation) => {
+        const bounds = navigation.getBoundingClientRect();
+        const area = {left: bounds.left, right: bounds.right, top: bounds.top, bottom: bounds.bottom};
+        const options = [...navigation.querySelectorAll(".orbit-option")]
+          .filter((button) => button.getClientRects().length)
+          .map((button) => {
+            const {left, top, right, bottom} = button.getBoundingClientRect();
+            const label = button.querySelector("[data-particle-text]");
+            const text = label.getBoundingClientRect();
+            return {left, top, right, bottom, label: label.textContent, text: {
+              left: text.left, right: text.right, top: text.top, bottom: text.bottom,
+            }, position: getComputedStyle(button).position};
+          });
+        return {area, options, arcsVisible: getComputedStyle(navigation.querySelector(".orbit")).display !== "none"};
+      });
+      assert.deepEqual(actual.options.map(({label}) => label), labels);
+      assert.equal(actual.arcsVisible, orbit);
+      for (const [index, option] of actual.options.entries()) {
+        assert.equal(option.position, orbit ? "absolute" : "relative");
+        assert.ok(option.left >= actual.area.left - 1 && option.right <= actual.area.right + 1 &&
+          option.top >= actual.area.top - 1 && option.bottom <= actual.area.bottom + 1, `Out of bounds: ${option.label}`);
+        assert.ok(option.text.left >= option.left - 1 && option.text.right <= option.right + 1 &&
+          option.text.top >= option.top - 1 && option.text.bottom <= option.bottom + 1, `Clipped: ${option.label}`);
+        for (const other of actual.options.slice(index + 1)) {
+          assert.ok(option.right <= other.left + 1 || other.right <= option.left + 1 ||
+            option.bottom <= other.top + 1 || other.bottom <= option.top + 1, `${option.label} overlaps ${other.label}`);
+        }
+      }
+    }
+
+    const controls = '[data-orbit="controls"]';
+    const about = '[data-orbit="about"]';
+    const controlsOptions = ["Keyboard", "Mouse"];
+    const aboutOptions = ["Documentation", "Community", "GitHub", "Microsoft Store", "Privacy", "Terms", "License"];
+    await page.locator("#open-controls").press("Enter");
+    await page.getByRole("heading", {name: "Controls", exact: true}).waitFor();
+    await checkArrangement(controls, true, controlsOptions);
+    await page.locator("#open-keyboard").press("Enter");
+    await page.getByRole("heading", {name: "Keyboard shortcuts", exact: true}).waitFor();
+    await page.getByRole("button", {name: "Back to Controls", exact: true}).press("Enter");
+    await page.getByRole("heading", {name: "Controls", exact: true}).waitFor();
+    await idle();
+    await openAbout(page);
+    await checkArrangement(about, true, aboutOptions);
+
+    await Promise.all([
+      page.locator('#library-panel[data-particle-motion="out"]').waitFor({state: "attached"}),
+      page.locator("#open-controls").press("Enter"),
+    ]);
+    await page.setViewportSize({width: 412, height: 800});
+    await page.waitForFunction(() => !document.documentElement.dataset.interfaceLayout.includes("secondary-orbit"));
+    await page.getByRole("heading", {name: "Controls", exact: true}).waitFor();
+    await checkArrangement(controls, false, controlsOptions);
+    assert.equal(await page.locator("#library-title").evaluate((title) => title === document.activeElement), true);
+    await openAbout(page);
+    await checkArrangement(about, false, aboutOptions);
+    await page.getByRole("group", {name: "Policies"}).getByRole("button", {name: "Terms", exact: true}).click();
+    await page.getByRole("heading", {name: "Terms", exact: true}).waitFor();
+    await page.getByRole("button", {name: "Back to About", exact: true}).click();
+    await page.getByRole("heading", {name: "About PixShell", exact: true}).waitFor();
+    await idle();
+
+    await page.setViewportSize({width: 1152, height: 768});
+    await page.waitForFunction(() => document.documentElement.dataset.interfaceLayout.includes("secondary-orbit"));
+    await openDisplay(page);
+    await page.getByRole("button", {name: "150%", exact: true}).click();
+    await openAbout(page);
+    await checkArrangement(about, false, aboutOptions);
+
+    await page.emulateMedia({reducedMotion: "reduce"});
+    await page.goto(`${origin}/?embedded=1`);
+    await ready(page);
+    await page.setViewportSize({width: 1200, height: 1050});
+    await page.waitForFunction(() => document.documentElement.dataset.interfaceLayout.includes("secondary-orbit"));
+    await openAbout(page);
+    await checkArrangement(about, true, ["Documentation", "Community and GitHub", "Microsoft Store", "Privacy", "Terms", "License"]);
+    assert.equal(await page.locator("[data-particle-motion]").count(), 0);
+  } finally {
+    await context.close();
+  }
+}
+
 async function savedRenderBudget(browser, origin) {
   for (const storageAvailable of [true, false]) {
     const context = await browser.newContext({viewport: {width: 1280, height: 720}, reducedMotion: "reduce"});
@@ -354,7 +446,7 @@ async function shortViewportFlow(browser, origin) {
     await openDisplay(page);
     await checkPanelBounds(page);
     await checkPrimaryNavigation(page);
-    await page.getByText("The flight interface needs a viewport of at least 384 × 360 CSS pixels.", {exact: true}).waitFor();
+    await page.getByText("The travel interface needs a viewport of at least 384 × 360 CSS pixels.", {exact: true}).waitFor();
     assert.equal(await pad.isVisible(), false);
     await checkUnscrolledPanelRow(page.getByRole("group", {name: "Interface scale", exact: true}));
     await openAbout(page);
@@ -383,7 +475,7 @@ async function shortViewportFlow(browser, origin) {
     await page.getByRole("button", {name: "Back to Controls", exact: true}).press("Enter");
     await controlOptions.getByRole("button", {name: "Keyboard"}).press("Enter");
     await page.getByRole("heading", {name: "Keyboard shortcuts", exact: true}).waitFor();
-    const forward = page.getByRole("button", {name: /Change shortcut for Fly forward/});
+    const forward = page.getByRole("button", {name: /Change shortcut for Move forward/});
     await forward.click();
     assert.equal(await forward.getAttribute("aria-pressed"), "true");
     await page.setViewportSize({width: 383, height: 360});
@@ -576,6 +668,7 @@ try {
       });
       for (const [description, check] of [
         ["physical size and navigation", desktopFlow],
+        ["secondary particle navigation", secondaryNavigation],
         ["short embedded viewport", shortViewportFlow],
         ["minimum viewport and recovery", minimumViewportFlow],
         ["standard canvas and high-resolution modes", qualityModes],

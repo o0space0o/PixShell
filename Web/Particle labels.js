@@ -368,6 +368,13 @@ export function attachParticleLabels(canvas) {
     schedule();
   }
 
+  function layoutChanged() {
+    // A reflow can move the dial and every captured point. Finish the active
+    // request before sampling the interface at its new coordinates.
+    if (transition) settle();
+    invalidate();
+  }
+
   function exchange(request) {
     if (!canAnimate()) {
       if (transition) settle();
@@ -389,7 +396,7 @@ export function attachParticleLabels(canvas) {
     subtree: true, childList: true, characterData: true, attributes: true,
     attributeFilter: ["hidden", "disabled", "data-active", "data-controls-hidden", "aria-expanded", "aria-pressed"],
   });
-  addEventListener("resize", invalidate, {passive: true});
+  addEventListener("resize", layoutChanged, {passive: true});
   addEventListener("scroll", invalidate, {capture: true, passive: true});
   for (const preference of [forcedColors, reducedMotion]) {
     if (preference.addEventListener) preference.addEventListener("change", invalidate);
@@ -404,8 +411,7 @@ export function attachParticleLabels(canvas) {
     exchange, invalidate, registerMark: (node, dots) => marks.set(node, dots),
     setInterfaceScale(scale) {
       interfaceScale = scale;
-      if (transition) settle();
-      invalidate();
+      layoutChanged();
     },
   };
 }

@@ -2,7 +2,12 @@ use std::collections::TryReserveError;
 
 use crate::camera::{View, cross, dot};
 
-pub const STAR_SUPPORT: f32 = 3.0;
+#[path = "../Formation/src/point_spread.rs"]
+mod point_spread;
+
+use point_spread::weight as point_weight;
+
+pub const STAR_SUPPORT: f32 = point_spread::SUPPORT;
 
 /// A point-spread particle in physical pixels and linear-light RGB.
 #[repr(C)]
@@ -123,6 +128,217 @@ pub struct SoftwareRaster {
     srgb: SrgbEncoder,
 }
 
+#[cfg(windows)]
+pub(crate) struct StudioSky {
+    size: [usize; 2],
+    linear: Vec<[f32; 3]>,
+    scaled_size: [usize; 2],
+    scaled: Vec<u32>,
+}
+
+// Nine samples of a normalized binomial kernel. Each pass operates on the
+// parked linear HDR image, before the studio maps it to display brightness.
+#[cfg(windows)]
+const STUDIO_BLUR_WEIGHTS: [f32; 9] = [
+    1.0 / 256.0,
+    8.0 / 256.0,
+    28.0 / 256.0,
+    56.0 / 256.0,
+    70.0 / 256.0,
+    56.0 / 256.0,
+    28.0 / 256.0,
+    8.0 / 256.0,
+    1.0 / 256.0,
+];
+
+#[cfg(windows)]
+fn blur_studio_sky(size: [usize; 2], linear: &mut [[f32; 3]]) -> Result<(), TryReserveError> {
+    let mut scratch = Vec::new();
+    scratch.try_reserve_exact(linear.len())?;
+    scratch.resize(linear.len(), [0.0; 3]);
+    studio_blur_pass::<true>(size, linear, &mut scratch);
+    studio_blur_pass::<false>(size, &scratch, linear);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn studio_blur_pass<const HORIZONTAL: bool>(
+    [width, height]: [usize; 2],
+    input: &[[f32; 3]],
+    output: &mut [[f32; 3]],
+) {
+    let paint = |first_row: usize, output: &mut [[f32; 3]]| {
+        for (row, pixels) in output.chunks_exact_mut(width).enumerate() {
+            let y = first_row + row;
+            for (x, pixel) in pixels.iter_mut().enumerate() {
+                let mut color = [0.0; 3];
+                for (tap, weight) in STUDIO_BLUR_WEIGHTS.into_iter().enumerate() {
+                    let delta = tap as isize - 4;
+                    let index = if HORIZONTAL {
+                        y * width + x.saturating_add_signed(delta).min(width - 1)
+                    } else {
+                        y.saturating_add_signed(delta).min(height - 1) * width + x
+                    };
+                    let [red, green, blue] = input[index];
+                    color[0] += red * weight;
+                    color[1] += green * weight;
+                    color[2] += blue * weight;
+                }
+                *pixel = color;
+            }
+        }
+    };
+    if output.len() >= 256 * 256 {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8);
+        let rows_per_worker = height.div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (worker, rows) in output.chunks_mut(rows_per_worker * width).enumerate() {
+                let paint = &paint;
+                scope.spawn(move || paint(worker * rows_per_worker, rows));
+            }
+        });
+    } else {
+        paint(0, output);
+    }
+}
+
+#[cfg(windows)]
+impl StudioSky {
+    pub(crate) fn new(size: [u32; 2], stars: &[ProjectedStar]) -> Result<Self, TryReserveError> {
+        Self::capture(size, |raster, width, height| {
+            raster.accumulate(width, height, stars)
+        })
+    }
+
+    pub(crate) fn from_field(
+        size: [u32; 2],
+        stars: &[ProjectedStar],
+        layers: &[crate::deep_field::FieldLayer<'_>],
+    ) -> Result<Self, TryReserveError> {
+        Self::capture(size, |raster, width, height| {
+            raster.accumulate_field(width, height, stars, layers)
+        })
+    }
+
+    fn capture(
+        size: [u32; 2],
+        draw: impl FnOnce(&mut SoftwareRaster, usize, usize) -> Result<(), TryReserveError>,
+    ) -> Result<Self, TryReserveError> {
+        let [width, height] = size.map(|extent| extent as usize);
+        let mut raster = SoftwareRaster::default();
+        raster.reserve_accumulator(width * height)?;
+        draw(&mut raster, width, height)?;
+        blur_studio_sky([width, height], &mut raster.linear)?;
+        Ok(Self {
+            size: [width, height],
+            linear: raster.linear,
+            scaled_size: [0; 2],
+            scaled: Vec::new(),
+        })
+    }
+
+    fn scale_to(&mut self, size: [usize; 2], srgb: &SrgbEncoder) -> Result<(), TryReserveError> {
+        if self.scaled_size == size {
+            return Ok(());
+        }
+        let [width, height] = size;
+        let count = width * height;
+        let horizontal_scale = self.size[0] as f32 / width as f32;
+        let vertical_scale = self.size[1] as f32 / height as f32;
+        let mut columns = Vec::new();
+        columns.try_reserve_exact(width)?;
+        columns.extend((0..width).map(|x| SkySampleAxis::new(x, horizontal_scale, self.size[0])));
+        self.scaled
+            .try_reserve_exact(count.saturating_sub(self.scaled.len()))?;
+        self.scaled.resize(count, 0);
+        let [low_width, low_height] = self.size;
+        let linear = &self.linear;
+        let paint = |first_row, pixels: &mut [u32]| {
+            for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
+                let vertical = SkySampleAxis::new(first_row + y, vertical_scale, low_height);
+                for (output, horizontal) in row.iter_mut().zip(&columns) {
+                    *output = srgb.pixel(Self::bilinear(linear, low_width, *horizontal, vertical));
+                }
+            }
+        };
+        if count >= 1024 * 768 {
+            let workers = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(8);
+            let rows_per_worker = height.div_ceil(workers);
+            std::thread::scope(|scope| {
+                for (worker, rows) in self.scaled.chunks_mut(rows_per_worker * width).enumerate() {
+                    let paint = &paint;
+                    scope.spawn(move || paint(worker * rows_per_worker, rows));
+                }
+            });
+        } else {
+            paint(0, &mut self.scaled);
+        }
+        self.scaled_size = size;
+        Ok(())
+    }
+
+    fn linear_at(&self, x: usize, y: usize) -> [f32; 3] {
+        let horizontal = SkySampleAxis::new(
+            x,
+            self.size[0] as f32 / self.scaled_size[0] as f32,
+            self.size[0],
+        );
+        let vertical = SkySampleAxis::new(
+            y,
+            self.size[1] as f32 / self.scaled_size[1] as f32,
+            self.size[1],
+        );
+        Self::bilinear(&self.linear, self.size[0], horizontal, vertical)
+    }
+
+    fn bilinear(
+        samples: &[[f32; 3]],
+        width: usize,
+        horizontal: SkySampleAxis,
+        vertical: SkySampleAxis,
+    ) -> [f32; 3] {
+        let upper_left = samples[vertical.first * width + horizontal.first];
+        let upper_right = samples[vertical.first * width + horizontal.second];
+        let lower_left = samples[vertical.second * width + horizontal.first];
+        let lower_right = samples[vertical.second * width + horizontal.second];
+        let light: [f32; 3] = std::array::from_fn(|channel| {
+            let top = upper_left[channel]
+                + horizontal.weight * (upper_right[channel] - upper_left[channel]);
+            let bottom = lower_left[channel]
+                + horizontal.weight * (lower_right[channel] - lower_left[channel]);
+            top + vertical.weight * (bottom - top)
+        });
+        let peak = light.into_iter().fold(0.0, f32::max);
+        light.map(|value| value * (0.16 / (1.0 + peak)))
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct SkySampleAxis {
+    first: usize,
+    second: usize,
+    weight: f32,
+}
+
+#[cfg(windows)]
+impl SkySampleAxis {
+    fn new(coordinate: usize, scale: f32, extent: usize) -> Self {
+        let last = extent - 1;
+        let sample = ((coordinate as f32 + 0.5) * scale - 0.5).clamp(0.0, last as f32);
+        let first = sample as usize;
+        Self {
+            first,
+            second: (first + 1).min(last),
+            weight: sample - first as f32,
+        }
+    }
+}
+
 impl SoftwareRaster {
     /// Renders top-down opaque pixels in the platform's presentation order.
     /// The output slice must have exactly `width * height` pixels.
@@ -133,42 +349,219 @@ impl SoftwareRaster {
         stars: &[ProjectedStar],
         pixels: &mut [u32],
     ) -> Result<(), TryReserveError> {
+        self.draw_layers(
+            [width, height],
+            stars,
+            pixels,
+            |raster, width, height, stars| raster.accumulate(width, height, stars),
+        )
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn draw_with_formation(
+        &mut self,
+        size: [u32; 2],
+        stars: &[ProjectedStar],
+        sky_count: usize,
+        formation: Option<&crate::deep_field::Preview<'_>>,
+        pixels: &mut [u32],
+    ) -> Result<(), TryReserveError> {
+        let Some(formation) = formation else {
+            return self.draw(size[0], size[1], stars, pixels);
+        };
+        self.draw_layers(size, stars, pixels, |raster, width, height, stars| {
+            let (sky, controls) = stars.split_at(sky_count);
+            raster.accumulate(width, height, sky)?;
+            raster.accumulate_formation(
+                width,
+                formation.bounds.map(|coordinate| coordinate as usize),
+                formation,
+                None,
+            );
+            raster.accumulate(width, height, controls)
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn draw_with_field(
+        &mut self,
+        size: [u32; 2],
+        stars: &[ProjectedStar],
+        layers: &[crate::deep_field::FieldLayer<'_>],
+        pixels: &mut [u32],
+    ) -> Result<(), TryReserveError> {
+        self.draw_layers(size, stars, pixels, |raster, width, height, stars| {
+            raster.accumulate_field(width, height, stars, layers)
+        })
+    }
+
+    #[cfg(windows)]
+    fn accumulate_field(
+        &mut self,
+        width: usize,
+        height: usize,
+        stars: &[ProjectedStar],
+        layers: &[crate::deep_field::FieldLayer<'_>],
+    ) -> Result<(), TryReserveError> {
+        let mut start = 0;
+        for layer in layers {
+            self.accumulate(width, height, &stars[start..layer.start])?;
+            let [left, top, right, bottom] =
+                layer.preview.bounds.map(|coordinate| coordinate as usize);
+            self.accumulate_formation(
+                width,
+                [left, top, right.min(width), bottom.min(height)],
+                &layer.preview,
+                None,
+            );
+            self.accumulate(width, height, &stars[layer.start..layer.end])?;
+            start = layer.end;
+        }
+        self.accumulate(width, height, &stars[start..])
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn draw_with_studio_sky(
+        &mut self,
+        size: [u32; 2],
+        sky: &mut StudioSky,
+        stars: &[ProjectedStar],
+        formation: Option<&crate::deep_field::Preview<'_>>,
+        viewport: [u32; 4],
+        pixels: &mut [u32],
+    ) -> Result<(), TryReserveError> {
+        let [width, height] = size.map(|extent| extent as usize);
+        assert_eq!(width.checked_mul(height), Some(pixels.len()));
+        self.reserve_accumulator(pixels.len())?;
+        sky.scale_to([width, height], &self.srgb)?;
+        let [left, top, right, bottom] = viewport.map(|coordinate| coordinate as usize);
+        let left = left.min(width);
+        let right = right.clamp(left, width);
+        let top = top.min(height);
+        let bottom = bottom.clamp(top, height);
+
+        if let Some(formation) = formation {
+            let [from_x, from_y, to_x, to_y] =
+                formation.bounds.map(|coordinate| coordinate as usize);
+            self.accumulate_formation(
+                width,
+                [
+                    from_x.max(left),
+                    from_y.max(top),
+                    to_x.min(right),
+                    to_y.min(bottom),
+                ],
+                formation,
+                Some(sky),
+            );
+        }
+        let result = self.accumulate(width, height, stars);
+        pixels.copy_from_slice(&sky.scaled);
+        self.write_touched_pixels(pixels, |index, light| {
+            let background = sky.linear_at(index % width, index / width);
+            std::array::from_fn(|channel| background[channel] + light[channel])
+        });
+        result
+    }
+
+    fn draw_layers(
+        &mut self,
+        [width, height]: [u32; 2],
+        stars: &[ProjectedStar],
+        pixels: &mut [u32],
+        accumulate: impl FnOnce(
+            &mut Self,
+            usize,
+            usize,
+            &[ProjectedStar],
+        ) -> Result<(), TryReserveError>,
+    ) -> Result<(), TryReserveError> {
         let width = width as usize;
         let height = height as usize;
         assert_eq!(width.checked_mul(height), Some(pixels.len()));
 
-        if self.linear.len() < pixels.len() {
-            self.linear
-                .try_reserve_exact(pixels.len() - self.linear.len())?;
-        }
-        self.linear.resize(pixels.len(), [0.0; 3]);
+        self.reserve_accumulator(pixels.len())?;
+        let result = accumulate(self, width, height, stars);
+        pixels.fill(0xff00_0000);
+        self.write_touched_pixels(pixels, |_, light| light);
+        result
+    }
 
-        let blocks = pixels.len().div_ceil(64);
+    fn reserve_accumulator(&mut self, count: usize) -> Result<(), TryReserveError> {
+        if self.linear.len() < count {
+            self.linear.try_reserve_exact(count - self.linear.len())?;
+        }
+        self.linear.resize(count, [0.0; 3]);
+
+        let blocks = count.div_ceil(64);
         if self.touched.len() < blocks {
             self.touched
                 .try_reserve_exact(blocks - self.touched.len())?;
         }
         self.touched.resize(blocks, 0);
+        Ok(())
+    }
 
-        let result = self.accumulate(width, height, stars);
-        pixels.fill(0xff00_0000);
+    fn write_touched_pixels(
+        &mut self,
+        pixels: &mut [u32],
+        composite: impl Fn(usize, [f32; 3]) -> [f32; 3],
+    ) {
         for (block, map) in self.touched.iter_mut().enumerate() {
             let mut pending = std::mem::take(map);
             while pending != 0 {
                 let index = 64 * block + pending.trailing_zeros() as usize;
                 pending &= pending - 1;
-                let [red, green, blue] = std::mem::take(&mut self.linear[index]);
-                let red = self.srgb.encode(red);
-                let green = self.srgb.encode(green);
-                let blue = self.srgb.encode(blue);
-                pixels[index] = if cfg!(target_arch = "wasm32") {
-                    0xff00_0000 | blue << 16 | green << 8 | red
-                } else {
-                    0xff00_0000 | red << 16 | green << 8 | blue
-                };
+                let light = std::mem::take(&mut self.linear[index]);
+                pixels[index] = self.srgb.pixel(composite(index, light));
             }
         }
-        result
+    }
+
+    #[cfg(windows)]
+    fn accumulate_formation(
+        &mut self,
+        width: usize,
+        [left, top, right, bottom]: [usize; 4],
+        formation: &crate::deep_field::Preview<'_>,
+        backdrop: Option<&StudioSky>,
+    ) {
+        use pixshell_formation::volume::Channels;
+
+        if right <= left || bottom <= top || formation.intensity <= 0.0 {
+            return;
+        }
+        for y in top..bottom {
+            for x in left..right {
+                let light = formation.volume.transport_pixel(
+                    formation.projection,
+                    [x as f32 + 0.5, y as f32 + 0.5],
+                    Channels::Composite,
+                );
+                if light.radiance == [0.0; 3] && light.transmission == [1.0; 3] {
+                    continue;
+                }
+                let visible = 1.0
+                    - formation.intensity * (1.0 - light.transmission.iter().sum::<f32>() / 3.0);
+                let index = y * width + x;
+                self.touched[index / 64] |= 1_u64 << (index % 64);
+                for (destination, radiance) in self.linear[index].iter_mut().zip(light.radiance) {
+                    *destination = *destination * visible
+                        + radiance * formation.intensity * formation.exposure;
+                }
+                if visible < 1.0
+                    && let Some(backdrop) = backdrop
+                {
+                    // The cached sky is added when the touched pixels are resolved. Keep
+                    // its extinguished light as a signed delta until the final composite.
+                    for (destination, background) in
+                        self.linear[index].iter_mut().zip(backdrop.linear_at(x, y))
+                    {
+                        *destination -= background * (1.0 - visible);
+                    }
+                }
+            }
+        }
     }
 
     fn accumulate(
@@ -337,38 +730,6 @@ fn sample_span(center: f32, support: f32, length: usize) -> std::ops::Range<usiz
     first.min(length)..end.min(length)
 }
 
-fn gaussian(delta: f32, sigma: f32) -> f32 {
-    let normalized = delta / sigma;
-    (-0.5 * normalized * normalized).exp()
-}
-
-fn point_weight(delta: f32, sigma: f32, response: f32) -> f32 {
-    if response == 0.0 {
-        return gaussian(delta, sigma);
-    }
-    let distance = delta.abs();
-    let inverse = std::f32::consts::FRAC_1_SQRT_2 / sigma;
-    let upper = error_function((distance + 0.5) * inverse);
-    let lower = error_function((distance - 0.5) * inverse);
-    let integrated = 1.253_314_1 * sigma * (upper - lower).max(0.0);
-    let centered = if response == 1.0 || distance > STAR_SUPPORT * sigma {
-        0.0
-    } else {
-        gaussian(distance, sigma) * (1.0 - response)
-    };
-    centered + integrated * response
-}
-
-/// Abramowitz and Stegun 7.1.26. The shader uses the same coefficients.
-fn error_function(x: f32) -> f32 {
-    let squared = x * x;
-    let t = (1.0 + 0.327_591_1 * x.abs()).recip();
-    let polynomial = ((((1.061_405_4 * t - 1.453_152_1) * t + 1.421_413_8) * t - 0.284_496_72) * t
-        + 0.254_829_6)
-        * t;
-    (1.0 - polynomial * (-squared).exp()).copysign(x)
-}
-
 const ENCODER_INTERVALS: usize = 4096;
 
 struct SrgbEncoder {
@@ -414,6 +775,17 @@ impl Default for SrgbEncoder {
 }
 
 impl SrgbEncoder {
+    fn pixel(&self, [red, green, blue]: [f32; 3]) -> u32 {
+        let red = self.encode(red);
+        let green = self.encode(green);
+        let blue = self.encode(blue);
+        if cfg!(target_arch = "wasm32") {
+            0xff00_0000 | blue << 16 | green << 8 | red
+        } else {
+            0xff00_0000 | red << 16 | green << 8 | blue
+        }
+    }
+
     fn encode(&self, linear: f32) -> u32 {
         let linear = linear.clamp(0.0, 1.0);
         let bucket = (linear * ENCODER_INTERVALS as f32) as usize;
@@ -425,6 +797,211 @@ impl SrgbEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn authored_field_clears_the_sky_and_applies_occlusion_before_near_particles() {
+        use crate::deep_field::{FieldLayer, Preview};
+        use pixshell_formation::volume::{View, Volume};
+        use pixshell_formation::{Recipe, compile};
+
+        let size = [80, 64];
+        let mut recipe = Recipe::spiral("dust-transmission-check", 71);
+        recipe.appearance.stellar_light = 0.0;
+        recipe.appearance.arm_light = 0.0;
+        recipe.appearance.gas_light = 0.0;
+        let dust = Volume::build(&compile(&recipe).unwrap(), 48).unwrap();
+        let projection = View::default().projection([40.0, 32.0], 64.0).unwrap();
+        let preview = |intensity| Preview {
+            revision: 1,
+            volume: &dust,
+            projection,
+            bounds: [0, 0, 80, 64],
+            intensity,
+            exposure: 1.0,
+        };
+        let far_to_near = [
+            FieldLayer {
+                preview: preview(0.0),
+                start: 0,
+                end: 0,
+            },
+            FieldLayer {
+                preview: preview(1.0),
+                start: 1,
+                end: 2,
+            },
+        ];
+        let stars = [
+            ProjectedStar::gaussian([40.0, 32.0], [15.0, 17.0], [0.58, 0.0, 0.0]),
+            ProjectedStar::gaussian([41.0, 30.0], [10.0, 11.0], [0.0, 0.55, 0.0]),
+            ProjectedStar::gaussian([35.0, 30.0], [12.0, 9.0], [0.0, 0.0, 0.6]),
+        ];
+        let mut raster = SoftwareRaster::default();
+        let mut pixels = vec![0; (size[0] * size[1]) as usize];
+        raster.draw(size[0], size[1], &stars, &mut pixels).unwrap();
+        let clear = pixels.clone();
+        raster.draw_with_field(size, &[], &[], &mut pixels).unwrap();
+        assert!(pixels.iter().all(|&pixel| pixel == 0xff00_0000));
+
+        raster
+            .draw_with_field(size, &stars, &far_to_near, &mut pixels)
+            .unwrap();
+        let cached = StudioSky::from_field(size, &stars, &far_to_near).unwrap();
+        let [width, height] = size.map(|dimension| dimension as usize);
+        raster
+            .accumulate_field(width, height, &stars, &far_to_near)
+            .unwrap();
+        let mut reference = raster.linear.clone();
+        assert!(
+            pixels
+                .iter()
+                .zip(&reference)
+                .all(|(&pixel, &light)| { pixel == raster.srgb.pixel(light) })
+        );
+        blur_studio_sky([width, height], &mut reference).unwrap();
+        assert_eq!(cached.linear, reference);
+        let mut absorbed = 0;
+        for (&direct, &occluded) in clear.iter().zip(&pixels) {
+            assert_eq!(direct & 0x0000_ffff, occluded & 0x0000_ffff);
+            assert!(direct >= occluded);
+            absorbed += usize::from(direct > occluded);
+        }
+        assert!(absorbed > 20);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn studio_blur_conserves_flux_and_softens_the_impulse_on_both_axes() {
+        let [width, height] = [31, 23];
+        let mut linear = vec![[0.0; 3]; width * height];
+        let index = |x, y| (height / 2 + y) * width + (width / 2 + x);
+        linear[index(0, 0)] = [2.0, 0.75, 0.125];
+        blur_studio_sky([width, height], &mut linear).unwrap();
+        let sum = linear.iter().fold([0.0; 3], |sum, color| {
+            std::array::from_fn(|channel| sum[channel] + color[channel])
+        });
+        assert_eq!(sum, [2.0, 0.75, 0.125]);
+        assert_eq!(linear[index(2, 0)], linear[index(0, 2)]);
+        assert!(linear[index(0, 0)] > linear[index(1, 0)]);
+        assert!(linear[index(1, 0)] > linear[index(1, 1)]);
+        assert!(linear[index(3, 0)] > linear[index(4, 0)]);
+        assert_eq!(linear[index(5, 0)], [0.0; 3]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn studio_sky_softens_only_the_background_and_preserves_it_in_the_viewport() {
+        let low_sky = ProjectedStar::gaussian([1.5, 0.5], [0.10; 2], [0.8, 0.5, 0.2]);
+        let mut sky = StudioSky::new([4, 2], &[low_sky]).unwrap();
+        let mut raster = SoftwareRaster::default();
+        let [width, height] = [16, 8];
+        let mut pixels = vec![0; (width * height) as usize];
+        raster
+            .draw_with_studio_sky([width, height], &mut sky, &[], None, [0; 4], &mut pixels)
+            .unwrap();
+        let untouched = pixels.clone();
+        let channels = sky.linear_at(5, 0);
+        let peak = 0.8 * ((0.125 * 56.0 + 0.875 * 70.0) / 256.0) * (163.0 / 256.0);
+        assert!((channels[0] - peak * 0.16 / (1.0 + peak)).abs() < 1e-6);
+        assert!(untouched[1] > 0xff00_0000);
+        assert!(untouched[2] < untouched[3] && untouched[3] < untouched[4]);
+        let controls = [
+            ProjectedStar::gaussian([5.5, 0.5], [0.10; 2], [0.2, 0.1, 0.4]),
+            ProjectedStar::gaussian([6.5, 3.5], [0.10; 2], [0.3, 0.7, 0.1]),
+        ];
+        let viewport = [4, 2, 12, 6];
+        raster
+            .draw_with_studio_sky(
+                [width, height],
+                &mut sky,
+                &controls,
+                None,
+                viewport,
+                &mut pixels,
+            )
+            .unwrap();
+        let expected =
+            std::array::from_fn(|channel| channels[channel] + controls[0].color[channel]);
+        assert_eq!(pixels[5], raster.srgb.pixel(expected));
+        let inside = sky.linear_at(6, 3);
+        assert_eq!(
+            pixels[3 * width as usize + 6],
+            raster.srgb.pixel(std::array::from_fn(
+                |channel| inside[channel] + controls[1].color[channel]
+            ))
+        );
+        assert_eq!(
+            pixels[3 * width as usize + 7],
+            untouched[3 * width as usize + 7]
+        );
+        assert_eq!(pixels[4], untouched[4]);
+
+        let mut resized = vec![0; 19 * 10];
+        raster
+            .draw_with_studio_sky([19, 10], &mut sky, &[], None, [0, 0, 1, 10], &mut resized)
+            .unwrap();
+        assert_eq!(resized[0], raster.srgb.pixel(sky.linear_at(0, 0)));
+        assert_eq!(resized[6], raster.srgb.pixel(sky.linear_at(6, 0)));
+        assert_eq!(sky.scaled_size, [19, 10]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn opaque_studio_formation_extinguishes_the_visible_cached_sky() {
+        use pixshell_formation::volume::{View, Volume};
+        use pixshell_formation::{Recipe, compile};
+
+        let [width, height] = [80, 64];
+        let index = |x, y| (y * width + x) as usize;
+        let mut sky = StudioSky::new(
+            [width / 2, height / 2],
+            &[ProjectedStar::gaussian(
+                [20.0, 16.0],
+                [30.0; 2],
+                [0.65, 0.4, 0.2],
+            )],
+        )
+        .unwrap();
+        let mut raster = SoftwareRaster::default();
+        let mut pixels = vec![0; (width * height) as usize];
+        let viewport = [27, 21, 54, 43];
+        raster
+            .draw_with_studio_sky([width, height], &mut sky, &[], None, viewport, &mut pixels)
+            .unwrap();
+        let before = pixels.clone();
+        let star = compile(&Recipe::star("transparency-reference", 71)).unwrap();
+        let volume = Volume::build(&star, 24).unwrap();
+        let preview = crate::deep_field::Preview {
+            revision: 1,
+            volume: &volume,
+            projection: View::default()
+                .projection([40.0, 32.0], height as f32)
+                .unwrap(),
+            bounds: [0, 0, width, height],
+            intensity: 1.0,
+            exposure: 0.0,
+        };
+        raster
+            .draw_with_studio_sky(
+                [width, height],
+                &mut sky,
+                &[],
+                Some(&preview),
+                viewport,
+                &mut pixels,
+            )
+            .unwrap();
+        assert_ne!(before[index(40, 32)], 0xff00_0000);
+        assert_eq!(pixels[index(40, 32)], 0xff00_0000);
+        for y in 0..height {
+            for x in 0..width {
+                if !(27..54).contains(&x) || !(21..43).contains(&y) {
+                    assert_eq!(pixels[index(x, y)], before[index(x, y)]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn projected_star_has_a_contiguous_instance_layout() {

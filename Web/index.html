@@ -33,7 +33,7 @@
         </button>
         <div id="orbit-pages">
           <button id="open-tour" class="section-button orbit-guide" type="button" aria-controls="tour" aria-expanded="false"><span class="particle-icon" data-icon="guide" aria-hidden="true"></span><span data-particle-text>Guide</span></button>
-          <button id="open-flight" class="section-button orbit-flight" type="button" aria-controls="flight-panel" aria-expanded="false"><span class="particle-icon" data-icon="flight" aria-hidden="true"></span><span data-particle-text>Flight</span></button>
+          <button id="open-flight" class="section-button orbit-flight" type="button" aria-controls="flight-panel" aria-expanded="false"><span class="particle-icon" data-icon="flight" aria-hidden="true"></span><span data-particle-text>Travel</span></button>
           <button id="open-controls" class="section-button orbit-controls" type="button" data-menu="controls" aria-controls="library-panel" aria-expanded="false"><span class="particle-icon" data-icon="controls" aria-hidden="true"></span><span data-particle-text>Controls</span></button>
           <button id="open-display" class="section-button orbit-display" type="button" data-menu="display" aria-controls="library-panel" aria-expanded="false"><span class="particle-icon" data-icon="display" aria-hidden="true"></span><span data-particle-text>Display</span></button>
           <button id="open-about" class="section-button orbit-about" type="button" data-menu="about" aria-controls="library-panel" aria-expanded="false"><span class="particle-icon" data-icon="about" aria-hidden="true"></span><span data-particle-text>About</span></button>
@@ -53,14 +53,14 @@
         <button type="button" id="previous-tip" class="quiet" data-particle-text>Back</button>
         <button type="button" id="pause-tour" class="quiet" data-particle-text>Pause</button>
         <button type="button" id="next-tip" class="accent" data-particle-text>Next</button>
-        <button type="button" id="close-tour" class="quiet" aria-label="Skip guide and open Flight" data-particle-text>Skip</button>
+        <button type="button" id="close-tour" class="quiet" aria-label="Skip guide and open Travel" data-particle-text>Skip</button>
       </div>
     </section>
 
     <section class="panel flight-panel" id="flight-panel" aria-labelledby="flight-title" hidden>
       <div class="tour-heading">
-        <h2 id="flight-title" tabindex="-1" data-particle-text>Flight</h2>
-        <button class="close panel-close" id="close-flight" aria-label="Close flight controls" type="button"><span class="particle-icon" data-icon="close" aria-hidden="true"></span></button>
+        <h2 id="flight-title" tabindex="-1" data-particle-text>Travel</h2>
+        <button class="close panel-close" id="close-flight" aria-label="Close travel controls" type="button"><span class="particle-icon" data-icon="close" aria-hidden="true"></span></button>
       </div>
       <div class="flight-readout">
         <div class="state" id="state" role="status" data-particle-text>Preparing the universe</div>
@@ -82,29 +82,34 @@
       <div class="library-scroll" tabindex="0" aria-label="Page content">
         <article id="about-page" hidden>
           <p id="edition" data-particle-text>Web edition</p>
-          <nav aria-label="About pages" data-menu-parent="open-about">
-            <h3 id="about-project-heading" data-particle-text>Project</h3>
-            <div class="secondary-actions" role="group" aria-labelledby="about-project-heading">
-              <button type="button" class="quiet" data-page="documentation" data-particle-text>Documentation</button>
-              <button type="button" class="quiet community-external" data-page="community" data-particle-text>Community</button>
-              <a class="quiet inline-link community-external" href="https://github.com/o0space0o/PixShell" target="_blank" rel="noopener" data-particle-text>GitHub</a>
-              <button type="button" class="quiet community-embedded" data-page="community" data-particle-text>Community and GitHub</button>
-              <button type="button" class="quiet" data-page="store" data-particle-text>Microsoft Store</button>
+          <nav class="secondary-orbit" aria-label="About pages" data-menu-parent="open-about" data-orbit="about">
+            <span class="orbit" data-icon="secondary-arcs" aria-hidden="true"></span>
+            <div class="secondary-orbit-group" role="group" aria-labelledby="about-project-heading" data-orbit-group>
+              <h3 id="about-project-heading" class="orbit-heading" data-particle-text>Project</h3>
+              <div class="secondary-actions">
+                <button type="button" class="quiet orbit-option" data-page="documentation"><span class="particle-icon" data-icon="documentation" aria-hidden="true"></span><span data-particle-text>Documentation</span></button>
+                <button type="button" class="quiet orbit-option community-external" data-page="community"><span class="particle-icon" data-icon="community" aria-hidden="true"></span><span data-particle-text>Community</span></button>
+                <a class="quiet inline-link orbit-option community-external" href="https://github.com/o0space0o/PixShell" target="_blank" rel="noopener"><span class="particle-icon" data-icon="source" aria-hidden="true"></span><span data-particle-text>GitHub</span></a>
+                <button type="button" class="quiet orbit-option community-embedded" data-page="community"><span class="particle-icon" data-icon="community" aria-hidden="true"></span><span data-particle-text>Community and GitHub</span></button>
+                <button type="button" class="quiet orbit-option" data-page="store"><span class="particle-icon" data-icon="store" aria-hidden="true"></span><span data-particle-text>Microsoft Store</span></button>
+              </div>
             </div>
-            <h3 id="about-policies-heading" data-particle-text>Policies</h3>
-            <div class="secondary-actions" role="group" aria-labelledby="about-policies-heading">
-              <button type="button" class="quiet" data-page="privacy" data-particle-text>Privacy</button>
-              <button type="button" class="quiet" data-page="terms" data-particle-text>Terms</button>
-              <button type="button" class="quiet" data-page="license" data-particle-text>License</button>
+            <div class="secondary-orbit-group" role="group" aria-labelledby="about-policies-heading" data-orbit-group>
+              <h3 id="about-policies-heading" class="orbit-heading" data-particle-text>Policies</h3>
+              <div class="secondary-actions">
+                <button type="button" class="quiet orbit-option" data-page="privacy"><span class="particle-icon" data-icon="privacy" aria-hidden="true"></span><span data-particle-text>Privacy</span></button>
+                <button type="button" class="quiet orbit-option" data-page="terms"><span class="particle-icon" data-icon="terms" aria-hidden="true"></span><span data-particle-text>Terms</span></button>
+                <button type="button" class="quiet orbit-option" data-page="license"><span class="particle-icon" data-icon="license" aria-hidden="true"></span><span data-particle-text>License</span></button>
+              </div>
             </div>
           </nav>
-          <p data-particle-text>Explore a continuously generated universe of stars, galaxies and distant formations. The automated journey follows curved routes through space. Take over the flight whenever you want.</p>
+          <p data-particle-text>Explore a continuously generated universe of stars, galaxies and distant formations. The automated journey follows curved routes through space. You can take over at any time.</p>
           <p data-particle-text>This edition uses WebAssembly to generate the survey around your view as you travel. The installed Windows edition preloads its complete finite starting catalog and supports Direct3D acceleration.</p>
-          <p data-particle-text>PixShell is developed by Thienpont Kevin. Open Documentation for the flight reference.</p>
+          <p data-particle-text>PixShell is developed by Thienpont Kevin. Open Documentation for travel and controls.</p>
         </article>
         <article id="community-page" hidden>
           <a class="quiet inline-link entry-home" data-entry-home="community" href="/" data-particle-text>Back to PixShell</a>
-          <p data-particle-text>Share a flight, ask a question, or suggest an improvement in PixShell’s GitHub Discussions. Use Issues to report a problem others can reproduce.</p>
+          <p data-particle-text>Share a journey, ask a question, or suggest an improvement in PixShell’s GitHub Discussions. Use Issues to report a problem others can reproduce.</p>
           <nav class="community-actions community-external" aria-label="PixShell on GitHub">
             <a class="quiet inline-link" href="https://github.com/o0space0o/PixShell/discussions" target="_blank" rel="noopener" data-particle-text>GitHub Discussions</a>
             <a class="quiet inline-link" href="https://github.com/o0space0o/PixShell/issues" target="_blank" rel="noopener" data-particle-text>Report an issue</a>
@@ -122,27 +127,30 @@
           <a id="store-link" class="quiet inline-link" hidden data-particle-text>Open Microsoft Store</a>
         </article>
         <article id="controls-page" hidden>
-          <nav class="secondary-actions" aria-label="Control options" data-menu-parent="open-controls">
-            <button id="open-keyboard" type="button" class="quiet" data-page="keyboard" data-particle-text>Keyboard</button>
-            <button id="open-mouse" type="button" class="quiet" data-page="mouse" data-particle-text>Mouse</button>
+          <nav class="secondary-orbit" aria-label="Control options" data-menu-parent="open-controls" data-orbit="controls">
+            <span class="orbit" data-icon="secondary-arcs" aria-hidden="true"></span>
+            <div class="secondary-actions" data-orbit-group>
+              <button id="open-keyboard" type="button" class="quiet orbit-option" data-page="keyboard"><span class="particle-icon" data-icon="keyboard" aria-hidden="true"></span><span data-particle-text>Keyboard</span></button>
+              <button id="open-mouse" type="button" class="quiet orbit-option" data-page="mouse"><span class="particle-icon" data-icon="mouse" aria-hidden="true"></span><span data-particle-text>Mouse</span></button>
+            </div>
           </nav>
         </article>
         <article id="keyboard-page" hidden>
-          <p data-particle-text>Select a shortcut, then press its new key. Press Escape to cancel. Choose the viewport when you’re ready to fly.</p>
+          <p data-particle-text>Select a shortcut, then press its new key. Press Escape to cancel. Select the viewport to resume travel.</p>
           <p id="shortcut-notice" class="shortcut-notice" role="status" data-particle-text></p>
-          <dl class="shortcut-list" id="shortcut-list" aria-label="Flight shortcuts"></dl>
+          <dl class="shortcut-list" id="shortcut-list" aria-label="Travel shortcuts"></dl>
           <button type="button" id="reset-shortcuts" class="quiet" data-particle-text>Reset shortcuts</button>
         </article>
         <article id="mouse-page" hidden>
           <h3 data-particle-text>Mouse</h3>
           <p data-particle-text>Click the space viewport to give it focus. Hold the left mouse button and drag to turn. Release the button to stop turning.</p>
           <h3 data-particle-text>Touch</h3>
-          <p data-particle-text>Drag the space viewport to look around. Press and hold a flight arrow to move left, right, forward, or back.</p>
+          <p data-particle-text>Drag the space viewport to look around. Press and hold a movement arrow to move left, right, forward, or back.</p>
         </article>
         <article id="documentation-page" hidden>
-          <p data-particle-text>Guide walks through the flight experience. Flight controls the automatic journey and camera reset. Open Controls for keyboard shortcuts and mouse and touch instructions.</p>
-          <p data-particle-text>The camera translates along three axes and rotates in yaw, pitch and roll. Select the viewport before using flight keys. On touch screens, drag to look and hold the flight arrows to move.</p>
-          <p data-particle-text>Use the control icon in the title bar or the center of the circular menu to hide the interface while you fly. Use the same control to restore it.</p>
+          <p data-particle-text>Guide explains how to travel. Travel controls the automatic journey and camera reset. Controls opens a second menu for Keyboard and Mouse. About groups Project links and Policies into its own menu. These menus use rows when space is limited.</p>
+          <p data-particle-text>The camera translates along three axes and rotates in yaw, pitch and roll. Select the viewport before using movement keys. On touch screens, drag to look and hold the movement arrows to move.</p>
+          <p data-particle-text>Use the control icon in the title bar or the center of the circular menu to hide or restore the interface during travel.</p>
           <p data-particle-text>Open Display to adjust the size of the interface and the resolution of the universe. The page shows the physical viewport size, the drawn frame size, and the active canvas presentation.</p>
           <p data-particle-text>PixShell Web needs WebAssembly and module workers. Standard canvas uses the same engine on browsers without worker canvas support.</p>
           <p data-particle-text>The Windows edition offers Direct3D and preloads the complete finite starting catalog.</p>
@@ -175,17 +183,17 @@
             <span data-particle-text>Presentation</span> <output id="render-presentation" aria-label="Canvas presentation" data-particle-text>Unavailable</output>
           </p>
           <p id="render-size-status" data-particle-text></p>
-          <p data-particle-text>The flight interface needs a viewport of at least 384 × 360 CSS pixels.</p>
+          <p data-particle-text>The travel interface needs a viewport of at least 384 × 360 CSS pixels.</p>
         </article>
         <article id="privacy-page" hidden>
           <a class="quiet inline-link entry-home" id="privacy-home" data-entry-home="privacy" href="/" data-particle-text>Back to PixShell</a>
           <p data-particle-text>This notice applies to PixShell for Windows and the web at o0space0o.app. Thienpont Kevin in Belgium operates PixShell.</p>
           <p class="community-external"><span data-particle-text>For privacy questions or requests, email </span><a href="mailto:o0webspace0o@gmail.com" data-particle-text>o0webspace0o@gmail.com</a><span data-particle-text>.</span></p>
           <p class="community-embedded"><span data-particle-text>For privacy questions or requests, copy </span><span class="privacy-address" data-particle-text>o0webspace0o@gmail.com</span><span data-particle-text> into your email app.</span></p>
-          <h3 data-particle-text>Flight and saved preferences</h3>
-          <p data-particle-text>PixShell creates and renders the universe on your device. It uses flight input, camera position, and procedural generation data locally. PixShell has no account sign-in, advertising SDK, or app analytics. The Windows app saves keyboard shortcuts and interface scale under your local Windows profile. The website stores changed keyboard shortcuts, interface scale, and your selected render budget in your browser. Open Controls, then Keyboard, to reset shortcuts. In Display, choose Reset scale or Maximum pixels to restore the display defaults. You can also clear saved website data through your browser.</p>
+          <h3 data-particle-text>Travel and saved preferences</h3>
+          <p data-particle-text>PixShell creates and renders the universe on your device. It processes movement input, camera position, and procedural generation data locally. PixShell has no account sign-in, advertising SDK, or app analytics. The Windows app saves keyboard shortcuts and interface scale under your local Windows profile. The website stores changed keyboard shortcuts, interface scale, and your selected render budget in your browser. Open Controls, then Keyboard, to reset shortcuts. In Display, choose Reset scale or Maximum pixels to restore the display defaults. You can also clear saved website data through your browser.</p>
           <h3 data-particle-text>Connecting to PixShell online</h3>
-          <p data-particle-text>Windows releases configured for Live PixShell request a public version marker to check the available web release. Choosing Live PixShell loads the site using Microsoft Edge WebView2 and a separate local browser profile. These connections send normal web request information, such as your IP address and user agent. Flight data and shortcut settings stay on your device.</p>
+          <p data-particle-text>Windows releases configured for Live PixShell request a public version marker to check the available web release. Choosing Live PixShell loads the site using Microsoft Edge WebView2 and a separate local browser profile. These connections send normal web request information, such as your IP address and user agent. Travel data and shortcut settings stay on your device.</p>
           <p data-particle-text>Cloudflare hosts and protects the website. It processes information associated with web requests, such as IP addresses and the requested URL, for delivery and security. Operational information is handled by the hosting service according to its settings and policies.</p>
           <p class="community-external"><a href="https://www.cloudflare.com/privacypolicy/" target="_blank" rel="noopener" data-particle-text>Cloudflare’s privacy policy</a></p>
           <p class="community-embedded"><span data-particle-text>Open Cloudflare’s privacy policy in your regular browser at </span><span class="privacy-address" data-particle-text>https://www.cloudflare.com/privacypolicy/</span><span data-particle-text>.</span></p>
@@ -214,7 +222,7 @@
     <aside class="panel viewport-limit" id="viewport-limit" tabindex="0" aria-labelledby="viewport-limit-title"
         aria-describedby="viewport-required viewport-actual viewport-restore" hidden>
       <h2 id="viewport-limit-title" data-particle-text>Enlarge the viewport</h2>
-      <p id="viewport-required" data-particle-text>Flight controls require 384 × 360 CSS pixels.</p>
+      <p id="viewport-required" data-particle-text>Travel controls require 384 × 360 CSS pixels.</p>
       <p id="viewport-actual" data-particle-text></p>
       <p id="viewport-restore" data-particle-text>Enlarge the window or rotate your device to restore the controls.</p>
     </aside>
@@ -232,11 +240,11 @@
       </div>
     </div>
 
-    <section class="pad" id="flight-pad" aria-label="Hold to fly">
-      <button type="button" data-flight="1" class="quiet" aria-label="Fly left" disabled><span class="particle-icon" data-icon="left" aria-hidden="true"></span></button>
-      <button type="button" data-flight="4" class="quiet" aria-label="Fly forward" disabled><span class="particle-icon" data-icon="up" aria-hidden="true"></span></button>
-      <button type="button" data-flight="5" class="quiet" aria-label="Fly backward" disabled><span class="particle-icon" data-icon="down" aria-hidden="true"></span></button>
-      <button type="button" data-flight="0" class="quiet" aria-label="Fly right" disabled><span class="particle-icon" data-icon="right" aria-hidden="true"></span></button>
+    <section class="pad" id="flight-pad" aria-label="Hold to move">
+      <button type="button" data-flight="1" class="quiet" aria-label="Move left" disabled><span class="particle-icon" data-icon="left" aria-hidden="true"></span></button>
+      <button type="button" data-flight="4" class="quiet" aria-label="Move forward" disabled><span class="particle-icon" data-icon="up" aria-hidden="true"></span></button>
+      <button type="button" data-flight="5" class="quiet" aria-label="Move backward" disabled><span class="particle-icon" data-icon="down" aria-hidden="true"></span></button>
+      <button type="button" data-flight="0" class="quiet" aria-label="Move right" disabled><span class="particle-icon" data-icon="right" aria-hidden="true"></span></button>
     </section>
 
     <canvas id="particle-text" aria-hidden="true"></canvas>

@@ -244,10 +244,60 @@ canvas#universe:active { cursor: grabbing; }
 .secondary-actions { margin: calc(8px * var(--interface-scale)) 0 calc(16px * var(--interface-scale)); }
 .secondary-actions a { justify-content: center; }
 .secondary-actions button { min-width: 0; white-space: normal; }
+.secondary-orbit > .orbit { display: none; }
+.secondary-orbit .orbit-option {
+  display: inline-grid;
+  grid-auto-flow: column;
+  align-items: center;
+  justify-content: center;
+  gap: calc(7px * var(--interface-scale));
+  min-height: max(44px, calc(44px * var(--interface-scale)));
+  line-height: 1.15;
+  white-space: normal;
+  text-align: center;
+}
+.secondary-orbit .orbit-option.community-embedded { display: none; }
+:root[data-embedded="true"] .secondary-orbit .orbit-option.community-embedded { display: inline-grid; }
+:root[data-embedded="true"] .secondary-orbit .orbit-option.community-external { display: none; }
+:root[data-interface-layout~="secondary-orbit"] .secondary-orbit {
+  position: relative;
+  width: calc(var(--orbit-width) * var(--interface-scale));
+  height: calc(var(--orbit-height) * var(--interface-scale));
+  margin: 0 auto calc(10px * var(--interface-scale));
+}
+:root[data-interface-layout~="secondary-orbit"] .secondary-orbit > .orbit { display: block; }
+:root[data-interface-layout~="secondary-orbit"] .orbit-option {
+  position: absolute;
+  left: calc(var(--orbit-x) * var(--interface-scale));
+  top: calc(var(--orbit-y) * var(--interface-scale));
+  width: calc(113px * var(--interface-scale));
+  min-height: calc(48px * var(--interface-scale));
+  transform: translate(-50%, -50%);
+  grid-auto-flow: row;
+  align-content: center;
+  justify-items: center;
+  gap: calc(3px * var(--interface-scale));
+  padding: calc(3px * var(--interface-scale)) calc(6px * var(--interface-scale));
+  border-radius: calc(10px * var(--interface-scale));
+  font-size: calc(14px * var(--interface-scale));
+}
+:root[data-interface-layout~="secondary-orbit"] .orbit-option::after { display: none; }
+:root[data-interface-layout~="secondary-orbit"] .secondary-orbit .orbit-heading {
+  position: absolute;
+  top: 50%;
+  left: 39%;
+  transform: translate(-50%, -50%);
+  margin: 0;
+  color: var(--muted);
+}
+:root[data-interface-layout~="secondary-orbit"] .secondary-orbit-group:last-child .orbit-heading { left: 61%; }
 #library-back { margin-top: calc(12px * var(--interface-scale)); }
 .library-panel { display: flex; flex-direction: column; }
 .library-panel .tour-heading { flex: 0 0 auto; }
 .library-scroll { min-height: 0; max-height: min(calc(var(--frame-height) * .48), calc(470px * var(--interface-scale))); overflow: auto; margin: calc(12px * var(--interface-scale)) calc(-4px * var(--interface-scale)) 0; padding: 0 calc(4px * var(--interface-scale)); scrollbar-color: #8c8577 transparent; }
+:root[data-interface-layout~="secondary-orbit"] .library-scroll:has(#about-page:not([hidden])) {
+  max-height: min(calc(var(--panel-height) - 70px * var(--interface-scale)), calc(570px * var(--interface-scale)));
+}
 .library-scroll p { color: var(--muted); margin: 0 0 calc(13px * var(--interface-scale)); }
 .library-scroll p:last-child { margin-bottom: 0; }
 .library-scroll h3 { margin: calc(16px * var(--interface-scale)) 0 calc(7px * var(--interface-scale)); font-size: calc(14px * var(--interface-scale)); }

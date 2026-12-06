@@ -21,7 +21,7 @@ pub const RESOURCES: &[Resource] = &[
     Resource {
         id: "astronomy/galaxies",
         kind: "Environment",
-        owner: "Deep sky",
+        owner: "Deep space",
     },
     Resource {
         id: "astronomy/lensed-clusters",
@@ -52,6 +52,31 @@ pub const RESOURCES: &[Resource] = &[
         id: "astronomy/formation-catalog",
         kind: "Environment",
         owner: "Formation",
+    },
+    Resource {
+        id: "astronomy/deep-field-library",
+        kind: "Configuration",
+        owner: "Deep field",
+    },
+    Resource {
+        id: "astronomy/formation-field",
+        kind: "Environment",
+        owner: "Deep field",
+    },
+    Resource {
+        id: "tools/formation-studio",
+        kind: "Authoring",
+        owner: "Formation studio",
+    },
+    Resource {
+        id: "tools/capture",
+        kind: "Authoring",
+        owner: "Capture",
+    },
+    Resource {
+        id: "render/studio-backdrop",
+        kind: "Effect",
+        owner: "Formation studio",
     },
     Resource {
         id: "render/galaxy-profile",
@@ -86,7 +111,7 @@ pub const RESOURCES: &[Resource] = &[
     Resource {
         id: "tools/blender-scene",
         kind: "Authoring",
-        owner: "Sky",
+        owner: "Space",
     },
     Resource {
         id: "application/window",
@@ -105,6 +130,11 @@ pub const RESOURCES: &[Resource] = &[
     },
     Resource {
         id: "navigation/section-menu",
+        kind: "Control",
+        owner: "Interface",
+    },
+    Resource {
+        id: "navigation/section-submenu",
         kind: "Control",
         owner: "Interface",
     },

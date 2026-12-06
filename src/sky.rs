@@ -68,7 +68,7 @@ impl Survey {
         Self::seeded(universe_seed())
     }
 
-    fn seeded(seed: u64) -> Self {
+    pub(crate) fn seeded(seed: u64) -> Self {
         Self {
             stars: Starfield::new(seed),
             deep: DeepSky::new(seed),

@@ -1,12 +1,12 @@
 const STORAGE_KEY = "pixshell.shortcuts.v1";
 
 const MOVEMENT = [
-  ["right", "Fly right", ["KeyD"]],
-  ["left", "Fly left", ["KeyA"]],
-  ["up", "Fly up", ["KeyE"]],
-  ["down", "Fly down", ["KeyQ"]],
-  ["forward", "Fly forward", ["KeyW"]],
-  ["backward", "Fly backward", ["KeyS"]],
+  ["right", "Move right", ["KeyD"]],
+  ["left", "Move left", ["KeyA"]],
+  ["up", "Move up", ["KeyE"]],
+  ["down", "Move down", ["KeyQ"]],
+  ["forward", "Move forward", ["KeyW"]],
+  ["backward", "Move backward", ["KeyS"]],
   ["pitch-up", "Look up", ["ArrowUp"]],
   ["pitch-down", "Look down", ["ArrowDown"]],
   ["yaw-right", "Look right", ["ArrowRight"]],
@@ -208,7 +208,7 @@ export function createShortcuts({container, notice, reset, clearInputs, isActive
     }
     const name = keyName(event.code);
     if (!name) {
-      if (!event.repeat) notice.textContent = "Choose a letter, number, arrow, or another supported flight key.";
+      if (!event.repeat) notice.textContent = "Choose a letter, number, arrow, or another supported key.";
       if (event.code !== "Enter" && event.code !== "NumpadEnter" && event.key !== "Enter") return;
     }
     event.preventDefault();

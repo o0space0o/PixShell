@@ -443,3 +443,187 @@ float4 PresentPixel(float4 position : SV_Position) : SV_Target
     // The sRGB output view encodes the clamped linear color after accumulation.
     return float4(saturate(accumulatedLight.Load(int3(int2(position.xy), 0)).rgb), 1);
 }
+
+cbuffer FormationProjection : register(b1)
+{
+    float3 formationEye;
+    float formationIntensity;
+    float3 formationForward;
+    float formationResolution;
+    float3 formationRightPerPixel;
+    float formationCenterX;
+    float3 formationUpPerPixel;
+    float formationCenterY;
+    float formationExposure;
+    float formationPhotosphereFaceSize;
+    float formationLimbDarkening;
+    float formationPadding;
+};
+
+Texture3D<float4> formationCoefficients : register(t1);
+Texture2D<float4> formationPhotosphere : register(t2);
+SamplerState formationSampler : register(s0);
+
+// Six directional cube charts match the CPU SurfaceMap packing and overlap.
+float2 PhotosphereFaceUv(uint face, float3 direction)
+{
+    switch (face)
+    {
+        case 0u: return float2(-direction.z, -direction.y);
+        case 1u: return float2(direction.z, -direction.y);
+        case 2u: return float2(direction.x, direction.z);
+        case 3u: return float2(direction.x, -direction.z);
+        case 4u: return float2(direction.x, -direction.y);
+        default: return float2(-direction.x, -direction.y);
+    }
+}
+
+float3 PhotosphereColor(float3 direction)
+{
+    float3 magnitude = abs(direction);
+    float dominant = max(magnitude.x, max(magnitude.y, magnitude.z));
+    float faceSize = formationPhotosphereFaceSize;
+    float pitch = faceSize + 4.0;
+    float overlap = 2.0 / faceSize;
+    float3 radiance = 0.0;
+    float totalWeight = 0.0;
+    [unroll]
+    for (uint axis = 0u; axis < 3u; ++axis)
+    {
+        float blend = saturate((magnitude[axis] / dominant - (1.0 - overlap)) / overlap);
+        if (blend > 0.0)
+        {
+            float weight = blend * blend * (3.0 - 2.0 * blend);
+            uint face = 2u * axis + (direction[axis] < 0.0 ? 1u : 0u);
+            float2 uv = PhotosphereFaceUv(face, direction) / magnitude[axis];
+            float2 origin = float2(face % 3u, face / 3u) * pitch + 2.0;
+            float2 texel = origin + (uv * 0.5 + 0.5) * faceSize;
+            radiance += formationPhotosphere.SampleLevel(
+                formationSampler, texel / (float2(3.0, 2.0) * pitch), 0.0).rgb * weight;
+            totalWeight += weight;
+        }
+    }
+    return radiance / totalWeight;
+}
+
+float4 PhotospherePixel(float4 screen : SV_Position) : SV_Target
+{
+    float2 offset = screen.xy - float2(formationCenterX, formationCenterY);
+    float4 color = 0.0;
+    const float2 offsets[4] = { float2(-0.25, -0.25), float2(0.25, -0.25),
+        float2(-0.25, 0.25), float2(0.25, 0.25) };
+    [unroll]
+    for (uint tap = 0; tap < 4; ++tap)
+    {
+        float2 sampleOffset = offset + offsets[tap];
+        float3 ray = normalize(formationForward + sampleOffset.x * formationRightPerPixel
+            + sampleOffset.y * formationUpPerPixel);
+        float along = dot(formationEye, ray);
+        float determinant = along * along - (dot(formationEye, formationEye) - 1.0);
+        if (determinant > 0.0)
+        {
+            float mu = sqrt(determinant);
+            float distance = -along - mu;
+            if (distance > 0.0)
+            {
+                float3 n = formationEye + ray * distance;
+                float limb = 1.0 - formationLimbDarkening * (1.0 - saturate(mu));
+                color += float4(PhotosphereColor(n) * limb, 1.0);
+            }
+        }
+    }
+    return color * 0.25 * float4(formationExposure.xxx, 1.0) * formationIntensity;
+}
+
+float4 FormationPixel(float4 screen : SV_Position) : SV_Target
+{
+    float2 offset = screen.xy - float2(formationCenterX, formationCenterY);
+    float3 direction = normalize(formationForward
+        + offset.x * formationRightPerPixel + offset.y * formationUpPerPixel);
+    float entry = 0.0;
+    float exit = 3.402823e+38;
+    [unroll]
+    for (uint axis = 0u; axis < 3u; ++axis)
+    {
+        if (abs(direction[axis]) < 1e-8)
+        {
+            if (abs(formationEye[axis]) > 1.0)
+                return 0.0;
+        }
+        else
+        {
+            float first = (-1.0 - formationEye[axis]) / direction[axis];
+            float second = (1.0 - formationEye[axis]) / direction[axis];
+            entry = max(entry, min(first, second));
+            exit = min(exit, max(first, second));
+            if (entry >= exit)
+                return 0.0;
+        }
+    }
+
+    // Sample the same voxel centers and integrate the same local box as volume.rs.
+    float span = exit - entry;
+    float intervals = formationResolution - 1.0;
+    uint samples = uint(ceil(intervals * span * 0.68));
+    float spacing = span / float(max(samples, 1u));
+    float3 stride = direction * spacing;
+    float3 localPosition = formationEye + direction * (entry + 0.5 * spacing);
+    float3 radiance = 0.0;
+    float3 transmission = 1.0;
+    const float3 extinction = float3(0.73, 1.0, 1.29);
+    [loop]
+    for (uint sampleIndex = 0u; sampleIndex < samples; ++sampleIndex)
+    {
+        float3 texel = (saturate(localPosition * 0.5 + 0.5) * intervals + 0.5) / formationResolution;
+        float4 medium = formationCoefficients.SampleLevel(formationSampler, texel, 0.0);
+        float3 depth = spacing * medium.a * extinction;
+        float3 attenuation = exp(-depth);
+        float3 escape = lerp(1.0 - 0.5 * depth, (1.0 - attenuation) / max(depth, 1e-5),
+            step(1e-5, depth));
+        radiance += transmission * medium.rgb * spacing * escape;
+        transmission *= attenuation;
+        localPosition += stride;
+    }
+    float opacity = saturate(1.0 - (transmission.r + transmission.g + transmission.b) / 3.0);
+    return float4(radiance * formationExposure, opacity) * formationIntensity;
+}
+
+cbuffer StudioSkyProjection : register(b2)
+{
+    float2 studioInverseFrame;
+    float2 studioSkyPadding;
+};
+
+Texture2D<float4> studioSky : register(t3);
+
+cbuffer StudioBlurProjection : register(b3)
+{
+    int2 studioBlurDirection;
+    int2 studioBlurLastPixel;
+};
+
+float4 StudioBlurPixel(float4 screen : SV_Position) : SV_Target
+{
+    // Same normalized binomial kernel as the CPU, applied separately on both axes.
+    static const float weights[9] = {
+        1.0 / 256.0, 8.0 / 256.0, 28.0 / 256.0, 56.0 / 256.0, 70.0 / 256.0,
+        56.0 / 256.0, 28.0 / 256.0, 8.0 / 256.0, 1.0 / 256.0
+    };
+    int2 center = int2(screen.xy);
+    float4 light = 0.0;
+    [unroll]
+    for (int tap = 0; tap < 9; ++tap)
+    {
+        int2 position = clamp(center + (tap - 4) * studioBlurDirection, int2(0, 0), studioBlurLastPixel);
+        light += weights[tap] * studioSky.Load(int3(position, 0));
+    }
+    return light;
+}
+
+float4 StudioSkyPixel(float4 screen : SV_Position) : SV_Target
+{
+    float2 uv = screen.xy * studioInverseFrame;
+    float3 light = studioSky.SampleLevel(formationSampler, uv, 0.0).rgb;
+    float peak = max(light.r, max(light.g, light.b));
+    return float4(light * (0.16 / (1.0 + peak)), 0.0);
+}

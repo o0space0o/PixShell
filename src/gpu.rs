@@ -2,9 +2,7 @@ use std::mem::{offset_of, size_of, size_of_val};
 use std::ptr;
 use std::slice;
 
-#[cfg(test)]
-use windows::Win32::Foundation::E_OUTOFMEMORY;
-use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, HMODULE, HWND};
+use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::Fxc::{
     D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile,
 };
@@ -17,10 +15,12 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Error, Interface, PCSTR, Result, s};
 
+use crate::deep_field::{FieldLayer, Preview};
 use crate::render::{ProjectedStar, STAR_SUPPORT};
 
 const DISPLAY_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const LIGHT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+const MAX_FORMATION_TEXTURES: usize = 8;
 const SAMPLE: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC {
     Count: 1,
     Quality: 0,
@@ -34,21 +34,50 @@ pub struct Renderer {
     adapter_name: String,
     stellar_vertex: ID3D11VertexShader,
     stellar_pixel: ID3D11PixelShader,
+    formation_pixel: ID3D11PixelShader,
+    photosphere_pixel: ID3D11PixelShader,
+    studio_sky_pixel: ID3D11PixelShader,
+    studio_blur_pixel: ID3D11PixelShader,
     present_vertex: ID3D11VertexShader,
     present_pixel: ID3D11PixelShader,
     layout: ID3D11InputLayout,
     light_blend: ID3D11BlendState,
+    rasterizer: ID3D11RasterizerState,
+    formation_rasterizer: ID3D11RasterizerState,
     projection: ID3D11Buffer,
+    formation_projection: ID3D11Buffer,
+    studio_sky_projection: ID3D11Buffer,
+    studio_blur_projection: ID3D11Buffer,
+    formation_sampler: ID3D11SamplerState,
+    formation_textures: Vec<FormationTexture>,
     instances: Option<ID3D11Buffer>,
     instance_capacity: usize,
     targets: Option<Targets>,
+    studio_sky: Option<LinearTarget>,
+    studio_blur_scratch: Option<LinearTarget>,
+    capture_buffer: Option<CaptureBuffer>,
 }
 
 struct Targets {
-    size: [u32; 2],
-    light: ID3D11RenderTargetView,
-    light_input: ID3D11ShaderResourceView,
+    light: LinearTarget,
     output: ID3D11RenderTargetView,
+}
+
+struct CaptureBuffer {
+    size: [u32; 2],
+    texture: ID3D11Texture2D,
+}
+
+struct LinearTarget {
+    size: [u32; 2],
+    output: ID3D11RenderTargetView,
+    input: ID3D11ShaderResourceView,
+}
+
+struct FormationTexture {
+    revision: u64,
+    input: ID3D11ShaderResourceView,
+    photosphere: bool,
 }
 
 impl Renderer {
@@ -148,25 +177,69 @@ impl Renderer {
             device.CreateBlendState(&blend, Some(&mut light_blend))?;
 
             let mut rasterizer = None;
-            device.CreateRasterizerState(
-                &D3D11_RASTERIZER_DESC {
-                    FillMode: D3D11_FILL_SOLID,
-                    CullMode: D3D11_CULL_NONE,
-                    DepthClipEnable: true.into(),
-                    ..Default::default()
-                },
-                Some(&mut rasterizer),
-            )?;
-            context.RSSetState(&required(rasterizer)?);
+            let rasterizer_desc = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            };
+            device.CreateRasterizerState(&rasterizer_desc, Some(&mut rasterizer))?;
+            let rasterizer = required(rasterizer)?;
+            context.RSSetState(&rasterizer);
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
+            let mut formation_rasterizer = None;
+            device.CreateRasterizerState(
+                &D3D11_RASTERIZER_DESC {
+                    ScissorEnable: true.into(),
+                    ..rasterizer_desc
+                },
+                Some(&mut formation_rasterizer),
+            )?;
+
+            let mut formation_sampler = None;
+            device.CreateSamplerState(
+                &D3D11_SAMPLER_DESC {
+                    Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                    AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    MaxAnisotropy: 1,
+                    ComparisonFunc: D3D11_COMPARISON_NEVER,
+                    ..Default::default()
+                },
+                Some(&mut formation_sampler),
+            )?;
             let projection = dynamic_buffer(
                 &device,
                 size_of::<[f32; 4]>() as u32,
                 D3D11_BIND_CONSTANT_BUFFER,
             )?;
+            let formation_projection = dynamic_buffer(
+                &device,
+                size_of::<[[f32; 4]; 5]>() as u32,
+                D3D11_BIND_CONSTANT_BUFFER,
+            )?;
+            let studio_sky_projection = dynamic_buffer(
+                &device,
+                size_of::<[f32; 4]>() as u32,
+                D3D11_BIND_CONSTANT_BUFFER,
+            )?;
+            let studio_blur_projection = dynamic_buffer(
+                &device,
+                size_of::<[i32; 4]>() as u32,
+                D3D11_BIND_CONSTANT_BUFFER,
+            )?;
             let stellar_vertex = vertex_shader(&device, &stellar_vertex_code)?;
             let stellar_pixel = pixel_shader(&device, &compile(s!("StellarPixel"), s!("ps_5_0"))?)?;
+            let formation_pixel =
+                pixel_shader(&device, &compile(s!("FormationPixel"), s!("ps_5_0"))?)?;
+            let photosphere_pixel =
+                pixel_shader(&device, &compile(s!("PhotospherePixel"), s!("ps_5_0"))?)?;
+            let studio_sky_pixel =
+                pixel_shader(&device, &compile(s!("StudioSkyPixel"), s!("ps_5_0"))?)?;
+            let studio_blur_pixel =
+                pixel_shader(&device, &compile(s!("StudioBlurPixel"), s!("ps_5_0"))?)?;
             let present_vertex =
                 vertex_shader(&device, &compile(s!("PresentVertex"), s!("vs_5_0"))?)?;
             let present_pixel = pixel_shader(&device, &compile(s!("PresentPixel"), s!("ps_5_0"))?)?;
@@ -178,14 +251,28 @@ impl Renderer {
                 adapter_name,
                 stellar_vertex,
                 stellar_pixel,
+                formation_pixel,
+                photosphere_pixel,
+                studio_sky_pixel,
+                studio_blur_pixel,
                 present_vertex,
                 present_pixel,
                 layout: required(input_layout)?,
                 light_blend: required(light_blend)?,
+                rasterizer,
+                formation_rasterizer: required(formation_rasterizer)?,
                 projection,
+                formation_projection,
+                studio_sky_projection,
+                studio_blur_projection,
+                formation_sampler: required(formation_sampler)?,
+                formation_textures: Vec::new(),
                 instances: None,
                 instance_capacity: 0,
                 targets: None,
+                studio_sky: None,
+                studio_blur_scratch: None,
+                capture_buffer: None,
             })
         }
     }
@@ -195,20 +282,180 @@ impl Renderer {
     }
 
     pub fn draw(&mut self, width: u32, height: u32, stars: &[ProjectedStar]) -> Result<()> {
-        self.render(width, height, stars)?;
+        self.render(width, height, stars, stars.len(), None, None)?;
+        self.present()
+    }
+
+    pub(crate) fn draw_with_formation(
+        &mut self,
+        width: u32,
+        height: u32,
+        stars: &[ProjectedStar],
+        sky_count: usize,
+        formation: Option<&Preview<'_>>,
+    ) -> Result<()> {
+        if formation.is_none() {
+            return self.draw(width, height, stars);
+        }
+        self.render(width, height, stars, sky_count, formation, None)?;
+        self.present()
+    }
+
+    pub(crate) fn prepare_studio_sky(
+        &mut self,
+        size: [u32; 2],
+        sky: &[ProjectedStar],
+    ) -> Result<()> {
+        self.prepare_studio_backdrop(size, sky, None)
+    }
+
+    pub(crate) fn prepare_studio_field(
+        &mut self,
+        size: [u32; 2],
+        stars: &[ProjectedStar],
+        layers: &[FieldLayer<'_>],
+    ) -> Result<()> {
+        validate_field_layers(stars.len(), layers)?;
+        self.prepare_studio_backdrop(size, stars, Some(layers))
+    }
+
+    fn prepare_studio_backdrop(
+        &mut self,
+        size: [u32; 2],
+        stars: &[ProjectedStar],
+        layers: Option<&[FieldLayer<'_>]>,
+    ) -> Result<()> {
+        validate_extent(size)?;
+        let replacement = if self
+            .studio_sky
+            .as_ref()
+            .is_none_or(|target| target.size != size)
+        {
+            Some(linear_target(&self.device, size)?)
+        } else {
+            None
+        };
+        if self
+            .studio_blur_scratch
+            .as_ref()
+            .is_none_or(|target| target.size != size)
+        {
+            self.studio_blur_scratch = Some(linear_target(&self.device, size)?);
+        }
+        self.upload(stars)?;
+        self.set_projection(size)?;
+        let backdrop = replacement
+            .as_ref()
+            .or(self.studio_sky.as_ref())
+            .ok_or_else(|| Error::from_hresult(E_POINTER))?;
+        self.bind_and_clear_light(backdrop);
+        let render = (|| {
+            if let Some(layers) = layers {
+                self.draw_field_layers(size, stars.len(), layers)?;
+            } else {
+                self.draw_stars(0, stars.len());
+            }
+            let backdrop = replacement
+                .as_ref()
+                .or(self.studio_sky.as_ref())
+                .ok_or_else(|| Error::from_hresult(E_POINTER))?;
+            let scratch = self
+                .studio_blur_scratch
+                .as_ref()
+                .ok_or_else(|| Error::from_hresult(E_POINTER))?;
+            self.draw_studio_blur(backdrop, scratch, [1, 0])?;
+            self.draw_studio_blur(scratch, backdrop, [0, 1])
+        })();
+        unsafe {
+            self.context
+                .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+        }
+        let restore = self
+            .targets
+            .as_ref()
+            .map_or(Ok(()), |targets| self.set_projection(targets.light.size));
+        render?;
+        restore?;
+        if replacement.is_some() {
+            self.studio_sky = replacement;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn draw_with_studio_sky(
+        &mut self,
+        width: u32,
+        height: u32,
+        stars: &[ProjectedStar],
+        formation: Option<&Preview<'_>>,
+        viewport: [u32; 4],
+    ) -> Result<()> {
+        self.render(width, height, stars, 0, formation, Some(viewport))?;
+        self.present()
+    }
+
+    pub(crate) fn draw_with_field(
+        &mut self,
+        width: u32,
+        height: u32,
+        stars: &[ProjectedStar],
+        layers: &[FieldLayer<'_>],
+    ) -> Result<()> {
+        self.render_field(width, height, stars, layers)?;
+        self.present()
+    }
+
+    fn present(&self) -> Result<()> {
         // Interval 1 schedules frames on the display refresh. Errors reach the app.
         unsafe { self.swap_chain.Present(1, DXGI_PRESENT::default()).ok() }
     }
 
     /// Return the actual GPU output before the flip, packed as 0xAARRGGBB.
-    #[cfg(test)]
     pub fn capture(
         &mut self,
         width: u32,
         height: u32,
         stars: &[ProjectedStar],
     ) -> Result<Vec<u32>> {
-        self.render(width, height, stars)?;
+        self.capture_with_formation(width, height, stars, stars.len(), None)
+    }
+
+    pub(crate) fn capture_with_formation(
+        &mut self,
+        width: u32,
+        height: u32,
+        stars: &[ProjectedStar],
+        sky_count: usize,
+        formation: Option<&Preview<'_>>,
+    ) -> Result<Vec<u32>> {
+        self.render(width, height, stars, sky_count, formation, None)?;
+        self.read_capture(width, height)
+    }
+
+    pub(crate) fn capture_with_studio_sky(
+        &mut self,
+        width: u32,
+        height: u32,
+        stars: &[ProjectedStar],
+        formation: Option<&Preview<'_>>,
+        viewport: [u32; 4],
+    ) -> Result<Vec<u32>> {
+        self.render(width, height, stars, 0, formation, Some(viewport))?;
+        self.read_capture(width, height)
+    }
+
+    pub(crate) fn capture_with_field(
+        &mut self,
+        width: u32,
+        height: u32,
+        stars: &[ProjectedStar],
+        layers: &[FieldLayer<'_>],
+    ) -> Result<Vec<u32>> {
+        self.render_field(width, height, stars, layers)?;
+        self.read_capture(width, height)
+    }
+
+    fn read_capture(&mut self, width: u32, height: u32) -> Result<Vec<u32>> {
         let length = width as usize * height as usize;
         let mut pixels = Vec::<u32>::new();
         pixels
@@ -216,32 +463,48 @@ impl Renderer {
             .map_err(|error| Error::new(E_OUTOFMEMORY, error.to_string()))?;
         pixels.resize(length, 0);
 
+        if self
+            .capture_buffer
+            .as_ref()
+            .is_none_or(|buffer| buffer.size != [width, height])
+        {
+            let mut staging = None;
+            unsafe {
+                self.device.CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: width,
+                        Height: height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DISPLAY_FORMAT,
+                        SampleDesc: SAMPLE,
+                        Usage: D3D11_USAGE_STAGING,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&mut staging),
+                )?;
+            }
+            self.capture_buffer = Some(CaptureBuffer {
+                size: [width, height],
+                texture: required(staging)?,
+            });
+        }
+        let staging = &self
+            .capture_buffer
+            .as_ref()
+            .ok_or_else(|| Error::from_hresult(E_POINTER))?
+            .texture;
         // DXGI owns the source texture. Keep the staging mapping alive only while copying rows.
         unsafe {
             self.context
                 .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
             let source: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
-            let mut staging = None;
-            self.device.CreateTexture2D(
-                &D3D11_TEXTURE2D_DESC {
-                    Width: width,
-                    Height: height,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DISPLAY_FORMAT,
-                    SampleDesc: SAMPLE,
-                    Usage: D3D11_USAGE_STAGING,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                    ..Default::default()
-                },
-                None,
-                Some(&mut staging),
-            )?;
-            let staging = required(staging)?;
-            self.context.CopyResource(&staging, &source);
+            self.context.CopyResource(staging, &source);
             let mut mapping = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapping))?;
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapping))?;
             for (index, row) in pixels.chunks_exact_mut(width as usize).enumerate() {
                 let source = mapping
                     .pData
@@ -249,44 +512,103 @@ impl Renderer {
                     .add(index * mapping.RowPitch as usize);
                 ptr::copy_nonoverlapping(source, row.as_mut_ptr().cast(), size_of_val(row));
             }
-            self.context.Unmap(&staging, 0);
+            self.context.Unmap(staging, 0);
         }
         Ok(pixels)
     }
 
-    fn render(&mut self, width: u32, height: u32, stars: &[ProjectedStar]) -> Result<()> {
+    fn render(
+        &mut self,
+        width: u32,
+        height: u32,
+        stars: &[ProjectedStar],
+        sky_count: usize,
+        formation: Option<&Preview<'_>>,
+        studio_viewport: Option<[u32; 4]>,
+    ) -> Result<()> {
+        if sky_count > stars.len() {
+            return Err(Error::new(
+                E_INVALIDARG,
+                "The space particle count exceeds the frame.",
+            ));
+        }
         self.resize([width, height])?;
         self.upload(stars)?;
+        let frame = [0, 0, width, height];
+        let clip = studio_viewport.unwrap_or(frame);
+        let formation = formation.and_then(|preview| {
+            clipped_formation(preview, [width, height], clip).map(|rect| (preview, rect))
+        });
+        if let Some((preview, _)) = formation {
+            self.prepare_formation(preview)?;
+        }
         let targets = self
             .targets
             .as_ref()
             .ok_or_else(|| Error::from_hresult(E_POINTER))?;
 
-        // All resources belong to this context and remain live through both draws.
-        unsafe {
-            self.context.OMSetRenderTargets(
-                Some(&[Some(targets.light.clone())]),
-                None::<&ID3D11DepthStencilView>,
-            );
-            self.context
-                .ClearRenderTargetView(&targets.light, &[0.0; 4]);
+        self.bind_and_clear_light(&targets.light);
+        if studio_viewport.is_some() {
+            self.draw_studio_sky([width, height])?;
+        }
+        if let Some((_, rect)) = formation {
+            self.draw_stars(0, sky_count);
+            self.draw_formation(rect)?;
+            self.draw_stars(sky_count, stars.len() - sky_count);
+        } else {
+            self.draw_stars(0, stars.len());
+        }
 
-            if !stars.is_empty() {
-                self.context
-                    .OMSetBlendState(&self.light_blend, None, u32::MAX);
-                self.context.IASetInputLayout(&self.layout);
-                self.context.IASetVertexBuffers(
-                    0,
-                    1,
-                    Some(&self.instances),
-                    Some(&(size_of::<ProjectedStar>() as u32)),
-                    Some(&0),
-                );
-                self.context.VSSetShader(&self.stellar_vertex, None);
-                self.context.PSSetShader(&self.stellar_pixel, None);
-                self.context.DrawInstanced(6, stars.len() as u32, 0, 0);
+        self.resolve_frame()
+    }
+
+    fn render_field(
+        &mut self,
+        width: u32,
+        height: u32,
+        stars: &[ProjectedStar],
+        layers: &[FieldLayer<'_>],
+    ) -> Result<()> {
+        validate_field_layers(stars.len(), layers)?;
+        let size = [width, height];
+        self.resize(size)?;
+        self.upload(stars)?;
+        let targets = self
+            .targets
+            .as_ref()
+            .ok_or_else(|| Error::from_hresult(E_POINTER))?;
+        self.bind_and_clear_light(&targets.light);
+        self.draw_field_layers(size, stars.len(), layers)?;
+        self.resolve_frame()
+    }
+
+    fn draw_field_layers(
+        &mut self,
+        [width, height]: [u32; 2],
+        particle_count: usize,
+        layers: &[FieldLayer<'_>],
+    ) -> Result<()> {
+        let mut start = 0;
+        for layer in layers {
+            self.draw_stars(start, layer.start - start);
+            let preview = &layer.preview;
+            if let Some(rect) = clipped_formation(preview, [width, height], [0, 0, width, height]) {
+                self.prepare_formation(preview)?;
+                self.draw_formation(rect)?;
             }
+            self.draw_stars(layer.start, layer.end - layer.start);
+            start = layer.end;
+        }
+        self.draw_stars(start, particle_count - start);
+        Ok(())
+    }
 
+    fn resolve_frame(&self) -> Result<()> {
+        let targets = self
+            .targets
+            .as_ref()
+            .ok_or_else(|| Error::from_hresult(E_POINTER))?;
+        unsafe {
             self.context.OMSetRenderTargets(
                 Some(&[Some(targets.output.clone())]),
                 None::<&ID3D11DepthStencilView>,
@@ -297,10 +619,260 @@ impl Renderer {
             self.context.VSSetShader(&self.present_vertex, None);
             self.context.PSSetShader(&self.present_pixel, None);
             self.context
-                .PSSetShaderResources(0, Some(&[Some(targets.light_input.clone())]));
+                .PSSetShaderResources(0, Some(&[Some(targets.light.input.clone())]));
             self.context.Draw(3, 0);
             // Release the SRV binding before the next frame uses the same texture as an RTV.
             self.context.PSSetShaderResources(0, Some(&[None]));
+        }
+        Ok(())
+    }
+
+    fn draw_stars(&self, first: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        // The instance buffer contains sky and interface particles in draw order.
+        unsafe {
+            self.context
+                .OMSetBlendState(&self.light_blend, None, u32::MAX);
+            self.context.IASetInputLayout(&self.layout);
+            self.context.IASetVertexBuffers(
+                0,
+                1,
+                Some(&self.instances),
+                Some(&(size_of::<ProjectedStar>() as u32)),
+                Some(&0),
+            );
+            self.context.VSSetShader(&self.stellar_vertex, None);
+            self.context.PSSetShader(&self.stellar_pixel, None);
+            self.context.DrawInstanced(6, count as u32, 0, first as u32);
+        }
+    }
+
+    fn bind_and_clear_light(&self, target: &LinearTarget) {
+        unsafe {
+            self.context.OMSetRenderTargets(
+                Some(&[Some(target.output.clone())]),
+                None::<&ID3D11DepthStencilView>,
+            );
+            self.context
+                .ClearRenderTargetView(&target.output, &[0.0; 4]);
+        }
+    }
+
+    fn draw_studio_blur(
+        &self,
+        source: &LinearTarget,
+        target: &LinearTarget,
+        [step_x, step_y]: [i32; 2],
+    ) -> Result<()> {
+        let [width, height] = source.size;
+        write_buffer(
+            &self.context,
+            &self.studio_blur_projection,
+            &[step_x, step_y, width as i32 - 1, height as i32 - 1],
+        )?;
+        unsafe {
+            self.context.OMSetRenderTargets(
+                Some(&[Some(target.output.clone())]),
+                None::<&ID3D11DepthStencilView>,
+            );
+            self.context
+                .OMSetBlendState(None::<&ID3D11BlendState>, None, u32::MAX);
+            self.context.IASetInputLayout(None::<&ID3D11InputLayout>);
+            self.context.VSSetShader(&self.present_vertex, None);
+            self.context.PSSetShader(&self.studio_blur_pixel, None);
+            self.context
+                .PSSetConstantBuffers(3, Some(&[Some(self.studio_blur_projection.clone())]));
+            self.context
+                .PSSetShaderResources(3, Some(&[Some(source.input.clone())]));
+            self.context.Draw(3, 0);
+            self.context.PSSetShaderResources(3, Some(&[None]));
+            self.context.PSSetConstantBuffers(3, Some(&[None]));
+        }
+        Ok(())
+    }
+
+    fn draw_studio_sky(&self, [width, height]: [u32; 2]) -> Result<()> {
+        let cached = self
+            .studio_sky
+            .as_ref()
+            .ok_or_else(|| Error::new(E_POINTER, "The Studio backdrop has not been prepared."))?;
+        write_buffer(
+            &self.context,
+            &self.studio_sky_projection,
+            &[1.0 / width as f32, 1.0 / height as f32, 0.0, 0.0],
+        )?;
+        unsafe {
+            self.context
+                .OMSetBlendState(None::<&ID3D11BlendState>, None, u32::MAX);
+            self.context.IASetInputLayout(None::<&ID3D11InputLayout>);
+            self.context.VSSetShader(&self.present_vertex, None);
+            self.context.PSSetShader(&self.studio_sky_pixel, None);
+            self.context
+                .PSSetConstantBuffers(2, Some(&[Some(self.studio_sky_projection.clone())]));
+            self.context
+                .PSSetShaderResources(3, Some(&[Some(cached.input.clone())]));
+            self.context
+                .PSSetSamplers(0, Some(&[Some(self.formation_sampler.clone())]));
+            self.context.Draw(3, 0);
+            self.context.PSSetShaderResources(3, Some(&[None]));
+            self.context.PSSetSamplers(0, Some(&[None]));
+            self.context.PSSetConstantBuffers(2, Some(&[None]));
+        }
+        Ok(())
+    }
+
+    fn prepare_formation(&mut self, preview: &Preview<'_>) -> Result<()> {
+        let resolution = preview.volume.resolution() as u32;
+        let surface = preview.volume.surface();
+        if let Some(index) = self
+            .formation_textures
+            .iter()
+            .position(|texture| texture.revision == preview.revision)
+        {
+            let active = self.formation_textures.remove(index);
+            self.formation_textures.push(active);
+        } else {
+            let mut input = None;
+            unsafe {
+                if let Some(surface) = surface {
+                    // Copy the same six padded charts used in software.
+                    let [width, height] = surface.extent();
+                    let mut texture = None;
+                    self.device.CreateTexture2D(
+                        &D3D11_TEXTURE2D_DESC {
+                            Width: width,
+                            Height: height,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Usage: D3D11_USAGE_IMMUTABLE,
+                            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                            ..Default::default()
+                        },
+                        Some(&D3D11_SUBRESOURCE_DATA {
+                            pSysMem: surface.pixels().as_ptr().cast(),
+                            SysMemPitch: width * size_of::<[f32; 4]>() as u32,
+                            SysMemSlicePitch: 0,
+                        }),
+                        Some(&mut texture),
+                    )?;
+                    self.device.CreateShaderResourceView(
+                        &required(texture)?,
+                        None,
+                        Some(&mut input),
+                    )?;
+                } else {
+                    let samples = preview.volume.samples();
+                    let mut coefficients = Vec::<[f32; 4]>::new();
+                    coefficients
+                        .try_reserve_exact(samples.len())
+                        .map_err(|error| Error::new(E_OUTOFMEMORY, error.to_string()))?;
+                    coefficients.extend(samples.iter().map(|sample| {
+                        [
+                            sample.stars[0] + sample.gas[0],
+                            sample.stars[1] + sample.gas[1],
+                            sample.stars[2] + sample.gas[2],
+                            sample.dust,
+                        ]
+                    }));
+                    let row_pitch = resolution * size_of::<[f32; 4]>() as u32;
+                    let mut texture = None;
+                    // Copy x-major coefficients from the same volume used by the CPU renderer.
+                    self.device.CreateTexture3D(
+                        &D3D11_TEXTURE3D_DESC {
+                            Width: resolution,
+                            Height: resolution,
+                            Depth: resolution,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                            Usage: D3D11_USAGE_IMMUTABLE,
+                            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                            ..Default::default()
+                        },
+                        Some(&D3D11_SUBRESOURCE_DATA {
+                            pSysMem: coefficients.as_ptr().cast(),
+                            SysMemPitch: row_pitch,
+                            SysMemSlicePitch: row_pitch * resolution,
+                        }),
+                        Some(&mut texture),
+                    )?;
+                    self.device.CreateShaderResourceView(
+                        &required(texture)?,
+                        None,
+                        Some(&mut input),
+                    )?;
+                }
+            }
+            if self.formation_textures.len() == MAX_FORMATION_TEXTURES {
+                self.formation_textures.remove(0);
+            }
+            self.formation_textures.push(FormationTexture {
+                revision: preview.revision,
+                input: required(input)?,
+                photosphere: surface.is_some(),
+            });
+        }
+        let projection = preview.projection;
+        let [eye_x, eye_y, eye_z] = projection.eye;
+        let [forward_x, forward_y, forward_z] = projection.forward;
+        let [right_x, right_y, right_z] = projection.right_per_pixel;
+        let [up_x, up_y, up_z] = projection.up_per_pixel;
+        let [center_x, center_y] = projection.center;
+        write_buffer(
+            &self.context,
+            &self.formation_projection,
+            &[
+                [eye_x, eye_y, eye_z, preview.intensity],
+                [forward_x, forward_y, forward_z, resolution as f32],
+                [right_x, right_y, right_z, center_x],
+                [up_x, up_y, up_z, center_y],
+                [
+                    preview.exposure,
+                    surface.map_or(0.0, |surface| surface.face_size() as f32),
+                    surface.map_or(0.0, |surface| surface.limb_darkening()),
+                    0.0,
+                ],
+            ],
+        )
+    }
+
+    fn draw_formation(&self, rect: RECT) -> Result<()> {
+        let texture = self
+            .formation_textures
+            .last()
+            .ok_or_else(|| Error::from_hresult(E_POINTER))?;
+        // Restrict ray integration to the formation bounds. Reset state before the UI draw.
+        unsafe {
+            self.context.RSSetState(&self.formation_rasterizer);
+            self.context.RSSetScissorRects(Some(&[rect]));
+            self.context
+                .OMSetBlendState(&self.light_blend, None, u32::MAX);
+            self.context.IASetInputLayout(None::<&ID3D11InputLayout>);
+            self.context.VSSetShader(&self.present_vertex, None);
+            self.context
+                .PSSetConstantBuffers(1, Some(&[Some(self.formation_projection.clone())]));
+            self.context
+                .PSSetSamplers(0, Some(&[Some(self.formation_sampler.clone())]));
+            if texture.photosphere {
+                self.context.PSSetShader(&self.photosphere_pixel, None);
+                self.context
+                    .PSSetShaderResources(2, Some(&[Some(texture.input.clone())]));
+            } else {
+                self.context.PSSetShader(&self.formation_pixel, None);
+                self.context
+                    .PSSetShaderResources(1, Some(&[Some(texture.input.clone())]));
+            }
+            self.context.Draw(3, 0);
+            self.context.PSSetShaderResources(1, Some(&[None, None]));
+            self.context.PSSetSamplers(0, Some(&[None]));
+            self.context.PSSetConstantBuffers(1, Some(&[None]));
+            self.context.RSSetState(&self.rasterizer);
         }
         Ok(())
     }
@@ -309,26 +881,19 @@ impl Renderer {
         if self
             .targets
             .as_ref()
-            .is_some_and(|targets| targets.size == size)
+            .is_some_and(|targets| targets.light.size == size)
         {
             return Ok(());
         }
+        validate_extent(size)?;
         let [width, height] = size;
-        if size
-            .into_iter()
-            .any(|extent| !(1..=D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION).contains(&extent))
-        {
-            return Err(Error::new(
-                E_INVALIDARG,
-                "Render extent exceeds Direct3D 11 limits",
-            ));
-        }
 
         // Release all back-buffer references before resizing the swap chain.
         unsafe {
             self.context
                 .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
             self.targets = None;
+            self.capture_buffer = None;
             let swap_size = self.swap_chain.GetDesc1()?;
             if swap_size.Width != width || swap_size.Height != height {
                 self.swap_chain.ResizeBuffers(
@@ -354,32 +919,20 @@ impl Renderer {
                 Some(&mut output),
             )?;
 
-            let mut texture = None;
-            self.device.CreateTexture2D(
-                &D3D11_TEXTURE2D_DESC {
-                    Width: width,
-                    Height: height,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: LIGHT_FORMAT,
-                    SampleDesc: SAMPLE,
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
-                    ..Default::default()
-                },
-                None,
-                Some(&mut texture),
-            )?;
-            let texture = required(texture)?;
-            let mut light = None;
-            let mut light_input = None;
-            self.device
-                .CreateRenderTargetView(&texture, None, Some(&mut light))?;
-            self.device
-                .CreateShaderResourceView(&texture, None, Some(&mut light_input))?;
+            let light = linear_target(&self.device, size)?;
+            self.set_projection(size)?;
+            self.targets = Some(Targets {
+                light,
+                output: required(output)?,
+            });
+        }
+        Ok(())
+    }
 
-            let constants = [2.0 / width as f32, -2.0 / height as f32, STAR_SUPPORT, 0.0];
-            write_buffer(&self.context, &self.projection, &constants)?;
+    fn set_projection(&self, [width, height]: [u32; 2]) -> Result<()> {
+        let constants = [2.0 / width as f32, -2.0 / height as f32, STAR_SUPPORT, 0.0];
+        write_buffer(&self.context, &self.projection, &constants)?;
+        unsafe {
             self.context
                 .VSSetConstantBuffers(0, Some(&[Some(self.projection.clone())]));
             self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -388,13 +941,6 @@ impl Renderer {
                 MaxDepth: 1.0,
                 ..Default::default()
             }]));
-
-            self.targets = Some(Targets {
-                size,
-                light: required(light)?,
-                light_input: required(light_input)?,
-                output: required(output)?,
-            });
         }
         Ok(())
     }
@@ -425,6 +971,83 @@ impl Renderer {
             .ok_or_else(|| Error::from_hresult(E_POINTER))?;
         write_buffer(&self.context, buffer, stars)
     }
+}
+
+fn validate_extent(size: [u32; 2]) -> Result<()> {
+    if size
+        .into_iter()
+        .any(|extent| !(1..=D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION).contains(&extent))
+    {
+        return Err(Error::new(
+            E_INVALIDARG,
+            "Render extent exceeds Direct3D 11 limits",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_field_layers(particle_count: usize, layers: &[FieldLayer<'_>]) -> Result<()> {
+    let mut previous = 0;
+    for layer in layers {
+        if !(previous..=layer.end).contains(&layer.start) || layer.end > particle_count {
+            return Err(Error::new(
+                E_INVALIDARG,
+                "The deep field particle layers are out of range.",
+            ));
+        }
+        previous = layer.end;
+    }
+    Ok(())
+}
+
+fn clipped_formation(
+    preview: &Preview<'_>,
+    [width, height]: [u32; 2],
+    [from_x, from_y, to_x, to_y]: [u32; 4],
+) -> Option<RECT> {
+    let [left, top, right, bottom] = preview.bounds;
+    let left = left.max(from_x);
+    let top = top.max(from_y);
+    let right = right.min(to_x).min(width);
+    let bottom = bottom.min(to_y).min(height);
+    (left < right && top < bottom && preview.intensity > 0.0).then(|| RECT {
+        left: left as i32,
+        top: top as i32,
+        right: right as i32,
+        bottom: bottom as i32,
+    })
+}
+
+fn linear_target(device: &ID3D11Device, size: [u32; 2]) -> Result<LinearTarget> {
+    let mut texture = None;
+    let mut output = None;
+    let mut input = None;
+    // Both views retain the same device-owned linear accumulation texture.
+    unsafe {
+        device.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: size[0],
+                Height: size[1],
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: LIGHT_FORMAT,
+                SampleDesc: SAMPLE,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                ..Default::default()
+            },
+            None,
+            Some(&mut texture),
+        )?;
+        let texture = required(texture)?;
+        device.CreateRenderTargetView(&texture, None, Some(&mut output))?;
+        device.CreateShaderResourceView(&texture, None, Some(&mut input))?;
+    }
+    Ok(LinearTarget {
+        size,
+        output: required(output)?,
+        input: required(input)?,
+    })
 }
 
 fn instance_element(name: PCSTR, format: DXGI_FORMAT, offset: usize) -> D3D11_INPUT_ELEMENT_DESC {
@@ -529,4 +1152,322 @@ fn pixel_shader(device: &ID3D11Device, bytecode: &[u8]) -> Result<ID3D11PixelSha
     // Direct3D receives a valid bytecode slice from the shader compiler.
     unsafe { device.CreatePixelShader(bytecode, None::<&ID3D11ClassLinkage>, Some(&mut shader))? };
     required(shader)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::{SoftwareRaster, StudioSky};
+    use pixshell_formation::volume::{View, Volume};
+    use pixshell_formation::{Recipe, compile};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_POPUP,
+    };
+    use windows::core::w;
+
+    struct OffscreenWindow(HWND);
+
+    impl Drop for OffscreenWindow {
+        fn drop(&mut self) {
+            // The test owns this window on the current thread. It was never shown.
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows Direct3D 11 hardware adapter"]
+    fn authored_volume_matches_cpu_and_preserves_layer_order() -> Result<()> {
+        let [width, height] = [176, 112];
+        let window = OffscreenWindow(unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("PixShell authored volume readback"),
+                WS_POPUP,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                None,
+                None,
+                None,
+                None,
+            )?
+        });
+        let mut renderer = Renderer::new(window.0)?;
+        let stars = [
+            ProjectedStar::gaussian([88.0, 57.0], [42.0, 34.0], [0.07, 0.10, 0.16]),
+            ProjectedStar::gaussian([96.0, 62.0], [5.0, 3.0], [0.53, 0.16, 0.28]),
+        ];
+        let baseline = renderer.capture(width, height, &stars)?;
+        let spiral =
+            Volume::build(&compile(&Recipe::spiral("spiral-check", 71)).unwrap(), 48).unwrap();
+        let barred = Volume::build(
+            &compile(&Recipe::barred_spiral("barred-check", 72)).unwrap(),
+            48,
+        )
+        .unwrap();
+        let mut dust_recipe = Recipe::spiral("dust-check", 71);
+        dust_recipe.appearance.stellar_light = 0.0;
+        dust_recipe.appearance.arm_light = 0.0;
+        dust_recipe.appearance.gas_light = 0.0;
+        let dust = Volume::build(&compile(&dust_recipe).unwrap(), 48).unwrap();
+        let star =
+            Volume::build(&compile(&Recipe::star("surface-check", 77)).unwrap(), 48).unwrap();
+        let mut software = SoftwareRaster::default();
+        let mut expected = vec![0; baseline.len()];
+        let mut previous = Vec::new();
+        let bounds = [36, 12, 144, 104];
+
+        let pole = std::f32::consts::FRAC_PI_2;
+        let diagonal = std::f32::consts::FRAC_PI_4;
+        for (label, revision, volume, azimuth, elevation, intensity, absorption_only) in [
+            ("Spiral face-on", 1, &spiral, 0.0, pole, 1.0, false),
+            ("Spiral tilted", 1, &spiral, 0.0, 0.46, 0.43, false),
+            ("Barred spiral", 2, &barred, 0.0, 0.46, 0.43, false),
+            ("Dust", 3, &dust, 0.0, 0.46, 1.0, true),
+            ("Faded dust", 3, &dust, 0.0, 0.46, 0.43, true),
+            ("North pole", 4, &star, 0.0, pole, 1.0, false),
+            ("Rotated north pole", 4, &star, 0.89, pole, 1.0, false),
+            ("South pole", 4, &star, -0.55, -pole, 1.0, false),
+            ("Cube edge", 4, &star, diagonal, 0.0, 1.0, false),
+            ("Cube corner", 4, &star, diagonal, 0.615_479_7, 0.61, false),
+        ] {
+            let projection = View {
+                azimuth_radians: azimuth,
+                elevation_radians: elevation,
+                ..View::default()
+            }
+            .projection([width as f32 * 0.5, height as f32 * 0.5], height as f32)
+            .unwrap();
+            let preview = Preview {
+                revision,
+                volume,
+                projection,
+                bounds,
+                intensity,
+                exposure: 1.0,
+            };
+            let captured =
+                renderer.capture_with_formation(width, height, &stars, 1, Some(&preview))?;
+            software
+                .draw_with_formation([width, height], &stars, 1, Some(&preview), &mut expected)
+                .unwrap();
+
+            let mut max_delta = 0;
+            let mut changed = 0;
+            for (index, ((&hardware, &cpu), &unmodified)) in
+                captured.iter().zip(&expected).zip(&baseline).enumerate()
+            {
+                assert_eq!(hardware >> 24, 255);
+                let x = index as u32 % width;
+                let y = index as u32 / width;
+                if (bounds[0]..bounds[2]).contains(&x) && (bounds[1]..bounds[3]).contains(&y) {
+                    changed += usize::from(hardware != unmodified);
+                } else {
+                    assert_eq!(hardware, unmodified);
+                }
+                for shift in [0, 8, 16] {
+                    let value = (hardware >> shift) & 255;
+                    let difference = value.abs_diff((cpu >> shift) & 255);
+                    max_delta = max_delta.max(difference);
+                    if absorption_only {
+                        assert!(value <= ((unmodified >> shift) & 255_u32));
+                        if intensity < 1.0 {
+                            assert!(value >= ((previous[index] >> shift) & 255_u32));
+                        }
+                    }
+                }
+            }
+            println!(
+                "{} {label}, revision {revision}, intensity {intensity}: {changed} changed pixels, max RGB level delta {max_delta}",
+                renderer.adapter_name()
+            );
+            assert!(changed > if absorption_only { 50 } else { 200 });
+            assert!(max_delta <= 3);
+            assert_ne!(captured, previous);
+            previous = captured;
+        }
+
+        let cached_size = [width / 4, height / 4];
+        let cached_particles = [
+            ProjectedStar::gaussian([7.25, 7.3], [1.5, 1.15], [0.4, 0.18, 0.08]),
+            ProjectedStar::gaussian([21.0, 15.0], [1.2, 1.1], [0.1, 0.4, 0.86]),
+        ];
+        renderer.prepare_studio_sky(cached_size, &cached_particles)?;
+        assert_eq!(renderer.capture(width, height, &stars)?, baseline);
+        let viewport = [49, 32, 127, 97];
+        let cached = renderer.capture_with_studio_sky(width, height, &[], None, viewport)?;
+        let staging = renderer.capture_buffer.as_ref().unwrap().texture.as_raw();
+        assert_eq!(
+            renderer.capture_with_studio_sky(width, height, &[], None, viewport)?,
+            cached
+        );
+        assert_eq!(
+            staging,
+            renderer.capture_buffer.as_ref().unwrap().texture.as_raw()
+        );
+        let at = |x, y| (y * width + x) as usize;
+        assert!(cached[at(29, 29)] & 0x00ff_ffff > 0);
+        assert_ne!(cached[at(84, 60)], 0xff00_0000);
+        assert_eq!(
+            renderer.capture_with_studio_sky(width, height, &[], None, [0; 4])?,
+            cached,
+        );
+        let controls = [ProjectedStar::gaussian(
+            [84.0, 60.0],
+            [1.2, 1.1],
+            [0.86, 0.32, 0.15],
+        )];
+        let composed =
+            renderer.capture_with_studio_sky(width, height, &controls, None, viewport)?;
+        assert_ne!(composed[at(84, 60)], cached[at(84, 60)]);
+        assert_eq!(composed[at(29, 29)], cached[at(29, 29)]);
+        let projection = View::default()
+            .projection([width as f32 * 0.5, height as f32 * 0.5], height as f32)
+            .unwrap();
+        let preview = Preview {
+            revision: 4,
+            volume: &star,
+            projection,
+            bounds,
+            intensity: 1.0,
+            exposure: 1.0,
+        };
+        let silhouette = Preview {
+            exposure: 0.0,
+            ..preview
+        };
+        let eclipsed =
+            renderer.capture_with_studio_sky(width, height, &[], Some(&silhouette), viewport)?;
+        assert_eq!(eclipsed[at(84, 60)], 0xff00_0000);
+        assert_eq!(eclipsed[at(29, 29)], cached[at(29, 29)]);
+        let rendered =
+            renderer.capture_with_studio_sky(width, height, &controls, Some(&preview), viewport)?;
+        assert_ne!(rendered[at(84, 58)], composed[at(84, 58)]);
+        assert_eq!(rendered[at(88, 24)], composed[at(88, 24)]);
+        let mut software_sky = StudioSky::new(cached_size, &cached_particles).unwrap();
+        software
+            .draw_with_studio_sky(
+                [width, height],
+                &mut software_sky,
+                &controls,
+                Some(&preview),
+                viewport,
+                &mut expected,
+            )
+            .unwrap();
+        let mut max_delta = 0;
+        for (&gpu, &cpu) in rendered.iter().zip(&expected) {
+            for shift in [0, 8, 16] {
+                max_delta = max_delta.max(((gpu >> shift) & 255).abs_diff((cpu >> shift) & 255));
+            }
+        }
+        assert!(max_delta <= 3);
+        println!(
+            "{} cached Studio sky preserves flight, viewport transparency, and interface ordering, max RGB level delta {max_delta}",
+            renderer.adapter_name()
+        );
+
+        let back = ProjectedStar::gaussian([88.0, 57.0], [1.2, 1.1], [0.86, 0.08, 0.04]);
+        let front = ProjectedStar::gaussian([88.0, 57.0], [1.2, 1.1], [0.18, 0.38, 0.86]);
+        let control = ProjectedStar::gaussian([14.0, 14.0], [1.2, 1.1], [0.1, 0.9, 0.17]);
+        let mut field = [
+            FieldLayer {
+                preview: Preview {
+                    revision: 1,
+                    volume: &spiral,
+                    projection,
+                    bounds,
+                    intensity: 0.0,
+                    exposure: 1.0,
+                },
+                start: 0,
+                end: 0,
+            },
+            FieldLayer {
+                preview: Preview {
+                    revision: 4,
+                    volume: &star,
+                    projection,
+                    bounds,
+                    intensity: 1.0,
+                    exposure: 0.3,
+                },
+                start: 1,
+                end: 2,
+            },
+        ];
+        let sky = [back, front, control];
+        let without_back = [
+            ProjectedStar::gaussian([88.0, 57.0], [1.2, 1.1], [0.0; 3]),
+            front,
+            control,
+        ];
+        let rendered_field = renderer.capture_with_field(width, height, &sky, &field)?;
+        assert_eq!(
+            rendered_field,
+            renderer.capture_with_field(width, height, &without_back, &field)?,
+        );
+        assert_ne!(rendered_field[at(14, 14)], 0xff00_0000);
+        assert_eq!(rendered_field[at(2, 2)], 0xff00_0000);
+        assert_ne!(
+            rendered_field[at(88, 57)],
+            renderer.capture_with_field(width, height, &sky, &[])?[at(88, 57)]
+        );
+        field[0].end = 3;
+        assert!(
+            renderer
+                .capture_with_field(width, height, &sky, &field)
+                .is_err()
+        );
+        field[0].end = 0;
+        renderer.prepare_studio_field(cached_size, &[], &[])?;
+        let custom_backdrop =
+            renderer.capture_with_studio_sky(width, height, &[], None, viewport)?;
+        assert!(custom_backdrop.iter().all(|pixel| *pixel == 0xff00_0000));
+        let [small_width, small_height] = cached_size;
+        let reduced_projection = View::default()
+            .projection(
+                [small_width as f32 * 0.5, small_height as f32 * 0.5],
+                small_height as f32,
+            )
+            .unwrap();
+        let reduced_field = [FieldLayer {
+            preview: Preview {
+                revision: 4,
+                volume: &star,
+                projection: reduced_projection,
+                bounds: [0, 0, small_width, small_height],
+                intensity: 1.0,
+                exposure: 0.3,
+            },
+            start: 0,
+            end: 0,
+        }];
+        renderer.prepare_studio_field(cached_size, &[], &reduced_field)?;
+        let custom_backdrop = renderer.capture_with_studio_sky(width, height, &[], None, [0; 4])?;
+        assert_ne!(custom_backdrop[at(88, 57)], 0xff00_0000);
+        assert_eq!(custom_backdrop[at(2, 2)], 0xff00_0000);
+        let active = renderer.formation_textures.last().unwrap().input.as_raw();
+        assert_eq!(
+            renderer.capture_with_field(width, height, &sky, &field)?,
+            rendered_field
+        );
+        assert_eq!(
+            renderer.formation_textures.last().unwrap().input.as_raw(),
+            active
+        );
+        for revision in 5..=13 {
+            field[1].preview.revision = revision;
+            renderer.capture_with_field(width, height, &sky, &field)?;
+        }
+        assert_eq!(renderer.formation_textures.len(), MAX_FORMATION_TEXTURES);
+        assert_eq!(renderer.formation_textures.first().unwrap().revision, 6);
+        println!(
+            "{} custom-only field verifies optical ordering, cache reuse, and eight-texture eviction",
+            renderer.adapter_name()
+        );
+        Ok(())
+    }
 }

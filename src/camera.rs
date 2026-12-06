@@ -1,4 +1,4 @@
-const SECTOR_SIZE: f64 = 1024.0;
+pub(crate) const SECTOR_SIZE: f64 = 1024.0;
 const REGION_SECTORS: i64 = 1 << 21;
 pub(crate) const REGION_SIZE: f64 = SECTOR_SIZE * REGION_SECTORS as f64;
 const HALF_SECTOR: f64 = SECTOR_SIZE / 2.0;
@@ -79,10 +79,18 @@ impl Orientation {
         let normal = cross(self.vector, tangent);
         std::array::from_fn(|axis| local[axis] + self.scalar * tangent[axis] + normal[axis])
     }
+
+    fn unrotate(self, world: [f64; 3]) -> [f64; 3] {
+        Self {
+            vector: self.vector.map(|component| -component),
+            scalar: self.scalar,
+        }
+        .rotate(world)
+    }
 }
 
 /// Six-degree-of-freedom flight camera. Positions and speeds use light-years.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Camera {
     position: Position,
     orientation: Orientation,
@@ -113,38 +121,84 @@ impl Camera {
         speed_scale: f64,
         seconds: f64,
     ) {
+        self.step_motion(
+            local_translation,
+            local_rotation,
+            speed_scale,
+            seconds,
+            false,
+        );
+    }
+
+    /// Move along the world route while the camera looks in its own direction.
+    pub(crate) fn step_along(
+        &mut self,
+        world_direction: [f64; 3],
+        local_rotation: [f64; 3],
+        speed_scale: f64,
+        seconds: f64,
+    ) {
+        self.step_motion(world_direction, local_rotation, speed_scale, seconds, true);
+    }
+
+    fn step_motion(
+        &mut self,
+        translation: [f64; 3],
+        local_rotation: [f64; 3],
+        speed_scale: f64,
+        seconds: f64,
+        world_translation: bool,
+    ) {
         if seconds <= 0.0 || !seconds.is_finite() {
             return;
         }
-        let travel_target = input_velocity(local_translation, TRAVEL_SPEED * speed_scale);
+        let travel_target = input_velocity(translation, TRAVEL_SPEED * speed_scale);
         let turn_target = input_velocity(local_rotation, TURN_SPEED);
+        let mut velocity = if world_translation {
+            self.orientation.rotate(self.velocity)
+        } else {
+            self.velocity
+        };
         if turn_target == [0.0; 3] && self.turning.at_rest() && self.pointer.at_rest() {
-            let travel = advance(&mut self.velocity, travel_target, TRAVEL_RESPONSE, seconds);
+            let travel = advance(&mut velocity, travel_target, TRAVEL_RESPONSE, seconds);
             if travel != [0.0; 3] {
-                self.position.translate(self.orientation.rotate(travel));
+                self.position.translate(if world_translation {
+                    travel
+                } else {
+                    self.orientation.rotate(travel)
+                });
             }
-            return;
-        }
-
-        // Integrate travel along the turn as the heading changes within a frame.
-        // Keep long offscreen steps bounded while resolving every displayed turn.
-        let steps = (seconds / MAX_TURN_STEP).ceil().min(1024.0) as u32;
-        let interval = seconds / f64::from(steps);
-        for _ in 0..steps {
-            let travel = advance(&mut self.velocity, travel_target, TRAVEL_RESPONSE, interval);
-            let turn = self.turning.advance(turn_target, TURN_RESPONSE, interval);
-            let pending = self.pointer.value;
-            self.pointer.advance([0.0; 3], POINTER_RESPONSE, interval);
-            let [pitch, yaw, roll] =
-                std::array::from_fn(|axis| turn[axis] + pending[axis] - self.pointer.value[axis]);
-            let rotation = [-pitch, yaw, -roll];
-            let half_turn = Orientation::rotation(rotation.map(|component| 0.5 * component));
-            let midpoint = self.orientation.compose(half_turn);
-            if travel != [0.0; 3] {
-                self.position.translate(midpoint.rotate(travel));
+        } else {
+            // Integrate travel and turning across the frame. Manual input
+            // follows the camera midpoint; journey translation is world-aligned.
+            let steps = (seconds / MAX_TURN_STEP).ceil().min(1024.0) as u32;
+            let interval = seconds / f64::from(steps);
+            for _ in 0..steps {
+                let travel = advance(&mut velocity, travel_target, TRAVEL_RESPONSE, interval);
+                let turn = self.turning.advance(turn_target, TURN_RESPONSE, interval);
+                let pending = self.pointer.value;
+                self.pointer.advance([0.0; 3], POINTER_RESPONSE, interval);
+                let [pitch, yaw, roll] = std::array::from_fn(|axis| {
+                    turn[axis] + pending[axis] - self.pointer.value[axis]
+                });
+                let rotation = [-pitch, yaw, -roll];
+                let half_turn = Orientation::rotation(rotation.map(|component| 0.5 * component));
+                let midpoint = self.orientation.compose(half_turn);
+                if travel != [0.0; 3] {
+                    self.position.translate(if world_translation {
+                        travel
+                    } else {
+                        midpoint.rotate(travel)
+                    });
+                }
+                self.orientation = midpoint.compose(half_turn);
             }
-            self.orientation = midpoint.compose(half_turn);
         }
+        self.velocity = if world_translation {
+            self.orientation.unrotate(velocity)
+        } else {
+            velocity
+        };
     }
 
     /// Smoothly applies the full relative pointer rotation over subsequent frames.
@@ -164,6 +218,16 @@ impl Camera {
 
     pub fn is_moving(&self) -> bool {
         self.velocity != [0.0; 3] || !self.turning.at_rest() || !self.pointer.at_rest()
+    }
+
+    pub(crate) fn stop_motion(&mut self) {
+        self.velocity = [0.0; 3];
+        self.turning = TurnSpring::default();
+        self.pointer = TurnSpring::default();
+    }
+
+    pub(crate) fn sector_position(&self) -> ([i64; 3], [f64; 3]) {
+        (self.position.sector, self.position.offset)
     }
 
     /// Return the integer region and position relative to its lower corner.
@@ -242,7 +306,7 @@ fn advance(velocity: &mut [f64; 3], target: [f64; 3], response: f64, seconds: f6
 
 /// Exact critically damped response to a constant target over one time step.
 /// The returned integral turns a filtered angular velocity into a rotation.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct TurnSpring {
     value: [f64; 3],
     rate: [f64; 3],
