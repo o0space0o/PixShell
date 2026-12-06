@@ -111,7 +111,8 @@ canvas#universe:active { cursor: grabbing; }
 .quiet.chrome-button { display: grid; place-items: center; width: calc(48px * var(--interface-scale)); height: calc(48px * var(--interface-scale)); padding: 0; }
 .quiet.chrome-button::after { display: none; }
 
-#pixshell[data-controls-hidden="true"] :is(.brand, .caption-rule, .navigation, .panel, .pad),
+#pixshell[data-controls-hidden="true"] :is(.navigation, .panel, .pad),
+:root:not([data-native-caption]) #pixshell[data-controls-hidden="true"] :is(.brand, .caption-rule),
 #pixshell[data-controls-hidden="true"] :is(#retry, #standard-canvas) { display: none; }
 
 .quiet, .accent {
@@ -382,10 +383,10 @@ canvas#universe:active { cursor: grabbing; }
 :root[data-direct-page] #pixshell:not([data-renderer-state="ready"]) .pad { display: none; }
 :root[data-direct-page] #pixshell:not([data-renderer-state="ready"]) { --pad-clearance: calc(0px * var(--interface-scale)); }
 
-:root[data-embedded="true"] { --navigation-top: calc(30px * var(--interface-scale)); }
-:root[data-embedded="true"] .masthead { display: none; }
-:root[data-embedded="true"] #pixshell[data-controls-hidden="true"] .navigation { display: block; }
-:root[data-embedded="true"] #pixshell[data-controls-hidden="true"] :is(.navigation .orbit, #orbit-pages) { display: none; }
+:root[data-embedded="true"]:not([data-native-caption]) { --navigation-top: calc(30px * var(--interface-scale)); }
+:root[data-embedded="true"]:not([data-native-caption]) .masthead { display: none; }
+:root[data-embedded="true"]:not([data-native-caption]) #pixshell[data-controls-hidden="true"] .navigation { display: block; }
+:root[data-embedded="true"]:not([data-native-caption]) #pixshell[data-controls-hidden="true"] :is(.navigation .orbit, #orbit-pages) { display: none; }
 
 :root[data-interface-layout~="narrow"] {
   --safe-top: max(calc(14px * var(--interface-scale)), env(safe-area-inset-top));
@@ -450,14 +451,80 @@ canvas#universe:active { cursor: grabbing; }
 :root[data-interface-layout~="compact"] :is(.tour, .flight-panel) { min-height: 0; }
 :root[data-interface-layout~="compact"] .tour-actions { grid-template-columns: repeat(auto-fit, minmax(calc(63px * var(--interface-scale)), 1fr)); }
 
-:root[data-embedded="true"][data-interface-layout~="stacked"],
-:root[data-embedded="true"][data-interface-layout~="compact"] { --navigation-top: max(var(--safe-top), calc(20px * var(--interface-scale))); }
+:root[data-embedded="true"]:not([data-native-caption])[data-interface-layout~="stacked"],
+:root[data-embedded="true"]:not([data-native-caption])[data-interface-layout~="compact"] { --navigation-top: max(var(--safe-top), calc(20px * var(--interface-scale))); }
+
+:root[data-native-caption] {
+  --native-caption-height: clamp(44px, calc(51px * var(--interface-scale)), 62px);
+  --native-caption-button: clamp(33px, 10vw, min(52px, calc(48px * var(--interface-scale))));
+  --navigation-top: calc(var(--native-caption-height) + 24px * var(--interface-scale));
+}
+
+:root[data-native-caption][data-interface-layout~="compact"] { --navigation-top: calc(var(--native-caption-height) + 4px); }
+:root[data-native-caption] .masthead {
+  height: var(--native-caption-height);
+  padding-inline: clamp(6px, 2vw, 16px) clamp(4px, 1vw, 8px);
+  pointer-events: auto;
+  user-select: none;
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+:root[data-native-caption] .masthead :is(a, button) {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+:root[data-native-caption] .brand { gap: clamp(5px, 1.2vw, 12px); }
+:root[data-native-caption] .brand-domain {
+  color: var(--muted);
+  font-size: clamp(12px, calc(14px * var(--interface-scale)), 19px);
+}
+:root[data-native-caption] .masthead-actions { gap: 2px; }
+.native-window-controls { display: flex; }
+:root[data-native-caption] .masthead .chrome-button {
+  width: var(--native-caption-button);
+  height: var(--native-caption-height);
+  min-height: 0;
+  flex: none;
+}
+:root[data-native-caption] .native-return {
+  min-height: min(42px, var(--native-caption-height));
+  display: inline-flex;
+  align-items: center;
+  gap: calc(5px * var(--interface-scale));
+  font-size: clamp(13px, calc(15px * var(--interface-scale)), 18px);
+  margin-right: 6px;
+  padding-inline: 8px;
+}
+
+@media (max-width: 720px) {
+  :root[data-native-caption] .brand-name { display: none; }
+}
+
+@media (max-width: 460px) {
+  :root[data-native-caption] .brand .brand-mark,
+  :root[data-native-caption] .native-return-label { display: none; }
+  :root[data-native-caption] .native-return {
+    justify-content: center;
+    width: var(--native-caption-button);
+    padding-inline: 0;
+    margin-right: 0;
+  }
+}
+
+@media (max-width: 300px) {
+  :root[data-native-caption] {
+    --native-caption-button: clamp(27px, 11vw, 33px);
+  }
+  :root[data-native-caption] .brand-domain { font-size: 12px; }
+  :root[data-native-caption] .masthead-actions { gap: 0; }
+}
 
 :root[data-direct-page] #pixshell[data-renderer-state="failed"] {
   --notice-clearance: calc(min(160px * var(--interface-scale), var(--frame-height) * .31) + 6px * var(--interface-scale));
 }
 
-#pixshell[data-viewport-limited="true"] > :is(.masthead, .navigation, .tour, .flight-panel, .library-panel, .pad) {
+#pixshell[data-viewport-limited="true"] > :is(.navigation, .tour, .flight-panel, .library-panel, .pad),
+:root:not([data-native-caption]) #pixshell[data-viewport-limited="true"] > .masthead {
   display: none !important;
 }
 
@@ -480,6 +547,10 @@ canvas#universe:active { cursor: grabbing; }
   overflow-wrap: anywhere;
 }
 
+:root[data-native-caption] #pixshell > :is(.viewport-limit, .viewport-document) {
+  --viewport-top: calc(var(--native-caption-height) + 8px);
+}
+
 #pixshell > .viewport-limit {
   max-width: 360px;
   max-height: calc(var(--frame-height) - var(--viewport-top) - var(--viewport-bottom));
@@ -495,6 +566,9 @@ canvas#universe:active { cursor: grabbing; }
 #pixshell[data-viewport-limited="true"][data-renderer-state="failed"] .startup {
   --interface-scale: 1;
   padding: 8px;
+}
+:root[data-native-caption] #pixshell[data-viewport-limited="true"][data-renderer-state="failed"] .startup {
+  top: var(--native-caption-height);
 }
 #pixshell[data-viewport-limited="true"][data-renderer-state="failed"] .startup #retry { display: inline-flex; }
 :root[data-direct-page] #pixshell[data-viewport-limited="true"][data-renderer-state="failed"] .startup {

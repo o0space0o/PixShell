@@ -15,12 +15,14 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
     COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, CreateCoreWebView2EnvironmentWithOptions,
     ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2ExecuteScriptCompletedHandler,
+    ICoreWebView2Settings9,
 };
 use webview2_com::{
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    MoveFocusRequestedEventHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
-    PermissionRequestedEventHandler, ProcessFailedEventHandler, take_pwstr,
+    CoTaskMemPWSTR, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, MoveFocusRequestedEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    WebMessageReceivedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{E_FAIL, E_POINTER, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Networking::WinHttp::{
@@ -37,14 +39,21 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUn
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
-use windows::core::{BOOL, Error, PCWSTR, PWSTR, Result, w};
+use windows::core::{BOOL, Error, Interface, PCWSTR, PWSTR, Result, w};
+
+#[cfg(test)]
+#[path = "official/live_test.rs"]
+pub(crate) mod live_test;
 
 const LIVE_ORIGIN: &str = "https://o0space0o.app";
+const CAPTION_ENTRY: &str = "/?embedded=1&caption=1";
 const LIVE_URL: Option<&str> = option_env!("PIXSHELL_LIVE_URL");
 const MANIFEST_LIMIT: usize = 4096;
 const RELEASE_CHECK_INTERVAL: Duration = Duration::from_secs(20);
 const LIVE_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+const CAPTION_READY_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const LIVE_FOCUS_EXIT: u32 = WM_APP + 3;
+pub(crate) const LIVE_CAPTION_WAKE: u32 = WM_APP + 4;
 pub(crate) const STORE_URL: &str = "https://apps.microsoft.com/detail/9MZ6WTZ6CT1P";
 pub(crate) const WEB_POLICY_URL: &str = "https://o0space0o.app/pixshell-privacy";
 const COMMUNITY_URL: &str = "https://o0space0o.app/community";
@@ -106,6 +115,15 @@ pub(crate) struct ReleaseCheck {
 }
 
 impl ReleaseCheck {
+    #[cfg(test)]
+    pub(crate) fn review_stub() -> Self {
+        Self {
+            worker: None,
+            status: ReleaseStatus::Unpublished,
+            last_attempt: None,
+        }
+    }
+
     pub(crate) fn start() -> Self {
         let mut check = Self {
             worker: None,
@@ -192,6 +210,30 @@ pub(crate) enum LiveStatus {
     Failed(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptionAction {
+    Return,
+    Minimize,
+    ToggleMaximize,
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptionMessage {
+    Ready,
+    Action(CaptionAction),
+}
+
+#[derive(Default)]
+struct CaptionSession {
+    navigation: Option<u64>,
+    loaded: bool,
+    ready: bool,
+    visible: bool,
+    maximized: Option<bool>,
+    action: Option<CaptionAction>,
+}
+
 #[derive(Default)]
 struct LiveState {
     generation: u64,
@@ -199,6 +241,7 @@ struct LiveState {
     controller: Option<ICoreWebView2Controller>,
     status: LiveStatus,
     open_deadline: Option<Instant>,
+    caption: CaptionSession,
 }
 
 impl LiveState {
@@ -207,12 +250,76 @@ impl LiveState {
             self.generation = self.generation.wrapping_add(1);
             self.status = LiveStatus::Failed(message);
             self.open_deadline = None;
+            self.caption = CaptionSession::default();
         }
     }
 
     fn check_open_deadline(&mut self, now: Instant) {
         if self.open_deadline.is_some_and(|deadline| now >= deadline) {
-            self.fail(self.generation, "Live PixShell did not open within 30 seconds. Return to PixShell to retry, or open the website in your browser.".into());
+            let notice = if self.caption.loaded {
+                "The official website did not provide the compatible Live PixShell caption. Return to PixShell or open the website in your browser."
+            } else {
+                "Live PixShell did not open within 30 seconds. Return to PixShell to retry, or open the website in your browser."
+            };
+            self.fail(self.generation, notice.into());
+        }
+    }
+
+    fn begin_navigation(&mut self, id: u64, now: Instant) -> bool {
+        if self.caption.navigation == Some(id) {
+            return false;
+        }
+        let was_visible = self.caption.visible;
+        self.caption = CaptionSession {
+            navigation: Some(id),
+            ..CaptionSession::default()
+        };
+        self.status = LiveStatus::Loading;
+        self.open_deadline.get_or_insert(now + LIVE_OPEN_TIMEOUT);
+        was_visible
+    }
+
+    fn document_loaded(&mut self, id: u64, now: Instant) -> bool {
+        if self.caption.navigation != Some(id) || self.caption.loaded {
+            return false;
+        }
+        self.caption.loaded = true;
+        let deadline = now + CAPTION_READY_TIMEOUT;
+        self.open_deadline = Some(
+            self.open_deadline
+                .map_or(deadline, |previous| previous.min(deadline)),
+        );
+        self.finish_open()
+    }
+
+    fn finish_open(&mut self) -> bool {
+        if self.status == LiveStatus::Loading && self.caption.loaded && self.caption.ready {
+            self.status = LiveStatus::Ready;
+            self.open_deadline = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn accept_caption_message(&mut self, message: CaptionMessage) -> bool {
+        if self.caption.navigation.is_none() {
+            return false;
+        }
+        match message {
+            CaptionMessage::Ready if self.status == LiveStatus::Loading => {
+                self.caption.ready = true;
+                self.finish_open()
+            }
+            CaptionMessage::Action(action)
+                if self.status == LiveStatus::Ready
+                    && self.caption.visible
+                    && self.caption.action.is_none() =>
+            {
+                self.caption.action = Some(action);
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -233,8 +340,8 @@ impl Drop for Apartment {
     }
 }
 
-/// A separate browser surface inset into the native particle shell.
-/// The controller is only created or made visible after an explicit action.
+/// A separate browser surface that supplies the full Live PixShell view after
+/// the official document confirms its caption controls.
 pub(crate) struct LiveView {
     parent: HWND,
     state: Rc<RefCell<LiveState>>,
@@ -260,6 +367,7 @@ impl LiveView {
             state.generation = state.generation.wrapping_add(1);
             state.status = LiveStatus::Loading;
             state.open_deadline = Some(Instant::now() + LIVE_OPEN_TIMEOUT);
+            state.caption = CaptionSession::default();
             state.generation
         };
         if let Err(error) = self.start(generation, url) {
@@ -276,6 +384,7 @@ impl LiveView {
             state.generation = state.generation.wrapping_add(1);
             state.status = LiveStatus::Idle;
             state.open_deadline = None;
+            state.caption = CaptionSession::default();
         }
         close_controller(&self.state);
         if restore_focus {
@@ -290,26 +399,38 @@ impl LiveView {
             right: right.max(left),
             bottom: bottom.max(top),
         };
-        let (controller, ready, generation) = {
+        let visible = bounds.right > bounds.left && bounds.bottom > bounds.top;
+        let (controller, ready, generation, navigation, first_exposure) = {
             let state = self.state.borrow();
-            if state.bounds == bounds {
+            let ready = state.status == LiveStatus::Ready;
+            let first_exposure = ready && visible && !state.caption.visible;
+            if state.bounds == bounds && !first_exposure {
                 return Ok(());
             }
             (
                 state.controller.clone(),
-                state.status == LiveStatus::Ready,
+                ready,
                 state.generation,
+                state.caption.navigation,
+                first_exposure,
             )
         };
-        if let Some(controller) = controller
-            && let Err(error) = update_bounds(&controller, bounds, ready)
+        if let Some(controller) = &controller
+            && let Err(error) = update_bounds(controller, bounds, ready)
         {
             failed(&self.state, generation, error.message().to_string());
             return Err(error);
         }
-        let mut state = self.state.borrow_mut();
-        if state.generation == generation {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.generation != generation || state.caption.navigation != navigation {
+                return Ok(());
+            }
             state.bounds = bounds;
+            state.caption.visible = controller.is_some() && ready && visible;
+        }
+        if first_exposure && let Some(controller) = controller {
+            let _ = unsafe { controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
         }
         Ok(())
     }
@@ -342,6 +463,76 @@ impl LiveView {
         status
     }
 
+    pub(crate) fn owns_caption(&self) -> bool {
+        let state = self.state.borrow();
+        state.status == LiveStatus::Ready && state.caption.ready && state.caption.loaded
+    }
+
+    pub(crate) fn take_caption_action(&self) -> Option<CaptionAction> {
+        let mut state = self.state.borrow_mut();
+        state.caption.action.take()
+    }
+
+    pub(crate) fn update_caption_maximized(&self, maximized: bool) -> Result<()> {
+        let (controller, generation, navigation) = {
+            let state = self.state.borrow();
+            if state.status != LiveStatus::Ready || state.caption.maximized == Some(maximized) {
+                return Ok(());
+            }
+            (
+                state.controller.clone(),
+                state.generation,
+                state.caption.navigation,
+            )
+        };
+        let update = || -> Result<()> {
+            let controller = controller.ok_or_else(|| Error::from_hresult(E_POINTER))?;
+            unsafe {
+                let web = controller.CoreWebView2()?;
+                let mut uri = PWSTR::null();
+                web.Source(&mut uri)?;
+                if !caption_document(&take_pwstr(uri)) {
+                    return Err(Error::new(
+                        E_FAIL,
+                        "The official Live PixShell caption is unavailable.",
+                    ));
+                }
+                web.PostWebMessageAsString(if maximized {
+                    w!("pixshell:maximized")
+                } else {
+                    w!("pixshell:restored")
+                })
+            }
+        };
+        if let Err(error) = update() {
+            let current = {
+                let state = self.state.borrow();
+                state.generation == generation && state.caption.navigation == navigation
+            };
+            if !current {
+                return Ok(());
+            }
+            failed(
+                &self.state,
+                generation,
+                format!(
+                    "Live PixShell could not update the web caption. {}",
+                    error.message()
+                ),
+            );
+            close_controller(&self.state);
+            return Err(error);
+        }
+        let mut state = self.state.borrow_mut();
+        if state.generation == generation
+            && state.caption.navigation == navigation
+            && state.status == LiveStatus::Ready
+        {
+            state.caption.maximized = Some(maximized);
+        }
+        Ok(())
+    }
+
     pub(crate) fn toggle_controls(&self) -> Result<()> {
         let controller = {
             let state = self.state.borrow();
@@ -351,13 +542,12 @@ impl LiveView {
             state.controller.clone()
         }
         .ok_or_else(|| Error::new(E_FAIL, "Live PixShell is unavailable."))?;
-        // Check the active document before dispatching a constant DOM event.
-        // The website receives no host object or native command channel.
+        // Check the active document before dispatching the constant DOM event.
         unsafe {
             let web = controller.CoreWebView2()?;
             let mut uri = PWSTR::null();
             web.Source(&mut uri)?;
-            if !official_navigation(&take_pwstr(uri)) {
+            if !caption_document(&take_pwstr(uri)) {
                 return Err(Error::new(E_FAIL, "Live PixShell is unavailable."));
             }
             web.ExecuteScript(
@@ -370,7 +560,7 @@ impl LiveView {
     pub(crate) fn focus_content(&self, reverse: bool) -> bool {
         let controller = {
             let state = self.state.borrow();
-            if state.status != LiveStatus::Ready {
+            if state.status != LiveStatus::Ready || !state.caption.visible {
                 return false;
             }
             state.controller.clone()
@@ -390,6 +580,8 @@ impl LiveView {
             .filter(|value| !value.is_empty())
             .ok_or_else(|| Error::new(E_FAIL, "Local application storage is unavailable."))?;
         let directory = PathBuf::from(local_data).join("PixShell").join("WebView");
+        #[cfg(test)]
+        let directory = live_test::profile_directory().unwrap_or(directory);
         let wide: Vec<u16> = directory.as_os_str().encode_wide().chain([0]).collect();
         let parent = self.parent;
         let weak = Rc::downgrade(&self.state);
@@ -484,8 +676,45 @@ fn install_controller(
     state.borrow_mut().controller = Some(controller.clone());
     update_bounds(&controller, bounds, false)?;
     let web = unsafe { controller.CoreWebView2()? };
+    #[cfg(test)]
+    live_test::map_origin(&web)?;
     let settings = unsafe { web.Settings()? };
-    let navigation = NavigationStartingEventHandler::create(Box::new(|_, args| {
+    let nonclient = settings.cast::<ICoreWebView2Settings9>().map_err(|_| {
+        Error::new(
+            E_FAIL,
+            "Update Microsoft Edge WebView2 Runtime to use the Live PixShell caption.",
+        )
+    })?;
+    let weak = Rc::downgrade(state);
+    let navigation = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+        let (Some(state), Some(args)) = (current(&weak, generation), args) else {
+            return Ok(());
+        };
+        let mut uri = PWSTR::null();
+        let mut id = 0;
+        unsafe {
+            args.Uri(&mut uri)?;
+            if !caption_document(&take_pwstr(uri)) {
+                return args.SetCancel(true);
+            }
+            args.NavigationId(&mut id)?;
+        }
+        let controller = {
+            let mut state = state.borrow_mut();
+            state
+                .begin_navigation(id, Instant::now())
+                .then(|| state.controller.clone())
+                .flatten()
+        };
+        if let Some(controller) = controller {
+            if let Err(error) = unsafe { controller.SetIsVisible(false) } {
+                failed(&state, generation, error.message().to_string());
+            }
+            wake_caption(parent)?;
+        }
+        Ok(())
+    }));
+    let frames = NavigationStartingEventHandler::create(Box::new(|_, args| {
         if let Some(args) = args {
             let mut uri = PWSTR::null();
             unsafe {
@@ -535,23 +764,17 @@ fn install_controller(
             return Ok(());
         };
         let mut success = BOOL::default();
-        unsafe { args.IsSuccess(&mut success)? };
+        let mut id = 0;
+        unsafe {
+            args.NavigationId(&mut id)?;
+            args.IsSuccess(&mut success)?;
+        }
+        if state.borrow().caption.navigation != Some(id) {
+            return Ok(());
+        }
         if success.as_bool() {
-            let (controller, bounds, first_load) = {
-                let mut state = state.borrow_mut();
-                let first_load = state.status == LiveStatus::Loading;
-                state.status = LiveStatus::Ready;
-                state.open_deadline = None;
-                (state.controller.clone(), state.bounds, first_load)
-            };
-            if let Some(controller) = controller {
-                if let Err(error) = update_bounds(&controller, bounds, true) {
-                    failed(&state, generation, error.message().to_string());
-                } else if first_load {
-                    let _ = unsafe {
-                        controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
-                    };
-                }
+            if state.borrow_mut().document_loaded(id, Instant::now()) {
+                wake_caption(parent)?;
             }
         } else {
             let mut reason = Default::default();
@@ -563,6 +786,32 @@ fn install_controller(
                     "The official website could not load.".into(),
                 );
             }
+        }
+        Ok(())
+    }));
+    let weak = Rc::downgrade(state);
+    let caption_messages = WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
+        let (Some(state), Some(sender), Some(args)) = (current(&weak, generation), sender, args)
+        else {
+            return Ok(());
+        };
+        let mut uri = PWSTR::null();
+        unsafe { args.Source(&mut uri)? };
+        let source = take_pwstr(uri);
+        if !caption_document(&source) {
+            return Ok(());
+        }
+        let mut uri = PWSTR::null();
+        unsafe { sender.Source(&mut uri)? };
+        if take_pwstr(uri) != source {
+            return Ok(());
+        }
+        let mut raw = PWSTR::null();
+        unsafe { args.WebMessageAsJson(&mut raw)? };
+        if let Some(message) = read_caption_message(raw)
+            && state.borrow_mut().accept_caption_message(message)
+        {
+            wake_caption(parent)?;
         }
         Ok(())
     }));
@@ -585,8 +834,8 @@ fn install_controller(
         failed(&state, generation, message.into());
         Ok(())
     }));
-    let mut tokens = [0; 7];
-    let url: Vec<u16> = format!("{}/?embedded=1", url.trim_end_matches('/'))
+    let mut tokens = [0; 8];
+    let url: Vec<u16> = format!("{}{CAPTION_ENTRY}", url.trim_end_matches('/'))
         .encode_utf16()
         .chain([0])
         .collect();
@@ -597,16 +846,65 @@ fn install_controller(
         settings.SetAreDefaultScriptDialogsEnabled(false)?;
         settings.SetAreDevToolsEnabled(false)?;
         settings.SetAreHostObjectsAllowed(false)?;
-        settings.SetIsWebMessageEnabled(false)?;
+        settings.SetIsWebMessageEnabled(true)?;
+        // Settings9 applies this setting on the next navigation. The page
+        // defines the CSS drag regions and Windows continues to handle them.
+        nonclient.SetIsNonClientRegionSupportEnabled(true).map_err(|error| {
+            Error::new(error.code(), "Microsoft Edge WebView2 could not enable native dragging for the Live PixShell caption.")
+        })?;
         web.add_NavigationStarting(&navigation, &mut tokens[0])?;
-        web.add_FrameNavigationStarting(&navigation, &mut tokens[1])?;
+        web.add_FrameNavigationStarting(&frames, &mut tokens[1])?;
         web.add_NewWindowRequested(&popups, &mut tokens[2])?;
         web.add_PermissionRequested(&permissions, &mut tokens[3])?;
         web.add_NavigationCompleted(&completed, &mut tokens[4])?;
         controller.add_MoveFocusRequested(&leave_focus, &mut tokens[5])?;
         web.add_ProcessFailed(&processes, &mut tokens[6])?;
+        web.add_WebMessageReceived(&caption_messages, &mut tokens[7])?;
         web.Navigate(PCWSTR(url.as_ptr()))
     }
+}
+
+fn wake_caption(parent: HWND) -> Result<()> {
+    unsafe { PostMessageW(Some(parent), LIVE_CAPTION_WAKE, WPARAM(0), LPARAM(0)) }
+}
+
+fn caption_document(uri: &str) -> bool {
+    uri.strip_prefix(LIVE_ORIGIN).is_some_and(|path| {
+        path == CAPTION_ENTRY || path.strip_suffix("&canvas=standard") == Some(CAPTION_ENTRY)
+    })
+}
+
+fn read_caption_message(raw: PWSTR) -> Option<CaptionMessage> {
+    // WebView2 serializes every posted value as JSON. Match the exact wire
+    // strings so objects, escaped control characters, and other data are ignored.
+    let text = CoTaskMemPWSTR::from(raw);
+    let guard = text.as_ref();
+    let source = guard.as_pcwstr().as_ptr();
+    if source.is_null() {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for index in 0..bytes.len() {
+        // The returned allocation is null-terminated and remains owned by `text`.
+        let unit = unsafe { *source.add(index) };
+        if unit == 0 {
+            return parse_caption_message(&bytes[..index]);
+        }
+        bytes[index] = u8::try_from(unit).ok()?;
+    }
+    None
+}
+
+fn parse_caption_message(message: &[u8]) -> Option<CaptionMessage> {
+    use CaptionAction::*;
+    Some(match message {
+        br#""pixshell:caption-ready""# => CaptionMessage::Ready,
+        br#""pixshell:return""# => CaptionMessage::Action(Return),
+        br#""pixshell:minimize""# => CaptionMessage::Action(Minimize),
+        br#""pixshell:toggle-maximize""# => CaptionMessage::Action(ToggleMaximize),
+        br#""pixshell:close""# => CaptionMessage::Action(Close),
+        _ => return None,
+    })
 }
 
 fn permitted_live_url(url: Option<&str>) -> Option<&str> {
@@ -860,6 +1158,116 @@ mod tests {
             permitted_live_url(Some("https://o0space0o.app/preview/")),
             None
         );
+    }
+
+    #[test]
+    fn caption_commands_are_allowed_only_at_the_opted_in_official_homepage() {
+        assert!(caption_document(
+            "https://o0space0o.app/?embedded=1&caption=1"
+        ));
+        assert!(caption_document(
+            "https://o0space0o.app/?embedded=1&caption=1&canvas=standard"
+        ));
+        for uri in [
+            "https://o0space0o.app/",
+            "https://o0space0o.app/?embedded=1",
+            "https://o0space0o.app/?caption=1",
+            "https://o0space0o.app/?embedded=1&caption=0",
+            "https://o0space0o.app/?embedded=1&caption=1#about",
+            "https://o0space0o.app/?embedded=1&caption=1&caption=0",
+            "https://o0space0o.app/?embedded=1&caption=1&canvas=standard&url=x",
+            "https://o0space0o.app/?embedded=1%26caption=1",
+            "https://o0space0o.app/community?embedded=1&caption=1",
+            "https://o0space0o.app/pixshell-privacy?embedded=1&caption=1",
+            "https://o0space0o.app.example/?embedded=1&caption=1",
+            "https://o0space0o.app@example.com/?embedded=1&caption=1",
+            "https://o0space0o.app:8443/?embedded=1&caption=1",
+            "http://o0space0o.app/?embedded=1&caption=1",
+        ] {
+            assert!(!caption_document(uri), "{uri}");
+        }
+    }
+
+    #[test]
+    fn the_caption_accepts_only_the_five_plain_json_strings() {
+        for (wire, expected) in [
+            (r#""pixshell:caption-ready""#, CaptionMessage::Ready),
+            (
+                r#""pixshell:return""#,
+                CaptionMessage::Action(CaptionAction::Return),
+            ),
+            (
+                r#""pixshell:minimize""#,
+                CaptionMessage::Action(CaptionAction::Minimize),
+            ),
+            (
+                r#""pixshell:toggle-maximize""#,
+                CaptionMessage::Action(CaptionAction::ToggleMaximize),
+            ),
+            (
+                r#""pixshell:close""#,
+                CaptionMessage::Action(CaptionAction::Close),
+            ),
+        ] {
+            assert_eq!(parse_caption_message(wire.as_bytes()), Some(expected));
+        }
+        for wire in [
+            "pixshell:close",
+            r#""pixshell:open""#,
+            r#""pixshell:close ""#,
+            r#""pixshell:close\u0000""#,
+            r#""pixshell:close"null"#,
+            r#"{"action":"pixshell:close"}"#,
+            r#"["pixshell:close"]"#,
+        ] {
+            assert_eq!(parse_caption_message(wire.as_bytes()), None, "{wire}");
+        }
+    }
+
+    #[test]
+    fn the_live_caption_requires_both_events_in_either_order() {
+        let now = Instant::now();
+        for page_first in [true, false] {
+            let mut state = LiveState::default();
+            assert!(!state.accept_caption_message(CaptionMessage::Ready));
+            assert!(!state.begin_navigation(10, now));
+            assert!(!state.document_loaded(9, now));
+            if page_first {
+                assert!(!state.accept_caption_message(CaptionMessage::Ready));
+                assert_eq!(state.status, LiveStatus::Loading);
+                assert!(state.document_loaded(10, now));
+            } else {
+                assert!(!state.document_loaded(10, now));
+                assert_eq!(state.status, LiveStatus::Loading);
+                assert!(state.accept_caption_message(CaptionMessage::Ready));
+            }
+            assert_eq!(state.status, LiveStatus::Ready);
+            assert!(state.open_deadline.is_none());
+            let request = CaptionMessage::Action(CaptionAction::ToggleMaximize);
+            assert!(!state.accept_caption_message(request));
+            state.caption.visible = true;
+            assert!(state.accept_caption_message(request));
+            assert!(!state.accept_caption_message(CaptionMessage::Action(CaptionAction::Close)));
+            assert_eq!(state.caption.action, Some(CaptionAction::ToggleMaximize));
+            assert!(state.begin_navigation(11, now));
+            assert_eq!(state.status, LiveStatus::Loading);
+            assert!(state.caption.action.is_none());
+            assert!(!state.accept_caption_message(request));
+        }
+    }
+
+    #[test]
+    fn a_page_without_the_caption_times_out_explicitly() {
+        let now = Instant::now();
+        let mut state = LiveState::default();
+        state.begin_navigation(4, now);
+        state.document_loaded(4, now);
+        state.check_open_deadline(now + CAPTION_READY_TIMEOUT);
+        assert!(
+            matches!(state.status, LiveStatus::Failed(message) if message.contains("compatible Live PixShell caption"))
+        );
+        assert!(state.caption.action.is_none());
+        assert!(!state.caption.visible);
     }
 
     #[test]

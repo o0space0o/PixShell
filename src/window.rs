@@ -44,7 +44,7 @@ use crate::interface::{
 };
 use crate::journey::Journey;
 use crate::motion::Motion;
-use crate::official::{self, Destination, LiveStatus, LiveView, ReleaseCheck};
+use crate::official::{self, CaptionAction, Destination, LiveStatus, LiveView, ReleaseCheck};
 use crate::registry::ExecutionMode;
 use crate::render::{ProjectedStar, SoftwareRaster};
 use crate::shortcuts::{Action, Bindings};
@@ -187,6 +187,29 @@ pub fn run(
             &mut release,
             &mut studio,
         );
+        if status.live
+            && let Some(action) = live.take_caption_action()
+        {
+            let command = match action {
+                CaptionAction::Return => UiCommand::ReturnNative,
+                CaptionAction::Minimize => UiCommand::Minimize,
+                CaptionAction::ToggleMaximize => UiCommand::ToggleMaximize,
+                CaptionAction::Close => UiCommand::Close,
+            };
+            window.perform_command(
+                command,
+                &mut interface,
+                &mut status,
+                &mut live,
+                &mut release,
+            );
+            if window.state.closing.get() {
+                break;
+            }
+            if window.state.minimized.get() {
+                continue;
+            }
+        }
         if !status.live {
             interface.tick(seconds);
             if let Some(command) = interface.take_command() {
@@ -373,6 +396,7 @@ pub fn run(
                 status.live_failed = false;
                 let live_status = live.status();
                 status.live_controls_ready = live_status == LiveStatus::Ready;
+                status.live_owns_caption = live.owns_caption();
                 status.notice = match live_status {
                     LiveStatus::Loading => Some("Opening Live PixShell".into()),
                     LiveStatus::Failed(reason) => {
@@ -384,11 +408,37 @@ pub fn run(
                 };
             }
             let dpi = window_dpi(window.handle);
-            let layout = interface.layout(width, height, dpi, &status);
+            let mut layout = interface.layout(width, height, dpi, &status);
             if let Some(bounds) = layout.live_bounds {
                 window.align_live(&mut live, &mut status, bounds);
             } else {
                 window.state.live_bounds.set(None);
+            }
+            if layout.web_caption
+                && let Err(error) = live.update_caption_maximized(status.maximized)
+            {
+                let _ = live.status();
+                status.live_failed = true;
+                status.live_owns_caption = false;
+                status.live_controls_ready = false;
+                status.notice = Some(error.message().to_string());
+                window.state.live_bounds.set(None);
+            }
+            if status.live_failed && layout.web_caption {
+                layout = interface.layout(width, height, dpi, &status);
+            }
+            if window.update_live_title(layout.web_caption) && layout.web_caption {
+                live.focus_content(false);
+            }
+            if layout.web_caption {
+                window.publish_layout(size, layout, &interface);
+                window.state.redraw.set(false);
+                last_frame = now;
+                has_frame = true;
+                if window.state.ui_inputs.borrow().is_empty() {
+                    wait_for_input(u32::MAX)?;
+                }
+                continue;
             }
             let native_motion = Motion::new(native_seconds);
             if status.live && custom_field.is_some() {
@@ -401,16 +451,9 @@ pub fn run(
                         .project_at(&camera, width, height, &mut live_stars, native_motion);
                     live_sky_size = Some([width, height]);
                 }
-                // WebView2 owns the area below the native caption once it is ready.
-                // While it opens, keep the paused sky behind the loading or error notice.
-                let caption_bottom = (status.live_controls_ready && !status.live_failed)
-                    .then_some(layout.live_bounds)
-                    .flatten()
-                    .map(|bounds| bounds.top.round());
+                // Keep the parked space view behind the native loading or error notice.
                 stars.clear();
-                stars.extend(live_stars.iter().copied().filter(|star| {
-                    caption_bottom.is_none_or(|bottom| intersects_caption(star, bottom))
-                }));
+                stars.extend_from_slice(&live_stars);
             } else if studio_visible {
                 live_sky_size = None;
                 let ready_count = custom_field.as_ref().map_or(0, |field| field.progress().0);
@@ -544,20 +587,6 @@ pub fn run(
                     scene,
                 });
             }
-            let focus = interface.focused_action(&layout);
-            let focus = layout
-                .controls
-                .iter()
-                .position(|item| Some(item.action) == focus);
-            let controls = layout
-                .controls
-                .iter()
-                .map(|item| accessibility::Control {
-                    name: item.label.clone(),
-                    bounds: ui_bounds(item.rect),
-                })
-                .collect();
-            let description = layout.description.clone();
             if let Some(viewport) = studio_clip {
                 renderer.draw_with_studio_sky(width, height, &stars, preview, viewport)?;
             } else if custom_visible {
@@ -565,15 +594,7 @@ pub fn run(
             } else {
                 renderer.draw(width, height, &stars, sky_count, preview)?;
             }
-            window.state.layout.replace(Some(layout));
-            window.state.layout_current.set(true);
-            window.state.access.update(
-                window.handle,
-                [0, 0, width as i32, height as i32],
-                controls,
-                description,
-                focus,
-            );
+            window.publish_layout(size, layout, &interface);
         }
         window.state.redraw.set(false);
         last_frame = now;
@@ -620,15 +641,6 @@ fn open_formation_field(
         field.seed()
     );
     field
-}
-
-fn intersects_caption(star: &ProjectedStar, bottom: f32) -> bool {
-    let extent = if star.surface == 0 {
-        star.point_extent(star.radii[1])
-    } else {
-        star.extent()[1]
-    };
-    star.center[1] - extent < bottom
 }
 
 pub(crate) fn studio_sky_sample_size(size: [u32; 2]) -> [u32; 2] {
@@ -964,7 +976,9 @@ impl Window {
                     continue;
                 }
                 UiInput::LiveFocusExit(reverse) => {
-                    if status.live_controls_ready
+                    if status.live_owns_caption {
+                        live.focus_content(reverse);
+                    } else if status.live_controls_ready
                         && let Some(layout) = self.state.layout.borrow().as_ref()
                     {
                         interface.focus_control(layout, None);
@@ -1130,6 +1144,7 @@ impl Window {
                 status.live = true;
                 status.live_failed = false;
                 status.live_controls_ready = false;
+                status.live_owns_caption = false;
                 status.notice = None;
                 self.state.clear_flight_input();
             }
@@ -1186,12 +1201,62 @@ impl Window {
         }
     }
 
+    fn update_live_title(&self, web_caption: bool) -> bool {
+        let owned_caption = self
+            .state
+            .layout
+            .borrow()
+            .as_ref()
+            .is_some_and(|layout| layout.web_caption);
+        if web_caption != owned_caption {
+            let title = if web_caption {
+                w!("PixShell · o0space0o.app")
+            } else {
+                w!("PixShell")
+            };
+            if let Err(error) = unsafe { SetWindowTextW(self.handle, title) } {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "PixShell could not set the window title. {error}"
+                );
+            }
+        }
+        web_caption != owned_caption
+    }
+
+    fn publish_layout(&self, [width, height]: [u32; 2], layout: UiLayout, interface: &Interface) {
+        let focused = interface.focused_action(&layout);
+        let focus = layout
+            .controls
+            .iter()
+            .position(|item| Some(item.action) == focused);
+        let controls = layout
+            .controls
+            .iter()
+            .map(|item| accessibility::Control {
+                name: item.label.clone(),
+                bounds: ui_bounds(item.rect),
+            })
+            .collect();
+        let description = layout.description.clone();
+        self.state.layout.replace(Some(layout));
+        self.state.layout_current.set(true);
+        self.state.access.update(
+            self.handle,
+            [0, 0, width as i32, height as i32],
+            controls,
+            description,
+            focus,
+        );
+    }
+
     fn return_native(&self, interface: &mut Interface, status: &mut UiStatus, live: &mut LiveView) {
         live.hide();
         interface.return_from_live();
         status.live = false;
         status.live_failed = false;
         status.live_controls_ready = false;
+        status.live_owns_caption = false;
         status.notice = None;
         self.state.live_bounds.set(None);
         self.state.clear_flight_input();
@@ -1429,6 +1494,9 @@ impl WindowState {
         let [width, height] = rect_size(bounds).map(|size| size as u32);
         let point = [point.x as f32, point.y as f32];
         let layout = self.layout.borrow();
+        if layout.as_ref().is_some_and(|layout| layout.web_caption) {
+            return CaptionHit::Client;
+        }
         if let Some(layout) = layout.as_ref()
             && self.layout_current.get()
             && layout.matches_geometry([width, height], dpi)
@@ -1692,6 +1760,10 @@ unsafe extern "system" fn window_proc(
             }
             official::LIVE_FOCUS_EXIT => {
                 state.queue(UiInput::LiveFocusExit(wparam.0 != 0));
+                return LRESULT(0);
+            }
+            official::LIVE_CAPTION_WAKE => {
+                state.redraw.set(true);
                 return LRESULT(0);
             }
             accessibility::INVOKE | accessibility::FOCUS => {
@@ -1972,20 +2044,6 @@ mod tests {
         let mut writer = encoder.write_header().unwrap();
         writer.write_image_data(&rgb).unwrap();
         writer.finish().unwrap();
-    }
-
-    #[test]
-    fn live_caption_keeps_starlight_that_crosses_the_embedded_boundary() {
-        let mut star = ProjectedStar::gaussian([100.0, 62.9], [0.25, 0.25], [1.0; 3]);
-        star.detail = 1.0;
-        assert!(intersects_caption(&star, 62.0));
-        star.center[1] = 64.0;
-        assert!(!intersects_caption(&star, 62.0));
-        star.radii = [6.0, 1.0];
-        star.axis = [0.0, 1.0];
-        star.surface = 1;
-        star.center[1] = 76.0;
-        assert!(intersects_caption(&star, 62.0));
     }
 
     #[test]
@@ -2712,3 +2770,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "window/live_test.rs"]
+mod live_test;

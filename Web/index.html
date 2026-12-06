@@ -17,11 +17,27 @@
       <a class="brand" href="./" aria-label="PixShell Web home">
         <span class="particle-icon brand-mark" data-icon="galaxy" aria-hidden="true"></span>
         <span class="brand-name" data-particle-text>PixShell</span>
+        <span class="brand-domain" data-particle-text hidden>o0space0o.app</span>
       </a>
       <div class="masthead-actions">
+        <button id="native-return" class="quiet native-return" type="button" aria-label="Return to PixShell" title="Return to PixShell" hidden>
+          <span class="particle-icon" data-icon="caption-return" aria-hidden="true"></span>
+          <span class="native-return-label" data-particle-text>Return to PixShell</span>
+        </button>
         <button id="toggle-controls" class="quiet chrome-button" type="button" aria-label="Hide controls" aria-expanded="true" aria-controls="flight-navigation tour flight-panel library-panel flight-pad">
           <span class="particle-icon" data-icon="controls-visible" aria-hidden="true"></span>
         </button>
+        <div id="native-window-controls" class="native-window-controls" role="group" aria-label="Window controls" hidden>
+          <button id="native-minimize" class="quiet chrome-button" type="button" aria-label="Minimize" title="Minimize">
+            <span class="particle-icon" data-icon="caption-minimize" aria-hidden="true"></span>
+          </button>
+          <button id="native-maximize" class="quiet chrome-button" type="button" aria-label="Maximize" title="Maximize">
+            <span class="particle-icon" data-icon="caption-maximize" aria-hidden="true"></span>
+          </button>
+          <button id="native-close" class="quiet chrome-button" type="button" aria-label="Close window" title="Close window">
+            <span class="particle-icon" data-icon="caption-close" aria-hidden="true"></span>
+          </button>
+        </div>
       </div>
     </header>
 

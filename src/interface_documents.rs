@@ -37,7 +37,7 @@ const DOCUMENTATION: &[&str] = &[
     "Display shows the normal window minimum, current physical frame size, Windows scaling, and active renderer. Select Interface scale to cycle 85%, 100%, 125%, and 150%. The scale is saved on this device. PixShell fits the interface to the available space. The setting changes the controls and text while the renderer continues drawing at the client area's physical resolution.",
     "The space view changes as you travel through newly generated regions. Light from a close galaxy bends outward around the view. Galaxy shapes resolve as they grow in view. The camera keeps a fixed field of view.",
     "Desktop launch options include --mode gpu for Direct3D 11 and --mode cpu for software rendering. Use --manual to start at the controls or --help to see all launch options.",
-    "About reports the official web release status. Choose Live PixShell to open the verified edition when available. Return to PixShell resumes your desktop journey.",
+    "About reports the official web release status. Live PixShell opens the verified site across the full window, including the title bar. Return to PixShell resumes your desktop journey.",
     "The Project group in About links to the live edition, Community, source code, and Microsoft Store. The Policies group opens Privacy, Terms, and License.",
 ];
 

@@ -286,6 +286,7 @@ pub(crate) struct UiStatus {
     pub(crate) live: bool,
     pub(crate) live_failed: bool,
     pub(crate) live_controls_ready: bool,
+    pub(crate) live_owns_caption: bool,
     pub(crate) interface_scale: InterfaceScale,
     pub(crate) renderer: Option<ExecutionMode>,
     pub(crate) release: ReleaseStatus,
@@ -383,6 +384,7 @@ pub(crate) struct UiLayout {
     pub(crate) description: String,
     pub(crate) live_bounds: Option<UiRect>,
     pub(crate) live: bool,
+    pub(crate) web_caption: bool,
     pub(crate) interface_scale: InterfaceScale,
     physical_size: [u32; 2],
     dpi: u32,
@@ -1242,7 +1244,15 @@ impl Interface {
         let caption = CaptionGeometry::new(width, height, dpi, preference, status.live);
         let caption_height = caption.height * caption.scale;
         let [w, h] = [width as f32 / scale, height as f32 / scale];
-        let live_top = caption_height.ceil() + 1.0;
+        let web_caption = status.live
+            && status.live_controls_ready
+            && status.live_owns_caption
+            && !status.live_failed;
+        let live_top = if web_caption {
+            0.0
+        } else {
+            caption_height.ceil() + 1.0
+        };
         let display = (!status.live && self.view.page == Page::Display).then(|| DisplayInfo {
             frame: format!("{width} × {height} px"),
             window_minimum: format!("{} × {} logical px", MIN_WINDOW_DIP[0], MIN_WINDOW_DIP[1]),
@@ -1264,7 +1274,7 @@ impl Interface {
             extent: [w, h],
             description,
             live_bounds: (status.live
-                && status.release.verified()
+                && (status.release.verified() || web_caption)
                 && !status.live_failed
                 && live_top < height as f32)
                 .then_some(UiRect::new(
@@ -1274,10 +1284,15 @@ impl Interface {
                     height as f32 - live_top,
                 )),
             live: status.live,
+            web_caption,
             interface_scale: preference,
             physical_size: [width, height],
             dpi,
-            caption: UiRect::new(0.0, 0.0, width as f32, caption_height),
+            caption: if web_caption {
+                UiRect::default()
+            } else {
+                UiRect::new(0.0, 0.0, width as f32, caption_height)
+            },
             panel: None,
             panel_interactive: false,
             dial: [120.0, 177.0],
@@ -1296,6 +1311,9 @@ impl Interface {
             display,
         };
 
+        if web_caption {
+            return layout;
+        }
         if status.live {
             layout.change(
                 UiAction::ReturnNative,
@@ -1925,6 +1943,9 @@ impl Interface {
         status: &UiStatus,
         particles: &mut Vec<ProjectedStar>,
     ) -> Result<()> {
+        if layout.web_caption {
+            return Ok(());
+        }
         let mut paint = Paint {
             particles,
             font: &mut self.font,
@@ -3688,12 +3709,11 @@ mod tests {
     }
 
     #[test]
-    fn live_content_fills_everything_below_the_control_bar() {
+    fn native_caption_remains_available_before_the_web_caption_takes_ownership() {
         let mut interface = Interface::new();
         let status = UiStatus {
             live: true,
             release: ReleaseStatus::Current,
-            live_controls_ready: true,
             ..UiStatus::default()
         };
         let layout = interface.layout(1040, 690, 96, &status);
@@ -3708,8 +3728,39 @@ mod tests {
             layout.action_at([200.0, 20.0]),
             Some(UiAction::ReturnNative)
         );
-        assert_eq!(layout.controls.len(), 5);
+        assert_eq!(layout.controls.len(), 4);
         assert!(!layout.contains_panel([246.0, 185.0]));
+    }
+
+    #[test]
+    fn ready_web_caption_owns_the_entire_client_area_at_each_scale() {
+        let mut interface = Interface::new();
+        let mut status = UiStatus {
+            live: true,
+            live_controls_ready: true,
+            live_owns_caption: true,
+            release: ReleaseStatus::Current,
+            ..UiStatus::default()
+        };
+        for (width, height, dpi) in [(320, 240, 96), (640, 480, 144), (3440, 1440, 192)] {
+            let layout = interface.layout(width, height, dpi, &status);
+            let bounds = layout.live_bounds.unwrap();
+            assert!(layout.web_caption);
+            assert_eq!(
+                [bounds.left, bounds.top, bounds.right, bounds.bottom],
+                [0.0, 0.0, width as f32, height as f32]
+            );
+            assert!(layout.controls.is_empty());
+            assert_eq!(layout.caption_hit([192.0, 25.0]), CaptionHit::Client);
+        }
+        status.live_failed = true;
+        let failed = interface.layout(640, 480, 96, &status);
+        assert!(!failed.web_caption);
+        assert!(failed.live_bounds.is_none());
+        assert_eq!(
+            failed.action_at([200.0, 20.0]),
+            Some(UiAction::ReturnNative)
+        );
     }
 
     #[test]

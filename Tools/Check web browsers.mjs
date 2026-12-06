@@ -653,6 +653,104 @@ async function directPages(browser, origin, unavailableOrigin) {
   }
 }
 
+async function nativeCaptionFlow(browser, origin, unavailableOrigin) {
+  const context = await browser.newContext({viewport: {width: 1000, height: 720}, reducedMotion: "reduce"});
+  try {
+    const browserPage = await context.newPage();
+    await browserPage.goto(origin + "/?embedded=1&caption=1");
+    await browserPage.waitForFunction(() => Boolean(document.getElementById("pixshell").dataset.rendererState));
+    assert.equal(await browserPage.locator(".masthead").isVisible(), false);
+    assert.equal(await browserPage.locator("#native-return").isVisible(), false);
+    await browserPage.close();
+
+    await context.addInitScript(() => {
+      globalThis.pixshellCaptionRequests = [];
+      const bridge = new EventTarget();
+      bridge.postMessage = (data) => pixshellCaptionRequests.push(data);
+      (globalThis.chrome ??= {}).webview = bridge;
+      globalThis.pixshellCaptionState = (data) => bridge.dispatchEvent(new MessageEvent("message", {data}));
+    });
+    const page = await context.newPage();
+    for (const [path, masthead] of [["/", true], ["/?embedded=1", false], ["/community?embedded=1&caption=1", false]]) {
+      await page.goto(origin + path);
+      await page.waitForFunction(() => Boolean(document.getElementById("pixshell").dataset.rendererState));
+      assert.equal(await page.locator(".masthead").isVisible(), masthead);
+      assert.equal(await page.locator("#native-return").isVisible(), false);
+      assert.deepEqual(await page.evaluate(() => pixshellCaptionRequests), []);
+    }
+
+    const livePath = "/?embedded=1&caption=1";
+    await page.goto(origin + livePath);
+    await ready(page);
+    await page.locator(".masthead").waitFor();
+    const brand = page.getByRole("link", {name: "PixShell · o0space0o.app home", exact: true});
+    const back = page.getByRole("button", {name: "Return to PixShell", exact: true});
+    const minimize = page.getByRole("button", {name: "Minimize", exact: true});
+    const close = page.getByRole("button", {name: "Close window", exact: true});
+    const toggle = page.locator("#toggle-controls");
+    await brand.waitFor();
+    assert.equal(await page.title(), "PixShell · o0space0o.app");
+    assert.equal(await brand.locator(".brand-domain").textContent(), "o0space0o.app");
+    await back.focus();
+    await back.press("Enter");
+    await minimize.click();
+    await page.getByRole("button", {name: "Maximize", exact: true}).click();
+    await page.evaluate(() => pixshellCaptionState("pixshell:maximized"));
+    const restore = page.getByRole("button", {name: "Restore window", exact: true});
+    await restore.waitFor();
+    assert.equal(await restore.locator(".particle-icon").getAttribute("data-icon"), "caption-restore");
+    await restore.click();
+    await page.evaluate(() => pixshellCaptionState("pixshell:restored"));
+    await page.getByRole("button", {name: "Maximize", exact: true}).waitFor();
+    await close.click();
+    assert.deepEqual(await page.evaluate(() => pixshellCaptionRequests), [
+      "pixshell:caption-ready", "pixshell:return", "pixshell:minimize",
+      "pixshell:toggle-maximize", "pixshell:toggle-maximize", "pixshell:close",
+    ]);
+
+    await toggle.click();
+    await page.getByRole("button", {name: "Show controls", exact: true}).waitFor();
+    assert.equal(await brand.isVisible(), true);
+    assert.equal(await back.isVisible(), true);
+    assert.equal(await minimize.isVisible(), true);
+    assert.equal(await close.isVisible(), true);
+    await toggle.click();
+    await openDisplay(page);
+    await page.getByRole("button", {name: "150%", exact: true}).click();
+    await page.waitForFunction(() => document.documentElement.dataset.interfaceScale === "150");
+    for (const [width, height] of [[640, 480], [384, 360], [280, 240]]) {
+      await page.setViewportSize({width, height});
+      await page.waitForFunction((width) => document.getElementById("universe").clientWidth === width, width);
+      const buttons = await page.locator(".masthead button").evaluateAll((buttons) =>
+        buttons.map((button) => {
+          const {left, top, right, bottom} = button.getBoundingClientRect();
+          return {left, top, right, bottom};
+        }));
+      const masthead = await page.locator(".masthead").boundingBox();
+      const brandBox = await brand.boundingBox();
+      assert.equal(buttons.length, 5);
+      assert.ok(brandBox.x + brandBox.width <= buttons[0].left, "Domain identity fits before Return");
+      for (let index = 0; index < buttons.length; index += 1) {
+        const {left, top, right, bottom} = buttons[index];
+        assert.ok(left >= 0 && top >= 0 && right <= width && bottom <= masthead.height,
+          `Caption control fits the viewport at ${width} × ${height}`);
+        assert.ok(index === 0 || buttons[index - 1].right <= left + .25,
+          `Caption targets overlap at ${width} × ${height}: ${JSON.stringify(buttons)}`);
+      }
+    }
+    await page.getByRole("heading", {name: "Enlarge the viewport", exact: true}).waitFor();
+    await back.click();
+    assert.equal(await page.evaluate(() => pixshellCaptionRequests.at(-1)), "pixshell:return");
+
+    await page.goto(unavailableOrigin + livePath);
+    await page.waitForFunction(() => document.getElementById("pixshell").dataset.rendererState === "failed");
+    await back.click();
+    assert.deepEqual(await page.evaluate(() => pixshellCaptionRequests), ["pixshell:caption-ready", "pixshell:return"]);
+  } finally {
+    await context.close();
+  }
+}
+
 const {server, origin} = await serve();
 const {server: failureServer, origin: unavailableOrigin} = await serve({wasmAvailable: false});
 let failures = 0;
@@ -670,6 +768,7 @@ try {
         ["physical size and navigation", desktopFlow],
         ["secondary particle navigation", secondaryNavigation],
         ["short embedded viewport", shortViewportFlow],
+        ["native Live PixShell caption", nativeCaptionFlow],
         ["minimum viewport and recovery", minimumViewportFlow],
         ["standard canvas and high-resolution modes", qualityModes],
         ["saved render budget and storage denial", savedRenderBudget],

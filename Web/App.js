@@ -16,7 +16,12 @@ const reveal = byId("toggle-controls");
 const root = document.documentElement;
 
 const directPage = root.hasAttribute("data-direct-page");
-const embedded = new URLSearchParams(location.search).get("embedded") === "1";
+const query = new URLSearchParams(location.search);
+const embedded = query.get("embedded") === "1";
+const nativeBridge = embedded && !directPage && location.pathname === "/" && query.get("caption") === "1"
+  ? globalThis.chrome?.webview
+  : undefined;
+const nativeCaption = typeof nativeBridge?.postMessage === "function" && typeof nativeBridge?.addEventListener === "function";
 if (embedded) {
   root.dataset.embedded = "true";
   for (const link of document.querySelectorAll("[data-entry-home]")) link.href = "/?embedded=1";
@@ -90,6 +95,23 @@ const marks = {
 };
 
 const menuMarks = {
+  "caption-return": {
+    strokes: [[[7, 3.5], [2.5, 8], [7, 12.5]], [[2.5, 8], [13.5, 8]]],
+  },
+  "caption-minimize": {
+    strokes: [[[3.5, 9.5], [12.5, 9.5]]],
+  },
+  "caption-maximize": {
+    frame: [3, 3, 13, 13, 0],
+    strokes: [],
+  },
+  "caption-restore": {
+    frame: [1.8, 5.2, 10.8, 14.2, 0],
+    strokes: [[[5.2, 5.2], [5.2, 1.8], [14.2, 1.8], [14.2, 10.8], [10.8, 10.8]]],
+  },
+  "caption-close": {
+    strokes: [[[3.5, 3.5], [12.5, 12.5]], [[12.5, 3.5], [3.5, 12.5]]],
+  },
   guide: {
     frame: [1, 1, 15, 15, 3.2],
     strokes: [[[4.6, 11.6], [6.8, 6.8], [11.6, 4.6], [9.4, 9.4], [4.6, 11.6]]],
@@ -493,8 +515,9 @@ byId("retry").addEventListener("click", () => location.reload());
 function controlScopes() {
   const navigation = byId("flight-navigation");
   return [
-    ...(embedded ? [navigation.querySelector(".orbit"), byId("orbit-pages")] : [navigation]),
-    document.querySelector(".brand"), document.querySelector(".caption-rule"), currentPanel,
+    ...(embedded && !nativeCaption ? [navigation.querySelector(".orbit"), byId("orbit-pages")] : [navigation]),
+    ...(nativeCaption ? [] : [document.querySelector(".brand"), document.querySelector(".caption-rule")]),
+    currentPanel,
     byId("flight-pad"), byId("retry"),
   ];
 }
@@ -507,7 +530,7 @@ function toggleControls() {
   if (hide) {
     shortcuts.cancel();
     clearInputs();
-    if (!embedded && document.activeElement === hub) reveal.focus({preventScroll: true});
+    if ((!embedded || nativeCaption) && document.activeElement === hub) reveal.focus({preventScroll: true});
   }
   labels.exchange({
     outgoing: () => hide && !controlsHidden ? controlScopes() : [],
@@ -529,6 +552,38 @@ function toggleControls() {
 reveal.addEventListener("click", toggleControls);
 hub.addEventListener("click", toggleControls);
 if (embedded) addEventListener("pixshell-toggle-controls", toggleControls);
+
+function installNativeCaption() {
+  if (!nativeCaption) return;
+  const brand = document.querySelector(".brand");
+  brand.href = query.get("canvas") === "standard"
+    ? "/?embedded=1&caption=1&canvas=standard"
+    : "/?embedded=1&caption=1";
+  brand.setAttribute("aria-label", "PixShell · o0space0o.app home");
+  brand.querySelector(".brand-domain").hidden = false;
+  document.title = "PixShell · o0space0o.app";
+  const maximize = byId("native-maximize");
+  for (const [id, request] of [
+    ["native-return", "return"],
+    ["native-minimize", "minimize"],
+    ["native-maximize", "toggle-maximize"],
+    ["native-close", "close"],
+  ]) {
+    byId(id).addEventListener("click", () => nativeBridge.postMessage("pixshell:" + request));
+  }
+  nativeBridge.addEventListener("message", ({data}) => {
+    if (data !== "pixshell:maximized" && data !== "pixshell:restored") return;
+    const maximized = data === "pixshell:maximized";
+    const name = maximized ? "Restore window" : "Maximize";
+    maximize.setAttribute("aria-label", name);
+    maximize.title = name;
+    paintMark(maximize.querySelector(".particle-icon"), maximized ? "caption-restore" : "caption-maximize");
+  });
+  byId("native-return").hidden = false;
+  byId("native-window-controls").hidden = false;
+  root.dataset.nativeCaption = "true";
+  nativeBridge.postMessage("pixshell:caption-ready");
+}
 
 function showFlight() {
   const button = byId("open-flight");
@@ -685,9 +740,12 @@ function updateViewportLimit(width, height) {
   }
   if (limited === viewportLimited) return;
   viewportLimited = limited;
+  if (nativeCaption) reveal.disabled = limited;
   if (limited) {
     const active = document.activeElement;
-    previousViewportFocus = active === canvas || active?.closest(".masthead, .navigation, .panel, .pad") ? active : null;
+    const hidesFocus = active === canvas || active?.closest(".navigation, .panel, .pad")
+      || (!nativeCaption && active?.closest(".masthead")) || active === reveal;
+    previousViewportFocus = hidesFocus ? active : null;
     stopTourClock();
     shortcuts.cancel();
     clearInputs();
@@ -1055,6 +1113,7 @@ function rendererFailure(message, allowStandard) {
   standardCanvas.hidden = !allowStandard || useStandard;
 }
 
+installNativeCaption();
 monitorDisplay();
 shell.dataset.rendererState = "starting";
 if (useStandard) byId("startup-title").textContent = "Generating the universe with Standard canvas";

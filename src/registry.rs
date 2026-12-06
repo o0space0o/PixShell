@@ -169,6 +169,11 @@ pub const RESOURCES: &[Resource] = &[
         owner: "Official",
     },
     Resource {
+        id: "application/live-title-bar",
+        kind: "Control",
+        owner: "Official",
+    },
+    Resource {
         id: "distribution/browser-edition",
         kind: "Distribution",
         owner: "Web",
